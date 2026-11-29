@@ -7,7 +7,21 @@ A mod for the [Herdr](https://herdr.dev) desktop app that brings [Orca](https://
 - Bots can look around your projects (read-only), tidy their memory, run on a schedule, hand work to workers and talk to each other in group rooms.
 - Templates and mascots come from Orca (MIT, see [License](#license)).
 
+<p align="center">
+  <img src="docs/screenshots/home.png" alt="A bot's view: the chat in the middle, its Home on the right with items and automations" width="900">
+</p>
+
 > Status: built against Herdr **0.1.18** and Claude Code. See [docs/GAPS.md](docs/GAPS.md) for what still differs from Orca.
+
+## Screenshots
+
+The bot in these pictures ("Scout") is a made-up demo bot.
+
+| | |
+| --- | --- |
+| **Home**: items board by status, and automations<br><img src="docs/screenshots/home.png" width="440"> | **An item**: activity, the bot's question, a reply box<br><img src="docs/screenshots/item.png" width="440"> |
+| **Soul**: who the bot is and how it talks<br><img src="docs/screenshots/soul.png" width="440"> | **Memory**: one line per fact, editable<br><img src="docs/screenshots/memory.png" width="440"> |
+| **Settings**: agent, model, permissions, Look around, memory upkeep<br><img src="docs/screenshots/settings.png" width="440"> | **Templates**: Orca's bot templates, ready to start from<br><img src="docs/screenshots/templates.png" width="440"> |
 
 ## What is in this repo
 
