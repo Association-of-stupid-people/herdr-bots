@@ -1,0 +1,49 @@
+# What still differs from Orca's bots
+
+Written 2026-11-24, after rebuilding the mod against three audits of Orca's source
+(stablyai/orca: `src/renderer/src/components/bots`, `src/shared/bots`, `src/main/bots`).
+
+## Not built
+
+- **@bot from an ordinary agent chat, and a Bots section in the command palette.** A mod can't add
+  to a terminal's input or to Herdr's palette.
+- **The bot's badge on a workspace in Spaces.** That list is Herdr's own mod.
+- **Groups:** threads, the group's items panel, automations that run in a room, members on other
+  computers. Approvals show in the room as a row with Allow once / Deny, not in a dock.
+- **Generated pictures.** They need an image-making agent (codex, grok or agy).
+- **Composer:** the `@` and `/` menus, image pills, the list of queued messages (Steer, Edit,
+  Delete, reorder), the context meter. A message sent while the bot works shows as a faint bubble;
+  a dropped or pasted file is named in the message by its path.
+- **Item comments:** image grid and viewer, file and skill pickers, Retry / Discard on a failed send
+  (the text comes back to the box with a note).
+- **Live pull-request state** on link chips and worker rows needs `gh`; coded, never run.
+- **Memory:** the weekly "salvage" offers and the re-add guard of Orca's pilot format.
+- **Skills:** "Link a project"; skills are Claude Code's (`.claude/skills`) only.
+- **Tools:** no credential store, sign-in or health checks. `tools.json` is plain: keep secrets out.
+- **Workers** run on Claude Code only.
+- **First screen** with setup steps; finding bots of OpenClaw, Hermes or OpenBot on this computer.
+- **Sleep:** a two-minute wait after a long gap between ticks stands in for Orca's wake handling.
+- **Drag:** a line shows where the row lands and the row dims; no floating copy, no slide.
+- **Motion:** the view fades and rises in and fades out, the right panel's content slides in, the
+  sidebar's lists and Home's sections slide open, dialogs fade in. New chat messages and reordered
+  rows do not animate.
+- Anything that needs Orca's cloud: connectors, webhooks, event triggers, "Who can ask", share
+  links, other computers, mobile, voice.
+
+## Different on purpose
+
+- **Look around and memory upkeep are off until turned on** (Orca: on). Each run uses the owner's plan.
+- **The hover card opens from a bot's picture**, not its whole row, and an item row shows a plain
+  tooltip: nothing here could confirm that a press passes through a hover card.
+- **Move up / Move down** stay in a row's menu beside dragging.
+- **At most six hand-offs under one post** in a group, then the room waits for the owner.
+- **Deleting a bot moves its folder** to `~/.herdr/bots-removed` (Orca leaves it where it was).
+- A bot acts by writing files in its home (`items/`, `automations/`, `outbox/`, `workers/`,
+  `requests/`) instead of calling a CLI; the mod keeps `items.md`, `bots.md` and `projects.md` for it.
+
+## Never seen for real on this computer
+
+- A press, hover or drag of the pointer (the tests called the same handlers).
+- A usage limit (read with Orca's patterns for Claude Code's line), `gh`, OpenCode past its free
+  limit, oh-my-pi (no model set), and a worker in a git project past Claude Code's "trust this
+  folder?" question, which only the owner may answer.
