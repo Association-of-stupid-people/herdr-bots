@@ -14,6 +14,7 @@
 // bot-look-around-*.ts, bot-memory-tidy-up*.ts, bot-memory-journal.ts.
 
 import { exec } from "./win.js";
+import { zipFolder } from "./imaging.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf,
   isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, HOME, STATUS_NAMES } from "./store.js";
@@ -713,8 +714,9 @@ export async function exportBot(b, purpose = "") {
 cp SOUL.md "$2/" 2>/dev/null || true; [ -f avatar.png ] && cp avatar.png "$2/"
 [ -d .claude/skills ] && { mkdir -p "$2/skills"; cp -R .claude/skills/. "$2/skills/"; }
 for f in memory/*.md; do [ -f "$f" ] && [ "$f" != "memory/archive.md" ] && cp "$f" "$2/memory/"; done
-printf '%s' "$3" > "$2/manifest.json"; rm -f "$4"; cd "$2"; zip -qr "$4" .; cd /; rm -rf "$2"`, "sh", b.home, tmp, JSON.stringify(manifest, null, 2), out]);
+printf '%s' "$3" > "$2/manifest.json"; true`, "sh", b.home, tmp, JSON.stringify(manifest, null, 2)]);
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't write the zip.");
+  try { await exec("mkdir", ["-p", `${home()}/Downloads`]); await zipFolder(tmp, out); } finally { await exec("rm", ["-rf", tmp]); }
   return out;
 }
 

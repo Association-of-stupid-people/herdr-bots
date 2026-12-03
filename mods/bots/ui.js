@@ -8,6 +8,8 @@ export const CLEAR = "#00000000";
 export const ORANGE = "#f97316"; // needs you
 // Orca's mascots (mascots/NOTICE.md) and the tile colors its picture picker offers.
 export const MASCOTS = ["A1", "B1", "D1", "E1", "F1", "G1", "H1", "H2", "I1", "J1", "K2", "L2", "M1", "N1", "O1", "P3", "Q1", "R3", "T1"];
+/** A mascot Orca no longer offers in its picker; a bot or template that has it keeps it. */
+export const RETIRED = ["S2"];
 export const TILES = [["Sky", "#b3dbf4"], ["White", "#ffffff"], ["Lavender", "#c9b8e8"], ["Pink", "#f4c4cf"], ["Peach", "#f8cfa8"], ["Butter", "#f6e3a1"],
   ["Sage", "#c5dfb5"], ["Mint", "#b5e3d8"], ["Slate", "#8fa3b8"], ["Graphite", "#3a3f4b"], ["Ink", "#1f2126"]];
 /** What a mascot can wear (Orca's outfits; their art is in mascots/outfits/). */
@@ -26,7 +28,7 @@ export const hhmm = (ms) => { const d = new Date(ms), h = d.getHours(); return `
 export const dayTime = (ms) => { const d = new Date(ms); return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${hhmm(ms)}`; };
 export const clock = (ms) => { const d = new Date(ms); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
 
-export const mascotOf = (b) => { const id = b.avatar === "image" ? String(b.mascotWas ?? "") : String(b.avatar ?? "").replace("mascot:", ""); return MASCOTS.includes(id) ? id : MASCOTS[hash(b.slug) % MASCOTS.length]; };
+export const mascotOf = (b) => { const id = b.avatar === "image" ? String(b.mascotWas ?? "") : String(b.avatar ?? "").replace("mascot:", ""); return MASCOTS.includes(id) || RETIRED.includes(id) ? id : MASCOTS[hash(b.slug) % MASCOTS.length]; };
 export const tileOf = (b) => (/^#[0-9a-f]{6}$/i.test(b.color ?? "") ? b.color : TILES[0][1]);
 /** How a bot is drawn: its mascot (or its owner's own picture), tile color and outfit. */
 export const lookOf = (b) => ({ mascot: mascotOf(b), color: tileOf(b), outfit: OUTFITS.some(([key]) => key && key === b.outfit) ? b.outfit : "",
