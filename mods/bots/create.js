@@ -1,10 +1,16 @@
 // Making bots: from the New bot dialog, a template, another bot's proposal, a package another
-// Herdr made, or what a bot in another app wrote out for the move. Also a bot's own picture.
+// Herdr made, or a bot from another app (the folder it wrote out, or the one the app keeps). Also
+// a bot's own picture. bot.json fields written here: `first` (nothing said to it yet), `template`
+// (a template's id), `kick` (words added to its first message, kept as `kickWas` once sent so
+// Try again can send it again), `importedFrom` ({ app, path, agent?, files?, name, reply? }: where an
+// imported bot came from, to find it on a re-import).
 
-import { exec, IS_WINDOWS } from "./win.js";
-import { home, appHome, readTextFile } from "herdr";
+import { exec } from "./win.js";
+import { home, appHome, readTextFile, pickFiles } from "herdr";
 import { put, saveMeta, isoNow } from "./store.js";
-import { root, slugify, soulStarter, MEMORY_STARTER } from "./bot.js";
+import { root, slugify, soulStarter, MEMORY_STARTER, kickoff } from "./bot.js";
+import { fileSize, squarePng, clipboardPng, unzipTo, PictureError } from "./imaging.js";
+import { IMPORT_APPS } from "./importsrc.js";
 
 /** A folder name for a new bot that none of these bots has. */
 export function freeSlug(name, bots) {
@@ -14,30 +20,43 @@ export function freeSlug(name, bots) {
   return slug;
 }
 
+/** The name, or "Name 2", "Name 3"... when a bot already has it (Orca: freeBotName). */
+export function freeName(name, bots) {
+  const used = new Set(bots.map((b) => b.name.trim().toLowerCase()));
+  if (!used.has(name.toLowerCase())) return name;
+  for (let n = 2; ; n++) { const c = `${name.slice(0, 64 - ` ${n}`.length)} ${n}`; if (!used.has(c.toLowerCase())) return c; }
+}
+
 /** What the owner pastes into a bot in another app, so it writes out its setup for the move (Orca's words). */
 export const EXPORT_PROMPT = "I'm moving to another assistant and need a complete copy of your setup. Don't change, pause or delete anything. If you keep your setup in files (persona or soul, memory, user notes, skills, routines), save copies of those files, unchanged, into a folder in my Downloads called <your name>-export, then list what you saved. Write out in full in your reply anything that isn't in a file. Never include passwords, API keys, tokens or cookies.";
 /** "sage-export" (what that prompt asks for) is "Sage". */
 export function nameFromExport(path) {
-  const id = String(path).replace(/\/+$/, "").split("/").pop().replace(/[-_ ]export$/i, "").replace(/[_-]+/g, " ").trim();
+  const id = String(path).replace(/[\\/]+$/, "").split(/[\\/]/).pop().replace(/[-_ ]export$/i, "").replace(/[_-]+/g, " ").trim();
   return id ? id[0].toUpperCase() + id.slice(1) : "";
 }
+
+/** A bot's first message: Herdr's first-run rules for its template, then what its maker added (an import's brief). */
+export const firstMessage = (b, tp) => `${kickoff(tp)}${b.kick ?? b.kickWas ? `\n\n${b.kick ?? b.kickWas}` : ""}`;
+
+const HOME_DIRS = (dir) => ["memory", "items", "automations", "outbox", "workers", "requests", ".claude/skills"].map((d) => `${dir}/${d}`);
 
 /**
  * Makes a bot's folder. spec: { name, about, agent, model?, effort?, permission?, mascot, color, outfit?, picture?,
  * template?, skills? (the template's skills to install), templates? (templates.json), kick? (words added to its
- * first message), files?: [{ path, text }], copy?: { from, to } }. Returns its slug. It greets when first shown.
+ * first message), files?: [{ path, text }], copy?: { from, to }, readable?: { from, to } (the text files of a
+ * folder, no secrets), meta? (more bot.json fields) }. Returns its slug. It greets when first shown.
  */
 export async function createBot(spec, bots) {
   const name = String(spec.name ?? "").trim();
   if (!name) throw new Error("Add a name");
   if (bots.some((b) => b.name.toLowerCase() === name.toLowerCase())) throw new Error("Another bot already has that name.");
   const slug = freeSlug(name, bots), dir = `${root(home())}/${slug}`;
-  await exec("mkdir", ["-p", `${dir}/memory`, `${dir}/items`, `${dir}/automations`, `${dir}/outbox`, `${dir}/workers`, `${dir}/requests`, `${dir}/.claude/skills`]);
+  await exec("mkdir", ["-p", ...HOME_DIRS(dir)]);
   const tp = spec.template ?? null;
   const meta = { name, agent: spec.agent || "claude", ...(spec.model ? { model: spec.model } : {}), ...(spec.effort ? { effort: spec.effort } : {}),
     ...(spec.permission ? { permission: spec.permission } : {}), avatar: spec.picture ? "image" : `mascot:${spec.mascot}`, color: spec.color,
-    ...(spec.outfit ? { outfit: spec.outfit } : {}), ...(spec.picture ? { picture: spec.picture } : {}), created: new Date().toISOString(), first: true,
-    ...(tp ? { template: tp.id } : {}), ...(spec.kick ? { kick: spec.kick } : {}) };
+    ...(spec.outfit ? { outfit: spec.outfit } : {}), ...(spec.picture ? { picture: spec.picture, mascotWas: spec.mascot } : {}), created: new Date().toISOString(), first: true,
+    ...(tp ? { template: tp.id } : {}), ...(spec.kick ? { kick: spec.kick } : {}), ...(spec.meta ?? {}) };
   await put(`${dir}/SOUL.md`, soulStarter(name, spec.about));
   await put(`${dir}/MEMORY.md`, MEMORY_STARTER);
   if (tp) {
@@ -51,9 +70,17 @@ export async function createBot(spec, bots) {
   }
   for (const f of spec.files ?? []) { await exec("mkdir", ["-p", `${dir}/${f.path}`.replace(/\/[^/]+$/, "")]); await put(`${dir}/${f.path}`, f.text); }
   if (spec.copy) { await exec("mkdir", ["-p", `${dir}/${spec.copy.to}`]); await exec("cp", ["-R", `${spec.copy.from}/.`, `${dir}/${spec.copy.to}/`]); }
+  if (spec.readable) await copyReadable(spec.readable.from, `${dir}/${spec.readable.to}`);
   if (spec.picture) await exec("cp", [`${appHome()}/${spec.picture}`, `${dir}/avatar.png`]);
   await put(`${dir}/bot.json`, JSON.stringify(meta, null, 2) + "\n");
   return slug;
+}
+
+/** Copies a folder's text files (md, txt, json, yaml, toml, under 1 MB) into `to`, never what looks like a key, token or login. */
+async function copyReadable(from, to) {
+  await exec("mkdir", ["-p", to]);
+  await exec("sh", ["-c", `cd "$1" || exit 1
+find . -maxdepth 6 \\( -name node_modules -o -name .git -o -name __pycache__ -o -name .venv -o -name venv -o -name cache -o -name logs -o -name sessions \\) -prune -o -type f \\( -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.yaml' -o -name '*.yml' -o -name '*.toml' \\) -size -1024k ! -iname '.env*' ! -iname '*secret*' ! -iname '*token*' ! -iname '*credential*' ! -iname 'auth*' ! -iname '*.key' ! -iname 'config.yaml' ! -iname 'config.json' -print0 | tar -cf - --null -T - | tar -xf - -C "$2"; true`, "sh", from, to]);
 }
 
 /**
@@ -64,9 +91,7 @@ export async function importPackage(path, bots) {
   let dir = path;
   if (/\.zip$/i.test(path)) {
     dir = `${home()}/.herdr/bots-state/.import-${Date.now()}`;
-    await exec("mkdir", ["-p", dir]);
-    const r = await exec("unzip", ["-qo", path, "-d", dir]);
-    if (r.code !== 0) throw new Error("That zip couldn't be opened.");
+    if (!(await unzipTo(path, dir))) throw new Error("That zip couldn't be opened.");
   }
   let manifest = null;
   try { manifest = JSON.parse((await readTextFile(`${dir}/manifest.json`)) ?? "null"); } catch {}
@@ -78,7 +103,7 @@ export async function importPackage(path, bots) {
   let name = String(from.name ?? "").trim() || nameFromExport(path.replace(/\.zip$/i, "").replace(/-bot$/, "")) || "Imported bot";
   for (let n = 2; bots.some((b) => b.name.toLowerCase() === name.toLowerCase()); n++) name = `${String(from.name ?? "Imported bot").trim()} ${n}`;
   const slug = freeSlug(name, bots), home_ = `${root(home())}/${slug}`;
-  await exec("mkdir", ["-p", `${home_}/memory`, `${home_}/items`, `${home_}/automations`, `${home_}/outbox`, `${home_}/workers`, `${home_}/requests`, `${home_}/.claude/skills`]);
+  await exec("mkdir", ["-p", ...HOME_DIRS(home_)]);
   await exec("sh", ["-c", `cd "$1"; cp SOUL.md "$2/" 2>/dev/null; cp avatar.png "$2/" 2>/dev/null
 [ -d skills ] && cp -R skills/. "$2/.claude/skills/"; [ -d .claude/skills ] && cp -R .claude/skills/. "$2/.claude/skills/"
 for f in memory/*.md; do [ -f "$f" ] && cp "$f" "$2/memory/"; done; [ -f MEMORY.md ] && cp MEMORY.md "$2/"; true`, "sh", dir, home_]);
@@ -95,21 +120,46 @@ for f in memory/*.md; do [ -f "$f" ] && cp "$f" "$2/memory/"; done; [ -f MEMORY.
   return slug;
 }
 
+const BRING_OVER = "Bring it over instead of the usual setup: read every file there; write your SOUL.md from its persona and rules, and your MEMORY.md from what it remembered (one dated fact per line; leave out anything that looks like a password, key or token); "
+  + "make an automation, turned off, for each routine it ran; copy each skill into .claude/skills/<name>/SKILL.md. Then tell your owner, in a short list, what you brought over, what you left out and why, and what they should check before turning anything on.";
+
 /**
- * Makes a bot to take over one from another app, from the folder that bot wrote out (`EXPORT_PROMPT`)
- * and, when there is one, what it replied. The new bot's first turn reads those files itself.
+ * Makes a bot to take over one from another app. `from`: { app: "export", folder, files?, reply? } (the folder that bot
+ * wrote out for `EXPORT_PROMPT`, files dropped besides it, and what it replied) or
+ * { app: "openclaw" | "hermes" | "openbot", path, agent, oldName } (a bot the app keeps here).
+ * `look`: { agent, model, effort, permission, mascot, color, outfit, picture } for the new bot.
+ * The new bot's first turn reads those files itself.
  */
-export async function importExport(folder, reply, name, bots) {
-  if ((await exec("test", ["-d", folder])).code !== 0) throw new Error("Choose the folder the old bot made.");
-  const files = [];
-  if (String(reply ?? "").trim()) files.push({ path: "import/old-bot-reply.md", text: `${String(reply).trim()}\n` });
-  const kick = `Your owner made you to take over "${name}" from another app. Its files are in import/ in your home${files.length ? ", and what it wrote back is in import/old-bot-reply.md" : ""}. `
-    + "Bring it over instead of the usual setup: read every file there; write your SOUL.md from its persona and rules, and your MEMORY.md from what it remembered (one dated fact per line; leave out anything that looks like a password, key or token); "
-    + "make an automation, turned off, for each routine it ran; copy each skill into .claude/skills/<name>/SKILL.md. Then tell your owner, in a short list, what you brought over, what you left out and why, and what they should check before turning anything on.";
-  return createBot({ name, about: `Taking over from "${name}" in another app. (Being set up from its files.)`, agent: "claude", mascot: "A1", color: "#b3dbf4", kick, files, copy: { from: folder, to: "import" } }, bots);
+export async function importBot(from, name, look, bots) {
+  const label = IMPORT_APPS[from.app] ?? "another app";
+  const files = [], reply = String(from.reply ?? "").trim();
+  if (reply) files.push({ path: "import/old-bot-reply.md", text: `${reply}\n` });
+  let where;
+  const spec = {};
+  if (from.app === "export") {
+    if ((await exec("test", ["-d", from.folder])).code !== 0) throw new Error("Choose the folder the old bot made.");
+    spec.copy = { from: from.folder, to: "import" };
+    where = `Its files are in import/ in your home${reply ? ", and what it wrote back is in import/old-bot-reply.md" : ""}. `;
+  } else {
+    if ((await exec("test", ["-d", from.path])).code !== 0) throw new Error(`${from.oldName || "That bot"}'s folder isn't there any more.`);
+    spec.readable = { from: from.path, to: "import" };
+    where = `It is ${from.agent ? `"${from.agent}" ` : ""}in ${from.path.replace(home().replace(/\\/g, "/"), "~")}; its text files (without keys or logins) are copied to import/ in your home. `;
+  }
+  const extra = (from.files ?? []).filter(Boolean);
+  const kick = `Your owner made you to take over "${from.oldName || name}" from ${label}. ${where}${extra.length ? `Files your owner added are in import/files/. ` : ""}${BRING_OVER}`;
+  const slug = await createBot({ ...spec, name, about: `Taking over from "${from.oldName || name}" in ${label}. (Being set up from its files.)`, kick, files, ...look,
+    meta: { importedFrom: { app: from.app, path: from.folder ?? from.path, ...(from.agent ? { agent: from.agent } : {}), ...(extra.length ? { files: extra } : {}), name: from.oldName || name, ...(reply ? { reply: true } : {}) } } }, bots);
+  const dir = `${root(home())}/${slug}`;
+  if (extra.length) { await exec("mkdir", ["-p", `${dir}/import/files`]); for (const f of extra) await exec("cp", ["-R", f, `${dir}/import/files/`]); }
+  return slug;
 }
 
+/** The older entry point (the folder an old bot wrote out, and its reply): see `importBot`. */
+export const importExport = (folder, reply, name, bots, look = {}) => importBot({ app: "export", folder, reply }, name, { mascot: "A1", color: "#b3dbf4", agent: "claude", ...look }, bots);
+
 // ---- a bot's own picture ----
+
+const PICTURE_ERRORS = { type: "Herdr can't read that image. Try PNG or JPEG.", small: "Too small. Use an image at least 128 px.", big: "That image is over 10 MB." };
 
 /**
  * Checks an image and makes a bot's picture of it: a square from its center, as a 512 px PNG
@@ -118,43 +168,27 @@ export async function importExport(folder, reply, name, bots) {
  */
 export async function makePicture(file, key) {
   const ext = String(file).toLowerCase().split(".").pop();
-  if (!["png", "jpg", "jpeg", "webp", "gif", "avif", "icns"].includes(ext)) throw new Error("Herdr can't read that image. Try PNG or JPEG.");
-  const size = Number((await exec("sh", ["-c", 'stat -f %z "$1" 2>/dev/null || stat -c %s "$1"', "sh", file])).stdout.trim());
-  if (size > 10 * 1024 * 1024) throw new Error("That image is over 10 MB.");
-  const dims = (await exec("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file])).stdout;
-  const w = Number(/pixelWidth: (\d+)/.exec(dims)?.[1]), h = Number(/pixelHeight: (\d+)/.exec(dims)?.[1]);
-  if (!w || !h) throw new Error("Herdr can't read that image. Try PNG or JPEG.");
-  if (Math.min(w, h) < 128) throw new Error("Too small. Use an image at least 128 px.");
-  const dir = `${appHome()}/bot-avatars`, name = `${slugify(key)}-${Date.now()}.png`, side = Math.min(w, h);
+  if (!["png", "jpg", "jpeg", "webp", "gif", "avif", "icns"].includes(ext)) throw new Error(PICTURE_ERRORS.type);
+  if ((await fileSize(file)) > 10 * 1024 * 1024) throw new Error(PICTURE_ERRORS.big);
+  const dir = `${appHome()}/bot-avatars`, name = `${slugify(key)}-${Date.now()}.png`;
   await exec("mkdir", ["-p", dir]);
-  let r = await exec("sips", ["-s", "format", "png", "-c", String(side), String(side), file, "--out", `${dir}/${name}`]);
-  if (r.code === 0) r = await exec("sips", ["-Z", "512", `${dir}/${name}`]);
-  if (r.code !== 0) throw new Error("Herdr can't read that image. Try PNG or JPEG.");
+  try { await squarePng(file, `${dir}/${name}`, 512); }
+  catch (e) { throw new Error(PICTURE_ERRORS[e instanceof PictureError ? e.reason : "type"]); }
   return `bot-avatars/${name}`;
 }
 
 /** The system's own "choose a file" window, for a picture. Returns its path, or null when cancelled. */
 export async function chooseImage() {
-  const r = await exec("osascript", ["-e", 'POSIX path of (choose file with prompt "Choose a picture" of type {"public.image"})']);
-  return r.code === 0 ? r.stdout.trim() || null : null;
+  return (await pickFiles({ prompt: "Choose a picture" }))?.[0] ?? null;
 }
 /** The same, for a bot package. */
 export async function chooseZip() {
-  const r = await exec("osascript", ["-e", 'POSIX path of (choose file with prompt "Choose a bot package" of type {"public.zip-archive"})']);
-  return r.code === 0 ? r.stdout.trim() || null : null;
+  const file = (await pickFiles({ prompt: "Choose a bot package" }))?.[0] ?? null;
+  if (file && !/\.zip$/i.test(file)) throw new Error("Choose a .zip bot package.");
+  return file;
 }
-/** An image on the clipboard, saved as a PNG and returned as a path (null when there is none). macOS: osascript; Windows: PowerShell (System.Windows.Forms.Clipboard). */
-export async function clipboardImage() {
-  const out = `${home()}/.herdr/bots-state/.paste-${Date.now()}.png`;
-  await exec("mkdir", ["-p", `${home()}/.herdr/bots-state`]);
-  const r = IS_WINDOWS
-    ? await exec("powershell", ["-NoProfile", "-STA", "-NonInteractive", "-Command",
-      `Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $i = [System.Windows.Forms.Clipboard]::GetImage(); if (-not $i) { exit 3 }; $i.Save('${out.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)`])
-    : await exec("osascript", ["-e", `set f to (open for access POSIX file "${out}" with write permission)`, "-e", "try", "-e", "write (the clipboard as «class PNGf») to f", "-e", "close access f",
-      "-e", "on error", "-e", "close access f", "-e", 'error "no image"', "-e", "end try"]);
-  if (r.code !== 0) { await exec("rm", ["-f", out]); return null; }
-  return out;
-}
+/** An image on the clipboard, saved as a PNG and returned as a path (null when there is none). */
+export const clipboardImage = clipboardPng;
 
 /** Gives a bot its owner's own picture (a file's path), or takes it away again (null: back to its mascot). */
 export async function setPicture(b, file) {
