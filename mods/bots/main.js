@@ -167,7 +167,15 @@ export default class Bots extends View {
     try { await S.writeRoster(this.bots); await W.writeProjects(this.bots, projects); } catch {}
     for (const g of this.groups ?? []) { try { await G.tick(g, this.bots); } catch {} }
     // Gmail and Calendar triggers start a run like an automation does, in the Home Chat.
-    if (awake) { try { await Google.tick(this.bots, (b, rule, text) => R.runAutomation(b, { name: rule.name, prompt: `${rule.prompt}\n\n${text}`, runsIn: "home" }, "google")); } catch {} }
+    // It talks to Google, so it runs on its own (one at a time) and the rest of the tick doesn't wait for it.
+    if (awake && !this.googling) {
+      this.googling = true;
+      const bots = this.bots;
+      cx.spawn(async () => {
+        try { await Google.tick(bots, (b, rule, text) => R.runAutomation(b, { name: rule.name, prompt: `${rule.prompt}\n\n${text}`, runsIn: "home" }, "google")); } catch {}
+        this.googling = false;
+      });
+    }
     for (const b of this.bots) {
       const open = { name: `bots.open-${b.slug}` };
       try {
