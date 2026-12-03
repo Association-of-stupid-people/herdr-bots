@@ -16,7 +16,7 @@
 import { exec } from "./win.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf,
-  isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, HOME, STATUS_NAMES } from "./store.js";
+  isoNow, driverOf, listItems, patchItem, chatsOf, allChats, limitOf, claim, HOME, STATUS_NAMES } from "./store.js";
 import { uuid, identity, MEMORY_CAP } from "./bot.js";
 import { mail } from "./mail.js";
 import { parseFacts, keyOf, change, apply, record, log, looksSecret, countFacts } from "./memory.js";
@@ -691,6 +691,14 @@ export async function processRequests(b) {
         if (typeof data.focus === "string") look.focus = data.focus.slice(0, 500);
         await saveMeta(b, { look });
         did.push({ kind: "look", look });
+      } else if ((file === "import-plan.json" || file === "import-done.json") && String(data.app ?? "").trim()) {
+        // Orca's import cards (shared/bots/bot-import-cards.ts), shown in the chat that is working (transcript.js).
+        const chat = allChats(b).find((c) => ["working", "starting", "blocked"].includes(statusOf(b, c.id)))?.id ?? HOME;
+        const card = { id: uuid().slice(0, 8), at: Date.now(), chat, kind: file.replace(".json", ""), ...data };
+        await exec("mkdir", ["-p", stateDir(b)]);
+        const had = (await readTextFile(`${stateDir(b)}/chat-cards.jsonl`)) ?? "";
+        await put(`${stateDir(b)}/chat-cards.jsonl`, `${had}${had && !had.endsWith("\n") ? "\n" : ""}${JSON.stringify(card)}\n`);
+        did.push({ kind: "card", card });
       }
     }
     await exec("rm", ["-f", `${dir}/.doing-${file}`]);
