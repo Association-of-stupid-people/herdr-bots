@@ -237,7 +237,7 @@ function homeTab(v, b, t) {
 
 // ---- one item, opened ----
 
-function itemTab(v, b, i, t) {
+export function itemTab(v, b, i, t) {
   const all = v.itemsBy[b.slug] ?? [];
   const open = all.filter((x) => !closed(x)).sort((x, y) => x.n - y.n), list = closed(i) ? all.filter(closed) : open;
   const at = list.findIndex((x) => x.n === i.n);
@@ -254,7 +254,7 @@ function itemTab(v, b, i, t) {
     .child(v_flex().px(14).pt(4).pb(10).gap(6).flex_none().border_b(1).border_color(t.border)
       .child(h_flex().gap(6).items_center()
         .child(h_flex().id("item-back").h(22).pr(6).gap(4).items_center().rounded(6).cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.text_color(t.foreground))
-          .on_click((_e, cx) => v.closeItem(cx)).child(ic("arrow-left", 13, t.muted)).child("Home"))
+          .on_click((_e, cx) => v.closeItem(cx)).child(ic("arrow-left", 13, t.muted)).child(v.room ? "Back" : "Home"))
         .child(div().flex_1())
         .when(list.length > 1, (el) => el.child(div().text_size(11).text_color(t.dim).child(`${at + 1} / ${list.length}`))
           .child(iconButton("item-prev", "arrow-up", t, (cx) => v.openTheItem(list[(at - 1 + list.length) % list.length].n, cx)).tooltip("Previous item"))
