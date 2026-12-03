@@ -1113,6 +1113,7 @@ export default class Bots extends View {
     if (!b) return;
     const chat = this.chat;
     const key = `${b.slug}/${chat}/${S.chatsOf(b).find((c) => c.id === chat)?.session}`;
+    const depth = this.tx?.depth ?? 0;
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
@@ -1120,6 +1121,7 @@ export default class Bots extends View {
         const extras = await readExtras(b);
         const now = this.bot;
         if (!now || `${now.slug}/${this.chat}/${S.chatsOf(now).find((c) => c.id === this.chat)?.session}` !== key) return;
+        if (depth !== (this.tx?.depth ?? 0)) return; // "Load earlier" asked for more while this was read: its shorter list must not land last
         const users = items.filter((i) => i.kind === "user");
         this.pending = this.pending.filter((p) => !users.slice(p.base).some((u) => u.text === p.text));
         const tail = (list) => `${list[list.length - 1]?.id}/${list[list.length - 1]?.text?.length ?? 0}`;
@@ -1135,7 +1137,7 @@ export default class Bots extends View {
             if (text && last[b.slug]?.text !== text) setShared("bots.last", { ...last, [b.slug]: { text, at: said.at || Date.now() } });
             setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [b.slug]: Date.now() });
           }
-        }
+        } else if (this.tx.paging) this.tx.paging = false; // "Load earlier" found nothing more to show: the start is reached (the button hides once the file is all read)
         this.items = items;
         this.loadedKey = key;
         this.lastSt = S.statusOf(b, chat);
