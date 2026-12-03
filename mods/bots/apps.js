@@ -23,7 +23,8 @@ import { ic, spinner, small } from "./ui.js";
 import { tint } from "./controls.js";
 import { logo, iconTile, toolLogo, withBadge, pill, stepButton, stepHeader, heading, outcome, inputBox, caption, link } from "./appkit.js";
 
-const open = (url) => { exec("open", [url]).catch(() => {}); };
+// Only https pages open: an address that came from a server is not trusted to be a web page.
+const open = (url) => { if (/^https:\/\//i.test(String(url))) exec("open", [url]).catch(() => {}); };
 const words = (e) => String(e?.message ?? e);
 const input = (placeholder, value = "") => { const s = InputState.new({ placeholder, value }); s.on("change", (_e, cx) => cx.notify()); return s; };
 export const LINEAR = "https://mcp.linear.app/mcp";

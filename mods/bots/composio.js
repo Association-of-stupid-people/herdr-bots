@@ -170,7 +170,7 @@ export async function connect(b, slug) {
       await api(key, "PATCH", path, { auth_configs: { ...(cur?.config?.auth_configs ?? {}), [slug]: own.get(slug) } });
     }
     const link = await api(key, "POST", `${path}/link`, { toolkit: slug });
-    if (!link?.redirect_url) throw new ComposioError("down", "Composio sent an answer Herdr couldn’t read.");
+    if (!/^https:\/\//i.test(String(link?.redirect_url ?? ""))) throw new ComposioError("down", "Composio sent an answer Herdr couldn’t read.");
     return { url: link.redirect_url, accountId: link.connected_account_id };
   });
 }

@@ -15,7 +15,8 @@ import { ic, spinner } from "./ui.js";
 import { tint } from "./controls.js";
 import { pill, stepButton, stepHeader, heading, outcome, inputBox, caption, withBadge, toolLogo, letterTile, link, iconTile } from "./appkit.js";
 
-const open = (url) => { exec("open", [url]).catch(() => {}); };
+// Only https pages open: an address that came from a server is not trusted to be a web page.
+const open = (url) => { if (/^https:\/\//i.test(String(url))) exec("open", [url]).catch(() => {}); };
 const words = (e) => String(e?.message ?? e);
 /** A Composio app's tile: its brand mark when one is bundled, else its first letter (Composio's own logos are web images, which a mod can't draw). */
 const logoOf = (t, slug, name, size = "catalog") => (markOf(slug) ? toolLogo(t, slug, undefined, size) : markOf(name) ? toolLogo(t, name, undefined, size) : letterTile(t, name, size));
