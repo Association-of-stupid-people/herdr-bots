@@ -20,6 +20,7 @@ import { root, slugify, soulStarter, MEMORY_STARTER, kickoff, templateSoul } fro
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
+import { autoCommand } from "./autos.js";
 import * as M from "./memory.js";
 import * as Mail from "./mail.js";
 import * as C from "./chats.js";
@@ -616,7 +617,7 @@ export default class Bots extends View {
     this.gFilter = { bots: [], needs: false }; this.gOpen = {}; this.gMore = {};
     this.runs = []; this.results = []; this.history = []; this.topics = []; this.offers = []; this.tools = []; this.skills = [];
     this.turns = {}; // turn id -> its steps are shown
-    this.autos = []; this.workers = []; this.sugg = { looked: null, list: [] }; this.tidy = null;
+    this.autos = []; this.records = []; this.workers = []; this.sugg = { looked: null, list: [] }; this.tidy = null;
     this.asks = {}; this.perms = {}; this.firstSeen = {}; // what its agents ask in their terminals, by terminal
     this.disk = ""; // the shown file as last read or saved
     this.items = []; // the conversation, from the agent's own session
@@ -676,6 +677,7 @@ export default class Bots extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "pick") { this.quick(cx); continue; }
+        if (autoCommand(this, c, cx)) continue; // a pick of an automation's menu
         if (c === "closeview") { this.leave(cx); continue; }
         if (c === "new" && !this.leadsElsewhere()) newBotDialog();
         const target = this.bots.find((x) => x.slug === this.confirmFor);
@@ -784,6 +786,8 @@ export default class Bots extends View {
     if (!b || this.loading) return;
     if (this.shown() === b) C.keepSeen(this, b); // what the chat in front gets is seen
     if (this.side === "chats") C.refresh(this, cx);
+    // The runs of its automations are not watched: Home's rows say what they do now.
+    if (this.role === "panel" && Date.now() - (this.autosAt ?? 0) > 3000) { this.autosAt = Date.now(); this.reloadAutos(b, cx); }
     const st = S.statusOf(b, this.chat);
     const live = new Set();
     for (const t of this.askers(b)) {
@@ -852,6 +856,13 @@ export default class Bots extends View {
   get dirty() { return (this.side === "soul" || this.side === "memory") && this.editor.value() !== this.disk; }
   get openItem() { const b = this.bot; return b && this.item != null ? (this.itemsBy[b.slug] ?? []).find((i) => i.n === this.item) ?? null : null; }
 
+  // Its automations and their runs, again (they are not watched).
+  reloadAutos(b, cx) {
+    cx.spawn(async (cx) => {
+      try { const autos = await R.listAutomations(b), records = await R.runRecords(b); if (b.slug === this.sel) { this.autos = autos; this.records = records; cx.notify(); } } catch {}
+    });
+  }
+
   async reloadPanel(cx) {
     if (!this.bot) this.sel = (this.bots.find((b) => b.slug === shared("bots.shown")) ?? this.bots[0])?.slug ?? null;
     const b = this.bot;
@@ -859,6 +870,7 @@ export default class Bots extends View {
       if (!S.chatsOf(b).some((c) => c.id === this.chat)) this.chat = S.HOME;
       try { this.autos = await R.listAutomations(b); } catch { this.autos = []; }
       try { this.runs = await R.runHistory(b); this.results = await R.results(b); } catch { this.runs = []; this.results = []; }
+      try { this.records = await R.runRecords(b); } catch { this.records = []; }
       try { this.history = await M.history(b); this.topics = await M.topicFiles(b); } catch { this.history = []; this.topics = []; }
       try { this.offers = await W.offers(b); } catch { this.offers = []; }
       try { this.tools = await S.listTools(b); this.skills = await S.listSkills(b); } catch { this.tools = []; this.skills = []; }
@@ -1142,7 +1154,7 @@ export default class Bots extends View {
   }
   addAutomation(b) {
     this.narrowPanel = false; this.chat = S.HOME;
-    this.msg.set_value("Set up an automation: every weekday at 9, "); this.msg.focus();
+    this.msg.set_value("Set up an automation that "); this.msg.focus();
   }
   // An image on the clipboard, pasted into the message box: saved in the bot's folder and named in the message.
   pasteImage(cx) {

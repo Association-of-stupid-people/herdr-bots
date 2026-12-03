@@ -312,8 +312,22 @@ export async function post(g, text, bots, opts = {}) {
   if (started.length) await addTurns(g, started);
   return { post: message, bots: started.map((s) => s.bot) };
 }
-/** A schedule's post in a room (Orca: bot-group-automation-run.ts): the owner's post, marked as the automation's. `meta`: { name, thread? }. */
-export const postAutomation = (g, text, bots, meta = {}) => post(g, text, bots, { thread: meta.thread ?? "", automation: { name: meta.name ?? "Automation" } });
+/**
+ * A schedule's post in a room (Orca: bot-group-automation-run.ts): the owner's post, marked as the automation's,
+ * that only the automation's own member answers. `meta`: { name, file?, bot, thread? }. Throws when that member
+ * left the room or is paused. Returns { post, bots: [slug] }.
+ */
+export async function postAutomation(g, text, bots, meta = {}) {
+  const thread = meta.thread ?? "", b = bots.find((x) => x.slug === meta.bot);
+  if (!b || !g.members.includes(b.slug)) throw new Error(`${b?.name ?? "The bot"} is no longer a member of that group room, so the automation can't run there. Edit it to run somewhere else.`);
+  if (b.paused) throw new Error(`${b.name} is paused, so the automation didn't run. Resume it to run again.`);
+  const message = await append(g, { author: "owner", text, automation: { name: meta.name ?? "Automation", ...(meta.file ? { file: meta.file } : {}), bot: b.slug } }, thread);
+  const all = await messages(g, CONTEXT.messages + 5, thread), chat = roomChat(g, thread), started = [];
+  if (!roomsOf(b).some((r) => r.id === chat)) await joinRoom(b, chat, roomLabel(g, thread));
+  await startTurn(g, b, message, all, thread, started);
+  if (started.length) await addTurns(g, started);
+  return { post: message, bots: started.map((x) => x.bot) };
+}
 
 // What a member said in its turn: the last text after what started it. Another agent's chat is read as far as Herdr can read it.
 async function said(b, chat) {

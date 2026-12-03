@@ -13,8 +13,8 @@ import { describe, next } from "./cron.js";
 import { ORANGE, CLEAR, QUICK, clip, ago, ic, picture, button, iconButton, small, lookOf, spinner } from "./ui.js";
 import { whenLabel } from "./dialogs.js";
 import { soulTab, memoryTab, settingsTab } from "./files.js";
-import { reviewDialog } from "./nav.js";
 import { chatsTab } from "./chats.js";
+import { autosSection } from "./autos.js";
 
 const SECTIONS = [["needs_you", "Needs you"], ["working", "In progress"], ["waiting", "Waiting"], ["planned", "Planned"],
   ["snoozed", "Snoozed"], ["stale", "Stale"], ["closed", "Closed"]];
@@ -165,40 +165,8 @@ function homeTab(v, b, t) {
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { v.more = { ...(v.more ?? {}), workers: 50 }; cx.notify(); }).child(`Show ${workers.length - (v.more?.workers ?? 5)} more`));
   }
 
-  // Automations: memory upkeep and Look around first, then its schedules, then what it waits for.
-  const autos = v.autos ?? [], look = W.lookOf(b), lastRun = (name) => [...(v.runs ?? [])].reverse().find((r) => r.name === name && r.outcome !== "started");
-  const ran = (r) => (r ? (r.outcome === "failed" ? "Failed" : r.outcome === "skipped" ? "Skipped" : `Ran ${dayTime(r.at)}`) : "");
-  const rows = [];
-  if (b.tidy && b.tidy !== "off") rows.push({ key: "tidy", name: "Tidy memory", line: v.running?.[b.slug] === "tidy" ? "Tidying…" : `${b.tidy === "weekly" ? "Once a week" : "Each night"}, after 3 AM${v.tidy?.last ? ` · last ${dayTime(v.tidy.last)}` : ""}`, rank: 2, icon: "archive",
-    run: (cx) => v.background(b, "tidy", cx), more: () => (v.tidy?.historyId ? reviewDialog(b.slug) : null) });
-  if (look.on) { const due = W.nextLook(b); rows.push({ key: "look", name: "Look around", line: v.running?.[b.slug] === "look" ? "Looking…" : due ? `Next: ${whenLabel(due)}${look.weekdays ? " · weekdays" : ""}` : "Paused", rank: 2, icon: "eye", run: (cx) => v.background(b, "look", cx) }); }
-  for (const a of autos) {
-    const last = lastRun(a.name), at = a.at ?? (a.enabled && a.valid ? next(a.cron, Date.now()) : null);
-    const state = !a.valid ? "invalid" : !a.enabled ? "paused" : last?.outcome === "failed" ? "failed" : "on";
-    rows.push({ key: a.file, a, name: a.name, rank: state === "failed" ? 0 : state === "paused" ? 9 : a.at != null ? 5 : 3, at: at ?? Infinity, state,
-      line: !a.valid ? "Its time can't be read" : a.at != null ? `Waiting · until ${whenLabel(a.at)}` : `${a.enabled ? (at ? `Next: ${whenLabel(at)} · ` : "") : "Paused · "}${describe(a.cron)}${last ? ` · ${ran(last)}` : ""}`,
-      icon: a.at != null ? "alarm" : state === "paused" ? "pause" : "calendar-clock" });
-  }
-  rows.sort((x, y) => x.rank - y.rank || (x.at ?? 0) - (y.at ?? 0));
-  if (rows.length || v.adding) {
-    const paused = rows.filter((r) => r.state === "paused").length, cap = v.more?.autos ?? 5;
-    out.push(h_flex().h(30).px(8).mt(6).gap(6).flex_none().items_center()
-      .child(div().flex_1().text_size(12).font_semibold().text_color(t.muted).child("Automations"))
-      .child(iconButton("auto-add", "plus", t, () => v.addAutomation(b)).tooltip("New automation")));
-    for (const r of rows.slice(0, cap)) out.push(h_flex().id(`auto-${r.key}`).px(8).py(5).gap(8).flex_none().items_center().rounded(6).hover((s) => s.bg(t.hover))
-      .child(ic(r.icon, 14, r.state === "failed" ? t.ansi1 : r.state === "paused" ? t.dim : t.muted))
-      .child(v_flex().flex_1().min_w(0)
-        .child(div().text_size(13).truncate().text_color(r.state === "paused" ? t.muted : t.foreground).child(r.name))
-        .child(div().text_size(11.5).truncate().text_color(r.state === "failed" || r.state === "invalid" ? t.ansi1 : t.dim).child(r.line)))
-      .when(Boolean(r.run), (el) => el.child(iconButton(`auto-run-${r.key}`, "play", t, r.run).tooltip(r.key === "look" ? "Look now" : "Tidy now")))
-      .when(Boolean(r.more), (el) => el.child(iconButton(`auto-more-${r.key}`, "history", t, r.more).tooltip("Review the last tidy-up")))
-      .when(Boolean(r.a), (el) => el
-        .child(iconButton(`auto-run-${r.key}`, "play", t, (cx) => v.act(cx, () => R.runAutomation(b, r.a))).tooltip("Run now"))
-        .when(r.a?.at == null, (x) => x.child(small(`auto-toggle-${r.key}`, r.a.enabled ? "Pause" : "Resume", t, (cx) => v.act(cx, () => R.saveAutomation(b, { ...r.a, enabled: !r.a.enabled })))))
-        .child(iconButton(`auto-del-${r.key}`, "trash", t, (cx) => v.act(cx, () => R.removeAutomation(b, r.a))).tooltip(r.a?.at != null ? "Cancel this wait" : "Delete"))));
-    if (rows.length > cap) out.push(h_flex().id("more-autos").h(26).pl(30).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
-      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { v.more = { ...(v.more ?? {}), autos: 100 }; cx.notify(); }).child(`All ${rows.length} automations${paused ? ` · ${paused} paused` : ""}`));
-  }
+  // Automations: memory upkeep and Look around first, then its schedules, then what it waits for (autos.js).
+  out.push(...autosSection(v, b, t));
 
   // Suggestions from Look around. Hidden while there are none and it isn't looking.
   const open = (v.sugg?.list ?? []).filter((s) => s.state === "open");
