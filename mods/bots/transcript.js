@@ -743,8 +743,7 @@ function importDoneCard(c, r) {
     .child(h_flex().justify_end().child(button(`${c.key}imp-open-${r.id}`, "Open", t, (cx) => { v.side = "home"; v.narrowPanel = true; v.tab?.("home", cx); })));
 }
 async function markCard(b, id, patch) {
-  const file = `${S.stateDir(b)}/chat-cards.jsonl`, had = (await readTextFile(file)) ?? "";
-  await S.put(file, `${had}${had && !had.endsWith("\n") ? "\n" : ""}${JSON.stringify({ id, ...patch })}\n`);
+  await S.appendLine(`${S.stateDir(b)}/chat-cards.jsonl`, JSON.stringify({ id, ...patch }));
 }
 
 // ---- what its agents ask ----

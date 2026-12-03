@@ -10,7 +10,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { checking, knownAgents, readTextFile, openOverlay, props, run } from "herdr";
+import { checking, knownAgents, openOverlay, props, run } from "herdr";
 import * as S from "./store.js";
 import { ic, button, clip } from "./ui.js";
 
@@ -53,8 +53,7 @@ export function buildPrompt(source, mode) {
 }
 
 async function addCard(b, card) {
-  const file = `${S.stateDir(b)}/chat-cards.jsonl`, had = (await readTextFile(file)) ?? "";
-  await S.put(file, `${had}${had && !had.endsWith("\n") ? "\n" : ""}${JSON.stringify(card)}\n`);
+  await S.appendLine(`${S.stateDir(b)}/chat-cards.jsonl`, JSON.stringify(card));
 }
 
 export function initHandoff(v, cx0, p) {

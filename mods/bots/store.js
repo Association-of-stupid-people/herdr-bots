@@ -39,6 +39,11 @@ export async function put(path, text) {
   if (now !== text) await writeTextFile(path, text, now);
 }
 
+/** Adds one line (a JSON row) to a file in a single append, so two writers never replace each other's rows. */
+export async function appendLine(path, line) {
+  await exec("sh", ["-c", 'mkdir -p "${2%/*}"; printf "%s\\n" "$1" >> "$2"', "sh", line, path]);
+}
+
 /** `put` for a file that holds a secret: owner-only (0600) from its first byte, in a bots-state folder only the owner can open (0700). */
 export async function putPrivate(path, text) {
   const lock = ["-c", 'umask 077; mkdir -p "${1%/*}"; chmod 700 "$2" "${1%/*}" 2>/dev/null; [ -e "$1" ] || : > "$1"; chmod 600 "$1"', "sh", path, `${home()}/.herdr/bots-state`];
@@ -786,7 +791,7 @@ export async function forkChat(b, chat, atUuid) {
     }
   } else {
     let items = await transcript(b, chat);
-    const cut = atUuid ? items.findIndex((i) => i.id === atUuid) : -1;
+    const cut = atUuid ? items.map((i) => i.uuid === atUuid || i.id === atUuid).lastIndexOf(true) : -1; // OpenClaude rows are `${uuid}-${n}`: match the entry uuid too, through its last row
     if (cut >= 0) items = items.slice(0, cut + 1);
     const said = items.filter((i) => i.kind === "user" || i.kind === "text").map((i) => `${i.kind === "user" ? "Owner" : b.name}: ${i.text}`).join("\n\n");
     if (said) seed = said.length > 12000 ? `…${said.slice(-12000)}` : said;
