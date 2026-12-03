@@ -74,19 +74,18 @@ const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const two = (n) => String(n).padStart(2, "0");
 
-/** "Weekdays 9:00", "Daily 18:30", "Hourly", "Mondays 9:00", else the cron line itself. */
+/** Orca's words for a schedule: "Hourly at :15", "Daily at 9:00 AM", "Weekdays at 9:00 AM", "Mondays at 9:00 AM", else the cron line itself. */
 export function describe(cron) {
   const p = String(cron ?? "").trim().split(/\s+/);
   if (p.length !== 5 || !parse(cron)) return String(cron ?? "");
   const [m, h, dom, mon, dow] = p;
   if (dom !== "*" || mon !== "*") return cron;
-  if (/^\d+$/.test(m) && h === "*" && dow === "*") return m === "0" ? "Hourly" : `Hourly at :${two(m)}`;
+  if (/^\d+$/.test(m) && h === "*" && dow === "*") return `Hourly at :${two(m)}`;
   if (!/^\d+$/.test(m) || !/^\d+$/.test(h)) return cron;
-  const at = `${Number(h)}:${two(m)}`;
-  if (dow === "*") return `Daily ${at}`;
-  if (dow === "1-5") return `Weekdays ${at}`;
-  if (dow === "0,6" || dow === "6,0" || dow === "6,7") return `Weekends ${at}`;
-  if (/^[0-7]$/.test(dow)) return `${LONG[Number(dow) % 7]}s ${at}`;
+  const at = `${Number(h) % 12 || 12}:${two(m)} ${Number(h) < 12 ? "AM" : "PM"}`;
+  if (dow === "*") return `Daily at ${at}`;
+  if (dow === "1-5") return `Weekdays at ${at}`;
+  if (/^[0-7]$/.test(dow)) return `${LONG[Number(dow) % 7]}s at ${at}`;
   return cron;
 }
 
@@ -98,3 +97,49 @@ export function when(ms, now = Date.now()) {
   if (s < 86400 && d.getDate() === new Date(now).getDate()) return `today ${hm}`;
   return `${DAYS[d.getDay()]} ${hm}`;
 }
+
+// ---- the editor's presets (Orca: automation-schedules.ts, AutomationSchedulePicker.tsx) ----
+
+/** The schedule choices of the editor: [key, label] (Orca's order). */
+export const PRESETS = [["hourly", "Hourly"], ["daily", "Daily"], ["weekdays", "Weekdays"], ["weekly", "Weekly"], ["custom", "Custom cron"]];
+
+/** The cron line of a preset: the minute (hourly), the hour and minute, and the weekday (0 is Sunday) for weekly. */
+export function build(preset, hour = 9, minute = 0, dow = 1) {
+  if (preset === "hourly") return `${minute} * * * *`;
+  if (preset === "weekdays") return `${minute} ${hour} * * 1-5`;
+  if (preset === "weekly") return `${minute} ${hour} * * ${dow}`;
+  return `${minute} ${hour} * * *`;
+}
+
+/** What a cron line is, for the editor: { preset, hour, minute, dow }; what no preset makes is "custom". */
+export function presetOf(cron) {
+  const p = String(cron ?? "").trim().split(/\s+/);
+  const base = { preset: "custom", hour: 9, minute: 0, dow: 1 };
+  if (p.length !== 5 || !parse(cron)) return base;
+  const [m, h, dom, mon, dow] = p;
+  if (dom !== "*" || mon !== "*" || !/^\d+$/.test(m)) return base;
+  const minute = Number(m);
+  if (h === "*" && dow === "*") return { ...base, preset: "hourly", minute };
+  if (!/^\d+$/.test(h)) return base;
+  const hour = Number(h);
+  if (dow === "*") return { ...base, preset: "daily", hour, minute };
+  if (dow === "1-5") return { ...base, preset: "weekdays", hour, minute };
+  if (/^[0-7]$/.test(dow)) return { ...base, preset: "weekly", hour, minute, dow: Number(dow) % 7 };
+  return base;
+}
+
+/** The five fields of a cron line, for the chips under its box ("..." where one isn't typed yet). */
+export const fieldsOf = (cron) => { const p = String(cron ?? "").trim().split(/\s+/).filter(Boolean); return [0, 1, 2, 3, 4].map((i) => p[i] ?? "..."); };
+export const FIELD_NAMES = ["Minute", "Hour", "Day", "Month", "Weekday"];
+
+/** The line under the cron box: { kind: "empty" | "invalid" | "valid", label } (Orca's words). */
+export function check(cron) {
+  const text = String(cron ?? "").trim();
+  if (!text) return { kind: "empty", label: "Enter a five-field cron." };
+  if (!parse(text)) return { kind: "invalid", label: "Enter a valid five-field cron before saving." };
+  const said = describe(text);
+  return { kind: "valid", label: said === text ? "Valid custom cron" : said };
+}
+
+/** The weekdays, Sunday first (the editor's Day select). */
+export const WEEKDAYS = LONG;

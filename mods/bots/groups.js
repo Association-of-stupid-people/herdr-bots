@@ -214,6 +214,23 @@ export async function post(g, text, bots) {
 }
 
 /**
+ * An automation's run in the room: its prompt is posted as the owner's, marked `automation: { name, file, bot }`,
+ * and only the automation's own member takes the turn (Orca: bot-group-automation-run.ts). Throws when it left the
+ * room or is paused. Returns { post, bots: [slug] }.
+ */
+export async function postAutomation(g, text, bots, meta) {
+  const b = bots.find((x) => x.slug === meta.bot);
+  if (!b || !g.members.includes(b.slug)) throw new Error(`${b?.name ?? "The bot"} is no longer a member of that group room, so the automation can't run there. Edit it to run somewhere else.`);
+  if (b.paused) throw new Error(`${b.name} is paused, so the automation didn't run. Resume it to run again.`);
+  const message = await append(g, { author: "owner", text, automation: { name: meta.name, file: meta.file, bot: meta.bot } });
+  const all = await messages(g, CONTEXT.messages + 5);
+  if (!roomsOf(b).some((r) => r.id === roomChat(g))) await joinRoom(b, roomChat(g), g.name);
+  await deliver(g, b, message, all);
+  await addTurns(g, [{ bot: b.slug, root: message.seq, at: Date.now() }]);
+  return { post: message, bots: [b.slug] };
+}
+
+/**
  * Moves the room's turns along: a member whose turn has ended has its final message put in the
  * room, and the members that reply @-mentions are asked to take a turn under the same post
  * (unless the room was stopped after that post). Whoever replaces the turns file first does it.
