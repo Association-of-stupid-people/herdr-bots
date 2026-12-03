@@ -21,6 +21,10 @@ import { initTip, renderTip } from "./tips.js";
 import { faces } from "./side.js";
 import { initPage, renderPage, initEdit, renderEdit, initAuto, renderAuto } from "./autos.js";
 import { picker } from "./pictures.js";
+import { initSnooze, renderSnooze, whenLabel, snoozePresets } from "./snooze.js";
+import { initHand, renderHand } from "./hand.js";
+
+export { whenLabel, snoozePresets };
 
 export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "history", "tip", "autos", "autoedit", "autodelete"];
 const close = () => closeOverlay(props()?.overlay);
@@ -30,27 +34,6 @@ const field = (state, t, h = 34) => div().h(h).px(10).flex().items_center().roun
 const frame = (id, t) => v_flex().id(id).size_full().bg(t.surface).text_color(t.foreground).text_size(13);
 const head = (title, t, detail) => v_flex().px(20).pt(18).pb(4).gap(4).flex_none()
   .child(div().text_size(15).font_semibold().child(title)).when(Boolean(detail), (el) => el.child(div().text_size(12.5).text_color(t.muted).child(detail)));
-
-// ---- snooze times (Orca: bot-item-snooze.ts) ----
-
-const two = (n) => String(n).padStart(2, "0");
-const clock = (d) => `${d.getHours() % 12 || 12}:${two(d.getMinutes())} ${d.getHours() < 12 ? "AM" : "PM"}`;
-/** A snooze time as its menu shows it: "6:00 PM" today, "Thu 9:00 AM" within six days, else "Nov 30, 9:00 AM". */
-export function whenLabel(ms, now = Date.now()) {
-  const d = new Date(ms), n = new Date(now);
-  if (d.toDateString() === n.toDateString()) return clock(d);
-  if (ms - now < 6 * 86400000) return `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} ${clock(d)}`;
-  return `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]} ${d.getDate()}, ${clock(d)}`;
-}
-/** The snooze choices: [{ key, label, at }]. After 5 PM, "Later today" becomes "In 3 hours" (on the hour). `week`: with "In a week". */
-export function snoozePresets(now = new Date(), week = false) {
-  const at = (days, h) => { const d = new Date(now); d.setDate(d.getDate() + days); d.setHours(h, 0, 0, 0); return d.getTime(); };
-  const later = now.getHours() >= 17
-    ? { key: "later", label: "In 3 hours", at: (() => { const d = new Date(now.getTime() + 3 * 3600000); if (d.getMinutes() || d.getSeconds()) d.setHours(d.getHours() + 1, 0, 0, 0); return d.getTime(); })() }
-    : { key: "later", label: "Later today", at: at(0, 18) };
-  const toMonday = ((8 - now.getDay()) % 7) || 7; // on a Monday: the next one
-  return [later, { key: "tomorrow", label: "Tomorrow", at: at(1, 9) }, { key: "monday", label: "Monday", at: at(toMonday, 9) }, ...(week ? [{ key: "week", label: "In a week", at: at(7, 9) }] : [])];
-}
 
 // ---- starting each role ----
 
@@ -80,10 +63,7 @@ export function initDialog(v, cx) {
     if (checking()) return;
     v.text.focus(); cx.timer.after(300, () => v.text.focus());
   } else if (role === "snooze") {
-    const t = new Date(Date.now() + 86400000);
-    v.date = InputState.new({ placeholder: "YYYY-MM-DD", value: `${t.getFullYear()}-${two(t.getMonth() + 1)}-${two(t.getDate())}` });
-    v.time = InputState.new({ placeholder: "HH:MM", value: "09:00" });
-    v.date.on("change", (_e, cx) => cx.notify()); v.time.on("change", (_e, cx) => cx.notify());
+    initSnooze(v);
   } else if (role === "group") {
     v.picked = []; v.group = null; v.busy = false; v.all = [];
     v.gName = InputState.new({ placeholder: "Name your group", value: "" });
@@ -109,11 +89,7 @@ export function initDialog(v, cx) {
       cx.notify();
     });
   } else if (role === "hand") {
-    v.all = []; v.to = p.space?.bot ?? null; v.space = spaces().find((s) => s.active)?.id ?? spaces()[0]?.id ?? null; v.busy = false;
-    v.goal = InputState.new({ placeholder: "e.g. get it merged by Friday", value: "" });
-    if (checking()) return;
-    cx.spawn(async (cx) => { try { v.all = await S.listBots(); } catch {} if (!v.to) v.to = v.all[0]?.slug ?? null; cx.notify(); });
-    cx.timer.after(400, (cx) => cx.notify());
+    initHand(v, cx, p);
   } else if (role === "importapp") {
     v.folder = null; v.busy = false; v.copied = false;
     v.iName = InputState.new({ placeholder: "Name", value: "" });
@@ -124,7 +100,7 @@ export function initDialog(v, cx) {
 }
 
 export function renderDialog(v, t) {
-  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport, history: renderHistory, tip: renderTip, autos: renderPage, autoedit: renderEdit, autodelete: renderAuto }[v.role](v, t);
+  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: (v, t) => renderSnooze(v, t, { frame, head, answer, close, props }), group: renderGroup, review: renderReview, hand: (v, t) => renderHand(v, t, { frame, head, close, open: openPanel }), importapp: renderImport, history: renderHistory, tip: renderTip, autos: renderPage, autoedit: renderEdit, autodelete: renderAuto }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
 }
 
@@ -300,29 +276,6 @@ function renderAsk(v, t) {
         .when(!ok, (el) => el.opacity(0.45)).child(p.ok ?? "Save")));
 }
 
-// ---- Snooze until ----
-
-function renderSnooze(v, t) {
-  const p = props() ?? {}, now = new Date();
-  const typed = Date.parse(`${v.date.value().trim()}T${v.time.value().trim()}:00`);
-  let at = Number.isFinite(typed) ? typed : NaN;
-  if (Number.isFinite(at) && at <= Date.now()) at += 86400000 * Math.ceil((Date.now() - at) / 86400000 + 0.0001); // a time already past rolls forward
-  const ok = Number.isFinite(at) && at - Date.now() <= 366 * 86400000;
-  return frame("bots-snooze", t)
-    .child(head("Snooze until", t, p.title))
-    .child(v_flex().px(14).pt(6).gap(2).flex_1().min_h(0)
-      .children(snoozePresets(now, true).map((s) => h_flex().id(`snooze-${s.key}`).h(34).px(8).gap(8).flex_none().items_center().rounded(7).cursor_pointer().hover((x) => x.bg(t.hover))
-        .on_click(() => answer(s.at)).child(ic("clock", 13, t.muted)).child(div().flex_1().child(s.label)).child(div().text_size(12).text_color(t.dim).child(whenLabel(s.at)))))
-      .child(div().px(8).pt(12).pb(5).text_size(11.5).text_color(t.dim).child("Custom time"))
-      .child(h_flex().px(8).gap(8).items_center()
-        .child(div().w(130).child(field(v.date, t, 30))).child(div().w(84).child(field(v.time, t, 30)))
-        .child(div().flex_1().text_size(12).text_color(ok ? t.muted : t.ansi1).child(ok ? whenLabel(at) : Number.isFinite(at) ? "At most a year from now." : "A date and a time, like 2026-12-01 09:00.")))
-      .child(div().px(8).pt(6).text_size(11.5).text_color(t.dim).child("Snoozing hides the item until then. The bot is not told.")))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
-      .child(button("snooze-no", "Cancel", t, () => close()))
-      .child(button("snooze-yes", "Snooze", t, () => { if (ok) answer(at); }, true)));
-}
-
 // ---- a group's members ----
 
 function renderGroup(v, t) {
@@ -407,54 +360,6 @@ function renderReview(v, t) {
       .child(button("review-history", "Open history", t, () => { close(); if (b) openPanel({ slug: b.slug, side: "memory", memory: "history" }, b.name); }))
       .child(div().flex_1())
       .child(button("review-done", "Done", t, () => close(), true)));
-}
-
-// ---- handing a space to a bot ----
-
-// The space being handed over, as the dialog and the message describe it.
-function handed(v) {
-  const space = spaces().find((s) => s.id === v.space) ?? null;
-  const tabs = new Set((space?.tabs ?? []).map((c) => c.id));
-  const agents = panes().filter((p) => tabs.has(p.tab) && p.program?.agent).map((p) => ({ name: p.program.name, address: p.terminal, title: String(p.title ?? "").replace(/^[^\p{L}\p{N}]+/u, ""), status: terminals().find((x) => x.address === p.terminal)?.status ?? "open" }));
-  return { space, agents, folder: panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || space?.folder || "" };
-}
-
-/** Hands the picked space to the picked bot: the bot is told what it now looks after, and its view opens. */
-export function handOver(v, cx) {
-  const { space, agents, folder } = handed(v), to = v.all.find((b) => b.slug === v.to) ?? null;
-  if (!space || !to || v.busy) return;
-  v.busy = true;
-  cx.spawn(async (cx) => {
-    try {
-      const goal = v.goal.value().trim();
-      const list = agents.map((a) => `- ${a.name}${a.title ? ` "${a.title.slice(0, 80)}"` : ""} (${a.status}), terminal ${a.address}`).join("\n");
-      await mail(to, `[Herdr handed over] ${space.name}\n[Herdr: your owner just handed you the workspace ${JSON.stringify(space.name)}${folder ? ` (folder ${folder}${space.machine ? `, on the machine ${space.machine}` : ""})` : ""}. It stays where it is; it is yours to look after now.${agents.length ? ` Its agents keep running:\n${list}\nTo see what one is doing, run \`hc read <terminal> --lines 80\`; to tell it something, \`hc send -- <terminal> "<your message>"\`.` : " It has no agents running."} Add an item for it.]\n\n${goal ? `Your owner's words:\n\n${goal}` : `Reply exactly: "I've taken over ${space.name} (${agents.length} ${agents.length === 1 ? "agent" : "agents"}). What should I do with it?"`}`);
-      close(); openPanel({ slug: to.slug }, to.name);
-      return;
-    } catch (e) { v.note = String(e?.message ?? e); }
-    v.busy = false; cx.notify();
-  });
-  cx.notify();
-}
-
-function renderHand(v, t) {
-  const { space, agents } = handed(v);
-  const about = !agents.length ? "It has no agents running." : agents.length === 1 ? "Its agent keeps running and works for the bot." : `Its ${agents.length} agents keep running and work for the bot.`;
-  return frame("bots-hand", t)
-    .child(head(space ? `Hand ${space.name} to a bot` : "Hand a space to a bot", t, about))
-    .child(v_flex().px(20).pt(8).gap(4).flex_1().min_h(0).overflow_y_scrollbar()
-      .child(div().pb(2).text_size(11.5).text_color(t.dim).child("Space"))
-      .child(pills("hand-space", spaces().slice(0, 12).map((s) => [s.id, s.name]), v.space ?? "", t, (key, cx) => { v.space = key; cx.notify(); }))
-      .child(div().pt(10).pb(2).text_size(11.5).text_color(t.dim).child("Bot"))
-      .children(v.all.map((b) => h_flex().id(`hand-${b.slug}`).h(40).px(6).gap(10).flex_none().items_center().rounded(8).cursor_pointer().bg(v.to === b.slug ? t.selected : CLEAR)
-        .hover((s) => s.bg(v.to === b.slug ? t.selected : t.hover)).on_click((_e, cx) => { v.to = b.slug; cx.notify(); })
-        .child(picture(lookOf(b), 26)).child(div().flex_1().truncate().child(b.name)).when(v.to === b.slug, (el) => el.child(ic("check", 14, t.accent)))))
-      .child(div().pt(10).pb(5).text_size(11.5).text_color(t.dim).child("What should it do with this? (optional)"))
-      .child(field(v.goal, t))
-      .when(Boolean(v.note), (el) => el.child(div().pt(6).text_size(12).text_color(t.ansi1).child(v.note))))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
-      .child(button("hand-no", "Cancel", t, () => close()))
-      .child(button("hand-yes", v.busy ? "Handing over…" : "Hand over", t, (cx) => handOver(v, cx), true)));
 }
 
 // ---- a bot from another app ----

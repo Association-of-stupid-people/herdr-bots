@@ -20,7 +20,7 @@ import { root, slugify, soulStarter, MEMORY_STARTER, kickoff, templateSoul } fro
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
-import { autoCommand } from "./autos.js";
+import { autoCommand, openAutomation } from "./autos.js";
 import * as M from "./memory.js";
 import * as Mail from "./mail.js";
 import * as C from "./chats.js";
@@ -34,6 +34,9 @@ import * as G from "./groups.js";
 import { DIALOGS, initDialog, renderDialog, snoozePresets, whenLabel } from "./dialogs.js";
 import { importPackage, chooseZip } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
+import * as IT from "./items.js";
+import * as P from "./pickers.js";
+import { lineOf as itemLine } from "./itemview.js";
 const SECTION_ORDER = ["needs_you", "working", "waiting", "planned", "snoozed", "stale", "closed"];
 import { renderBot } from "./panel.js";
 import { next as cronNext } from "./cron.js";
@@ -104,6 +107,7 @@ export default class Bots extends View {
       for (const b of this.bots) {
         this.workersBy[b.slug] = await W.listWorkers(b);
         this.itemsBy[b.slug] = await S.listItems(b, new Set(this.workersBy[b.slug].filter(W.workerLive).map((w) => w.item).filter(Boolean)));
+        (this.itemsLoaded ??= {})[b.slug] = true;
         this.purpose[b.slug] = await S.purposeOf(b);
         if (this.leads()) { try { await S.writeDigest(b, this.itemsBy[b.slug], this.workersBy[b.slug]); } catch {} }
         if (this.role === "sidebar") {
@@ -634,10 +638,14 @@ export default class Bots extends View {
     initComposer(this, cx);
     this.chatQuery = InputState.new({ placeholder: "Search chats and workers", value: "" });
     this.chatQuery.on("change", (_e, cx) => C.onQuery(this, cx));
-    this.reply = TextareaState.new({ placeholder: "Reply, or add a comment…", value: "" });
-    this.reply.set_auto_grow(1, 6);
-    this.reply.on("submit", (e, cx) => { if (!e?.shift) this.answer(this.reply.value().trim(), cx); });
-    this.reply.on("change", (_e, cx) => cx.notify());
+    // The item's comment box. A placeholder is fixed when a state is made, so each variant has its own state and the box swaps between them.
+    this.replies = {}; this.reply = this.replyState(IT.placeholderFor(null, ""));
+    this.other = InputState.new({ placeholder: "Other…", value: "" }); // the open question's own answer
+    this.other.on("submit", (_e, cx) => { const text = this.other.value().trim(); if (text) this.answerLine(text, cx); });
+    this.other.on("change", (_e, cx) => cx.notify());
+    this.itemFocus = cx.focus_handle(); this.itemScroll = ScrollHandle.new(); // the open item's keys and scrolling
+    this.filter = { needs: false, chats: new Set() }; // Home's filter
+    this.pendingBy = {}; this.workerNotes = {}; this.lookSteps = []; this.itemsLoaded = {}; this.replyNote = null;
     this.roomMsg = TextareaState.new({ placeholder: "Message the group, @ to mention a bot", value: "" });
     this.roomMsg.set_auto_grow(1, 8);
     this.roomMsg.on("submit", (e, cx) => { if (!e?.shift) this.postRoom(cx); });
@@ -786,6 +794,7 @@ export default class Bots extends View {
     if (this.side === "chats") C.refresh(this, cx);
     // The runs of its automations are not watched: Home's rows say what they do now.
     if (this.role === "panel" && Date.now() - (this.autosAt ?? 0) > 3000) { this.autosAt = Date.now(); this.reloadAutos(b, cx); }
+    this.workerTick(b, cx);
     const st = S.statusOf(b, this.chat);
     const live = new Set();
     for (const t of this.askers(b)) {
@@ -851,6 +860,27 @@ export default class Bots extends View {
     });
   }
 
+  // Every second and a half, with the shown bot: a worker's time and latest line, and the steps of a look that runs.
+  workerTick(b, cx) {
+    const live = (this.workers ?? []).filter(W.workerLive), now = Date.now();
+    if (live.length) {
+      if (!this.noting && now - (this.notedAt ?? 0) > 5000) {
+        this.noting = true; this.notedAt = now;
+        cx.spawn(async (cx) => {
+          for (const w of live) { try { const n = await IT.workerNote(w); if (n) this.workerNotes[w.n] = n; } catch {} }
+          this.noting = false; cx.notify();
+        });
+      } else cx.notify();
+    }
+    if (this.running?.[b.slug] === "look") {
+      this.lookSince ??= now;
+      if (!this.stepping && now - (this.steppedAt ?? 0) > 3000) {
+        this.stepping = true; this.steppedAt = now;
+        cx.spawn(async (cx) => { try { this.lookSteps = await IT.lookSteps(b, this.lookSince); } catch {} this.stepping = false; cx.notify(); });
+      }
+    } else { this.lookSince = null; if (this.lookSteps?.length) { this.lookSteps = []; cx.notify(); } }
+  }
+
   get bot() { return this.bots.find((b) => b.slug === this.sel) ?? null; }
   get dirty() { return (this.side === "soul" || this.side === "memory") && this.editor.value() !== this.disk; }
   get openItem() { const b = this.bot; return b && this.item != null ? (this.itemsBy[b.slug] ?? []).find((i) => i.n === this.item) ?? null : null; }
@@ -876,6 +906,8 @@ export default class Bots extends View {
       try { this.workers = await W.listWorkers(b); } catch { this.workers = []; }
       try { this.sugg = await W.suggestions(b); } catch {}
       try { this.tidy = await W.tidyState(b); } catch {}
+      try { for (const [n, h] of Object.entries(await IT.readHeld(b))) this.held[`${b.slug}#${n}`] ??= h; } catch {}
+      this.syncReply();
     }
     if (this.room) { await this.loadRoom(); await this.loadRoomMeta(); }
     await this.show(false);
@@ -1037,40 +1069,109 @@ export default class Bots extends View {
   // The message box's Send path (composer.js): sends, queues or steers.
   sendMsg(cx, alternate) { submit(this, cx, alternate); }
 
-  // The owner's words on the open item: an answer to the question it shows, else a comment.
-  // With several questions, answers are held until the last one and sent as one comment.
-  answer(text, cx) {
+  // ---- the open item: its comment box, its questions, its keys ----
+
+  replyState(placeholder) {
+    const state = TextareaState.new({ placeholder, value: "" });
+    state.set_auto_grow(1, 6);
+    state.on("submit", (e, cx) => { if (!e?.shift) this.submitReply(cx); });
+    state.on("change", (_e, cx) => { const b = this.bot; if (b && state === this.reply) P.changed(this, b, cx); cx.notify(); });
+    state.on("paste_other", (_e, cx) => { const b = this.bot; if (b) P.pasteImage(this, b, cx); });
+    this.replies[placeholder] = state;
+    return state;
+  }
+  // The box says what it is for: Orca's three placeholders. Its content and focus move to the state with the right one.
+  syncReply() {
+    const b = this.bot, item = this.openItem;
+    if (!b) return;
+    const L = item ? itemLine(this, b, item) : null, ask = L && L.shown != null ? item.asks[L.shown] : null;
+    const want = IT.placeholderFor(ask, b.name);
+    if (this.reply === this.replies[want]) return;
+    const had = this.reply.content(), focused = this.reply.is_focused?.() ?? false;
+    const state = this.replies[want] ?? this.replyState(want);
+    state.set_value(had);
+    this.reply.set_value("");
+    this.reply = state; this.replyWas = had.text;
+    if (focused) state.focus();
+  }
+  saveHeld(b, n) { IT.writeHeld(b, n, this.held[`${b.slug}#${n}`]).catch(() => {}); }
+
+  // The shown question answered: one question goes out at once; with several, the answer is held until the last or "Send".
+  answerLine(text, cx) {
     const b = this.bot, item = this.openItem;
     if (!b || !item || !text) return;
-    this.reply.set_value("");
-    const key = `${b.slug}#${item.n}`, held = this.held[key] ?? {};
-    const pending = item.asks.filter((q) => !(q.question in held));
-    const q = pending[Math.min(this.askAt ?? 0, Math.max(0, pending.length - 1))];
-    if (!q) { this.comment(b, item, text, cx); return; }
-    this.held[key] = { ...held, [q.question]: text };
-    this.askAt = 0; this.hideAsk = false;
-    if (pending.length > 1) { cx.notify(); return; }
-    this.sendAnswers(b, item, cx);
+    const L = itemLine(this, b, item), q = item.asks[L.shown];
+    if (!q) { this.reply.set_value(text); this.submitReply(cx); return; }
+    this.held[L.key] = { ...L.held, [q.question]: text };
+    L.qs.reopened = null; L.qs.failed = null; this.other.set_value(""); this.hideAsk = false;
+    this.saveHeld(b, item.n);
+    if (item.asks.every((a) => a.question in this.held[L.key])) this.sendAnswers(b, item, cx);
+    else { this.syncReply(); cx.notify(); }
   }
-  unhold(key, question) { const held = { ...(this.held[key] ?? {}) }; delete held[question]; this.held[key] = held; this.askAt = 0; }
+  reopenLine(item, n, cx) { const b = this.bot; if (!b) return; itemLine(this, b, item).qs.reopened = n; this.syncReply(); cx.notify(); }
+  unhold(key, question) { const held = { ...(this.held[key] ?? {}) }; delete held[question]; this.held[key] = held; const b = this.bot, n = Number(key.split("#").pop()); if (b) this.saveHeld(b, n); }
   sendAnswers(b, item, cx) {
-    const key = `${b.slug}#${item.n}`, held = this.held[key] ?? {};
-    const answers = item.asks.filter((q) => q.question in held).map((q) => ({ question: q.question, answer: held[q.question] }));
-    delete this.held[key];
-    if (!answers.length) return;
-    this.toBottom = true;
+    const L = itemLine(this, b, item);
+    const answers = item.asks.filter((q) => q.question in L.held).map((q) => ({ question: q.question, answer: L.held[q.question] }));
+    if (!answers.length) { if (this.reply.value().trim()) this.submitReply(cx); return; }
+    L.qs.sending = true; L.qs.failed = null; this.toBottom = true; this.itemBottom = true;
     cx.spawn(async (cx) => {
-      try { await S.answerItem(b, item, answers); } catch (e) { this.held[key] = held; this.note = `Not sent. ${e?.message ?? e}`; }
+      try { await S.answerItem(b, item, answers); delete this.held[L.key]; this.saveHeld(b, item.n); L.qs.reopened = null; }
+      catch (e) { L.qs.failed = String(e?.message ?? e).slice(0, 160); }
+      L.qs.sending = false;
       await this.reload(cx);
+      this.syncReply(); cx.notify();
     });
     cx.notify();
   }
-  comment(b, item, text, cx) {
-    cx.spawn(async (cx) => {
-      try { await S.commentItem(b, item, text); } catch (e) { this.reply.set_value(text); this.note = `Not sent. ${e?.message ?? e}`; }
-      await this.reload(cx);
-    });
+  // The comment box's send: an answer to the shown question (text alone), else a comment.
+  submitReply(cx) {
+    const b = this.bot, item = this.openItem;
+    if (!b || !item) return;
+    const text = P.textOf(this.reply).trim(), images = P.tokensOf(this.reply, "img").map((x) => x.token.id.slice(4)), files = P.tokensOf(this.reply, "file").map((x) => x.token.id.slice(5));
+    if (!text) return;
+    const L = itemLine(this, b, item), ask = L.shown != null ? item.asks[L.shown] : null;
+    if (ask && !images.length && !files.length) { this.reply.set_value(""); this.answerLine(text, cx); return; }
+    this.comment(b, item, text, cx, { images, files, skills: P.skillsIn(this.reply), reply_to: ask?.question });
+  }
+  // A comment goes out as a card that says "Sending…"; if it fails the card stays with Retry and Discard.
+  comment(b, item, text, cx, extra = {}) {
+    const key = `${b.slug}#${item.n}`, p = { id: `${Date.now()}`, text, at: Date.now(), state: "sending", extra };
+    this.pendingBy[key] = [...(this.pendingBy[key] ?? []), p];
+    this.reply.set_value(""); this.replyNote = null; this.toBottom = true; this.itemBottom = true;
+    this.deliver(b, item, key, p, cx);
     cx.notify();
+  }
+  deliver(b, item, key, p, cx) {
+    p.state = "sending"; p.error = null;
+    cx.spawn(async (cx) => {
+      try { await S.commentItem(b, item, p.text, p.extra); this.pendingBy[key] = (this.pendingBy[key] ?? []).filter((x) => x !== p); await this.reload(cx); }
+      catch (e) { p.state = "failed"; p.error = String(e?.message ?? e).slice(0, 160); }
+      cx.notify();
+    });
+  }
+  retryComment(b, item, p, cx) { this.deliver(b, item, `${b.slug}#${item.n}`, p, cx); cx.notify(); }
+  discardComment(key, p, cx) { this.pendingBy[key] = (this.pendingBy[key] ?? []).filter((x) => x !== p); cx.notify(); }
+  goToQuestion(item, question, cx) { const b = this.bot; if (b) { const i = item.asks.findIndex((a) => a.question === question); if (i >= 0) itemLine(this, b, item).qs.reopened = i; } this.itemBottom = true; cx.notify(); }
+
+  // The open item's keys: Alt+Cmd/Ctrl+Up/Down to the previous or next item, Alt+Left back; with its question open and the keyboard on the pane,
+  // 1 to n pick an answer (Shift or Alt to edit it in the box instead) and Enter takes the suggested one.
+  itemKey(e, cx, item, list, at, L, ask) {
+    const k = e.keystroke ?? "";
+    if (P.pickerKey(this, this.bot, e, cx)) return;
+    if (k === "alt-cmd-up" || k === "alt-cmd-down") { cx.stop_propagation(); this.openTheItem(list[(at + (k.endsWith("up") ? -1 : 1) + list.length) % list.length].n, cx); return; }
+    if (k === "alt-left") { cx.stop_propagation(); this.closeItem(cx); return; }
+    if (!ask || !this.itemFocus.is_focused()) return;
+    const replies = IT.repliesOf(ask), edit = e.modifiers?.shift || e.modifiers?.alt;
+    const key = e.key === "enter" ? "enter" : /^[1-9]$/.test(e.key) ? Number(e.key) : null;
+    if (key == null || e.modifiers?.platform || e.modifiers?.control) return;
+    cx.stop_propagation();
+    const r = key === "enter" ? replies.find((x) => x.recommended) ?? replies[0] : replies[key - 1];
+    if (key !== "enter" && key === replies.length + 1) { this.other.focus(); cx.notify(); return; }
+    if (!r) return;
+    if (edit) { this.reply.set_value(r.label); this.reply.focus(); cx.notify(); }
+    else if (ask.multi) { const set = new Set(L.qs.checks[L.shown] ?? []); if (set.has(r.label)) set.delete(r.label); else set.add(r.label); L.qs.checks[L.shown] = set; cx.notify(); }
+    else this.answerLine(r.label, cx);
   }
 
   // ---- Home: folds, what is new, picking several items, and moving them ----
@@ -1088,7 +1189,7 @@ export default class Bots extends View {
     const last = i.activity[i.activity.length - 1];
     return i.mtime > (this.seenWas[b.slug] ?? Infinity) && last?.by !== "owner" && i.status !== "done" && i.status !== "canceled";
   }
-  openTheItem(n, cx) { if (n !== this.item) this.swap(cx); this.item = n; this.askAt = 0; this.hideAsk = false; this.note = null; this.reply.set_value(""); cx.notify(); }
+  openTheItem(n, cx) { if (n !== this.item) this.swap(cx); this.item = n; this.hideAsk = false; this.note = null; this.replyNote = null; this.viewer = null; this.pk = null; this.reply.set_value(""); this.other.set_value(""); this.syncReply(); this.itemFocus.focus(); cx.notify(); }
   closeItem(cx) { this.swap(cx); this.item = null; cx.notify(); }
   // Picks or unpicks an item; with Shift, every item from the last one picked to this one, in the list's order.
   pickItem(b, i, e, cx) {
@@ -1137,6 +1238,9 @@ export default class Bots extends View {
     this.switchTo = key;
     this.confirm(b, `Switch ${b.name} to ${S.agentName(key)}?`, "Kept: its soul, memory, items, automations and tools. Not kept: the current conversations, which stay with the agent that had them.", "switchyes");
   }
+  // An automation chip of an item opens that automation (autos.js).
+  openAutomation(b, name) { openAutomation(this, b, name); }
+
   addAutomation(b) {
     this.narrowPanel = false; this.chat = S.HOME;
     this.msg.set_value("Set up an automation that "); this.msg.focus();
