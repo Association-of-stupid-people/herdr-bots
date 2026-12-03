@@ -44,7 +44,8 @@ import { renderBot } from "./panel.js";
 import { next as cronNext } from "./cron.js";
 import { initComposer, submit, pasteClipboard, swapDraft, draftKey, tickComposer, drainQueues } from "./composer.js";
 import { commitSettings, NAME_MAX } from "./settings.js";
-import { loadTools } from "./toolsui.js";
+import { loadTools, toolsChanged } from "./toolsui.js";
+import * as Google from "./google.js";
 import { readSkills, loadSkills } from "./skillsui.js";
 import { soulLoaded } from "./soul.js";
 import { addFactNow, saveFactEdit, saveMemoryDrafts } from "./memui.js";
@@ -164,6 +165,8 @@ export default class Bots extends View {
     const projects = this.projects();
     try { await S.writeRoster(this.bots); await W.writeProjects(this.bots, projects); } catch {}
     for (const g of this.groups ?? []) { try { await G.tick(g, this.bots); } catch {} }
+    // Gmail and Calendar triggers start a run like an automation does, in the Home Chat.
+    if (awake) { try { await Google.tick(this.bots, (b, rule, text) => R.runAutomation(b, { name: rule.name, prompt: `${rule.prompt}\n\n${text}`, runsIn: "home" }, "google")); } catch {} }
     for (const b of this.bots) {
       const open = { name: `bots.open-${b.slug}` };
       try {
@@ -765,6 +768,7 @@ export default class Bots extends View {
     // What a dialog this copy opened was answered with.
     const a = shared("bots.answer");
     if (a && this.asked && a.id === this.asked.id) { const then = this.asked.then; this.asked = null; setShared("bots.answer", null); then(a.value, cx); }
+    toolsChanged(this, cx, shared("bots.tools"));
     const pick = shared("bots.pick");
     if (!pick || pick.n === this.pickN) return;
     const fresh = Date.now() - pick.n < 15000;
