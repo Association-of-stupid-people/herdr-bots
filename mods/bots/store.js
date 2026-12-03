@@ -670,6 +670,7 @@ export async function reopenChat(b, chat) {
 // that would leave a tool call without its result is moved back to before the call.
 const COPY_SESSION = `f="$1"; out="$2"; at="$3"; old="$4"; new="$5"; tmp="$out.tmp"; n=""
 [ -n "$at" ] && n=$(grep -n -m1 "\\"uuid\\":\\"$at\\"" "$f" | cut -d: -f1)
+if [ -n "$at" ] && [ -z "$n" ]; then echo "That message isn't in the conversation." >&2; exit 1; fi
 if [ -n "$n" ]; then head -n "$n" "$f" > "$tmp"; else cat "$f" > "$tmp"; fi
 while [ -n "$n" ] && [ -s "$tmp" ] && tail -n 1 "$tmp" | grep -q '"type":"tool_use"'; do c=$(wc -l < "$tmp"); head -n $((c - 1)) "$tmp" > "$tmp.2"; mv "$tmp.2" "$tmp"; done
 sed "s/$old/$new/g" "$tmp" > "$out"; rm -f "$tmp"`;
@@ -686,6 +687,7 @@ export async function forkChat(b, chat, atUuid) {
   if (driverOf(b) === "claude") {
     const path = await sessionFile(from.session);
     const at = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(String(atUuid ?? ""))?.[0] ?? "";
+    if (atUuid && !at) throw new Error("That message isn't in the conversation.");
     if (path) {
       const r = await exec("sh", ["-c", COPY_SESSION, "sh", path, path.replace(/[^/]+$/, `${session}.jsonl`), at, from.session, session]);
       if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't copy the conversation.");

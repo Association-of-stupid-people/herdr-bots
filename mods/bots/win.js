@@ -1,7 +1,7 @@
 // Windows support: the rest of the mod calls Unix tools (sh, mkdir, cp, stat, tail, ...)
 // and a few macOS ones (open, pbcopy, osascript, sips). On Windows this `exec` runs the
 // Unix tools from Git for Windows (Git Bash's usr/bin), maps `open` and `pbcopy` to their
-// Windows counterparts, and turns the Git Bash paths a shell prints (/c/Users/...) into
+// Windows counterparts (explorer; PowerShell's Set-Clipboard), and turns the Git Bash paths a shell prints (/c/Users/...) into
 // paths Windows reads (C:/Users/...). Elsewhere it is Herdr's own `exec`, unchanged.
 // macOS-only tools (osascript, sips, caffeinate) fail on Windows like a missing program,
 // so the features that need them (picking or pasting a picture) stay unavailable there.
@@ -11,6 +11,8 @@ import { exec as herdrExec, home } from "herdr";
 export const IS_WINDOWS = /^[A-Za-z]:[\\/]/.test(home() ?? "");
 
 const UNIX = new Set(["sh", "mkdir", "cp", "mv", "rm", "rmdir", "test", "sleep", "unzip", "stat", "tail", "cat", "ls", "find"]);
+// What `| pbcopy` becomes: stdin as UTF-8 text on the clipboard (clip.exe garbles non-ASCII).
+const COPY = 'powershell.exe -NoProfile -NonInteractive -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"';
 const MAC_ONLY = new Set(["osascript", "sips", "pbcopy", "caffeinate"]);
 
 let gitBin = null;
@@ -52,8 +54,8 @@ export async function exec(command, args = [], options) {
     let a = args;
     if (command === "sh" && a[0] === "-c" && typeof a[1] === "string") {
       // the script's own tools (cat, tail, stat, ...) come from Git's usr/bin too;
-      // `| pbcopy` becomes Windows' clip.exe
-      a = [a[0], `PATH="/usr/bin:$PATH"; ${a[1].replace(/\bpbcopy\b/g, "clip.exe")}`, ...a.slice(2)];
+      // `| pbcopy` becomes Set-Clipboard
+      a = [a[0], `PATH="/usr/bin:$PATH"; ${a[1].replace(/\bpbcopy\b/g, () => COPY)}`, ...a.slice(2)];
     }
     const r = await herdrExec(`${bin}/${command}.exe`, a, options);
     return command === "sh" ? { ...r, stdout: winPaths(r.stdout) } : r;

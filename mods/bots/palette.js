@@ -27,9 +27,9 @@ export async function syncPalette(bots) {
   if (key === last) return;
   const path = `${appHome()}/mods/bots/mod.json`;
   const now = await readTextFile(path);
+  if (now == null) return; // no mod.json (a copy that is not installed): none is made
   let mod = {};
-  try { mod = JSON.parse(now ?? "{}"); } catch { return; }
-  last = key;
-  if (JSON.stringify(mod.palette ?? []) === key) return;
-  await writeTextFile(path, `${JSON.stringify({ ...mod, palette }, null, 2)}\n`, now);
+  try { mod = JSON.parse(now); } catch { return; }
+  if (JSON.stringify(mod.palette ?? []) !== key) await writeTextFile(path, `${JSON.stringify({ ...mod, palette }, null, 2)}\n`, now);
+  last = key; // only once it is in the file
 }

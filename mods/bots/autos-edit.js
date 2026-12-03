@@ -123,10 +123,13 @@ function onceAt(v) {
   const { hour, minute } = timeOf(v), text = `${date}T${two(hour)}:${two(minute)}:00`, at = Date.parse(text);
   return Number.isFinite(at) ? { at, text } : { error: "Enter a date like 2026-12-01." };
 }
+// The room it runs in is gone, or the bot left it.
+const roomGone = (v) => v.d.runsIn !== "new" && v.d.runsIn !== "home" && Boolean(v.who) && !v.rooms.some((g) => g.id === v.d.runsIn);
 /** What is wrong with the draft, in words, or null (the Save button waits for this to be null). */
 function problem(v) {
   if (!v.eName.value().trim()) return "Name the automation.";
   if (!v.ePrompt.value().trim()) return "Write what it should do.";
+  if (roomGone(v)) return R.leftRoom(v.who.name);
   if (v.d.once) { const o = onceAt(v); return o.error ?? (o.at <= Date.now() && !v.orig ? "Pick a time in the future." : null); }
   if (v.d.preset === "custom" && check(v.eCron.value()).kind !== "valid") return check(v.eCron.value()).kind === "empty" ? "Enter a five-field cron." : "Enter a valid five-field cron before saving.";
   return null;
@@ -269,7 +272,7 @@ export function renderEdit(v, t) {
         .child(h_flex().pt(8).gap(4).text_size(12).text_color(t.muted).child("Supports skills, file paths, and built-in commands like")
           .child(div().px(4).rounded(4).bg(t.hover).text_size(11).font_family("monospace").child("/goal")).child(".")))
       .child(sidebar(v, b, t)))
-    .when(Boolean(v.note), (el) => el.child(div().mx(20).mb(4).px(10).py(6).rounded(6).border_1().border_color(t.ansi1).text_size(12).text_color(t.ansi1).child(v.note)))
+    .when(Boolean(v.note ?? (roomGone(v) && why)), (el) => el.child(div().mx(20).mb(4).px(10).py(6).rounded(6).border_1().border_color(t.ansi1).text_size(12).text_color(t.ansi1).child(v.note ?? why)))
     .child(h_flex().px(20).py(12).gap(12).flex_none().items_center().border_t(1).border_color(t.border)
       .child(h_flex().flex_1().min_w(0).gap(8).items_center().text_size(12).text_color(t.muted)
         .child(ic("sparkles", 14, t.muted)).child(div().truncate().child("Once saved, runs automatically until paused."))

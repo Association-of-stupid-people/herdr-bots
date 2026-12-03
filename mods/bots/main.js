@@ -42,7 +42,7 @@ import { lineOf as itemLine } from "./itemview.js";
 const SECTION_ORDER = ["needs_you", "working", "waiting", "planned", "snoozed", "stale", "closed"];
 import { renderBot } from "./panel.js";
 import { next as cronNext } from "./cron.js";
-import { initComposer, submit, pasteClipboard, swapDraft, draftKey, tickComposer, drainQueues } from "./composer.js";
+import { initComposer, submit, pasteClipboard, swapDraft, setBox, draftKey, tickComposer, drainQueues } from "./composer.js";
 import { commitSettings, NAME_MAX } from "./settings.js";
 import { loadTools } from "./toolsui.js";
 import { readSkills, loadSkills } from "./skillsui.js";
@@ -230,7 +230,7 @@ export default class Bots extends View {
       const lock = `${S.stateDir(b)}/${kind}.lock`;
       const what = kind === "look" ? "Look around" : "Tidy-up";
       try {
-        await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +20 -exec rmdir {} \; 2>/dev/null; true', "sh", S.stateDir(b), lock]);
+        await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +20 -exec rmdir {} \\; 2>/dev/null; true', "sh", S.stateDir(b), lock]);
         if ((await exec("mkdir", [lock])).code !== 0) return; // another copy is at it
         if (kind === "look") {
           const r = await W.lookAround(b);
@@ -717,7 +717,8 @@ export default class Bots extends View {
         // Where no sidebar section is shown, the header menu's commands come here.
         if (!this.leadsElsewhere()) {
           const [verb, ...rest] = c.split("-"), hb = this.bots.find((x) => x.slug === rest.join("-"));
-          if (verb === "pause" && hb) this.act(cx, () => S.saveMeta(hb, { paused: !hb.paused }));
+          if (verb === "open" && hb) openPanel({ slug: hb.slug }, hb.name); // the palette's "Open {bot}", a notification's action
+          else if (verb === "pause" && hb) this.act(cx, () => S.saveMeta(hb, { paused: !hb.paused }));
           else if (verb === "copy" && hb) exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", hb.home]).catch(() => {});
           else if (verb === "hand" && hb) handDialog({ bot: hb.slug });
           else if ((verb === "mute" || verb === "unmute") && hb) this.act(cx, () => S.saveMeta(hb, { muted: verb === "mute" }));
@@ -909,7 +910,7 @@ export default class Bots extends View {
     if (!this.bot) this.sel = (this.bots.find((b) => b.slug === shared("bots.shown")) ?? this.bots[0])?.slug ?? null;
     const b = this.bot;
     if (b) {
-      if (!S.chatsOf(b).some((c) => c.id === this.chat)) this.chat = S.HOME;
+      if (!S.chatsOf(b).some((c) => c.id === this.chat)) this.selectChat(S.HOME, cx); // a no-op when Home is shown
       try { this.autos = await R.listAutomations(b); } catch { this.autos = []; }
       try { this.runs = await R.runHistory(b); this.results = await R.results(b); } catch { this.runs = []; this.results = []; }
       try { this.records = await R.runRecords(b); } catch { this.records = []; }
@@ -950,13 +951,13 @@ export default class Bots extends View {
     if (!same) { const seen = shared("bots.itemsSeen") ?? {}; this.seenWas[slug] = seen[slug] ?? Date.now(); setShared("bots.itemsSeen", { ...seen, [slug]: Date.now() }); this.picked = new Set(); this.more = {}; }
     if (more.item != null) { this.item = more.item; this.side = "home"; }
     if (more.memory) this.memTab = more.memory;
-    if (more.draft) this.msg.set_value(String(more.draft));
     const next = chat ?? (same ? this.chat : S.HOME);
     const moved = !same || next !== this.chat;
     if (this.sel && moved) C.markSeen(this.sel, this.chat); // what the chat just left said is not news
     C.showing(slug, next); C.markSeen(slug, next);
     this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null; this.more = false;
     swapDraft(this, was, cx);
+    if (more.draft) setBox(this, String(more.draft), cx); // after the swap: it goes to the chat now shown
     if (moved) { this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; }
     if (!same) { this.item = null; this.side = "home"; this.asks = {}; this.perms = {}; this.firstSeen = {}; }
     if (side) { this.side = side; if (more.item == null) this.item = null; }
@@ -1287,9 +1288,9 @@ export default class Bots extends View {
   // An automation chip of an item opens that automation (autos.js).
   openAutomation(b, name) { openAutomation(this, b, name); }
 
-  addAutomation(b) {
-    this.narrowPanel = false; this.chat = S.HOME;
-    this.msg.set_value("Set up an automation that "); this.msg.focus();
+  addAutomation(b, cx) {
+    this.narrowPanel = false; this.selectChat(S.HOME, cx);
+    setBox(this, "Set up an automation that ", cx); this.msg.focus();
   }
   // An image (or files) on the clipboard, pasted into the message box: it becomes a pill (composer.js).
   pasteImage(cx) { pasteClipboard(this, cx); }

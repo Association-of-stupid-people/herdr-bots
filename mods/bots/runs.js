@@ -163,7 +163,8 @@ export async function runAutomation(b, a, trigger = a.at != null ? "once" : "man
   if (a.room) {
     try {
       const { g, bots } = await roomOf(b, a);
-      await postAutomation(g, `@${b.name} ${a.prompt}`, bots, { name: a.name, file: a.file, bot: b.slug });
+      const sent = await postAutomation(g, `@${b.name} ${a.prompt}`, bots, { name: a.name, file: a.file, bot: b.slug });
+      if (!sent.bots.length) throw new Error(`${b.name} didn't start in the group room “${g.name}”; the room says why.`); // the turn did not start
       await record(b, { name: a.name, outcome: "started", note: `In the group room “${g.name}”.`, trigger });
     } catch (e) {
       await record(b, { name: a.name, outcome: "failed", note: String(e?.message ?? e), trigger });
@@ -264,11 +265,13 @@ const schedulePath = (b) => `${stateDir(b)}/schedule.json`;
  */
 export async function runDue(b) {
   const all = (await listAutomations(b)).filter((a) => a.enabled && a.valid && a.prompt.trim());
+  const failed = [];
   if (!b.paused) {
     for (const a of all.filter((x) => x.at != null && x.at <= Date.now())) {
       const claimed = `${b.home}/automations/.ran-${a.file}`;
       if (!(await claim(`${b.home}/automations/${a.file}`, claimed))) continue;
-      try { await runAutomation(b, a, "once"); } catch {}
+      // A one-time run that can't start is gone like one that ran, but the owner is told.
+      try { await runAutomation(b, a, "once"); } catch (e) { failed.push({ name: a.name, outcome: "failed", text: `"${a.name}" couldn't start. ${e?.message ?? e}` }); }
       await exec("rm", ["-f", claimed]);
     }
   }
@@ -280,7 +283,7 @@ export async function runDue(b) {
     const old = await readTextFile(`${b.home}/automations/.state.json`);
     if (old != null) { await put(path, old); raw = old; await exec("rm", ["-f", `${b.home}/automations/.state.json`]); }
   }
-  if (!autos.length && raw == null) return [];
+  if (!autos.length && raw == null) return failed;
   let state = {};
   try { state = JSON.parse(raw ?? "{}"); } catch {}
   const now = Date.now(), due = [], skipped = [], nextState = {};
@@ -295,10 +298,9 @@ export async function runDue(b) {
     else due.push(a);
   }
   const text = JSON.stringify(nextState);
-  if (text === (raw ?? "{}")) return [];
-  try { await writeTextFile(path, text, raw); } catch { return []; } // another copy got there first
+  if (text === (raw ?? "{}")) return failed;
+  try { await writeTextFile(path, text, raw); } catch { return failed; } // another copy got there first
   for (const [a, why] of skipped) await record(b, { at: now, name: a.name, outcome: "skipped", note: why, trigger: "scheduled" });
-  const failed = [];
   for (const a of due) {
     const pre = await precheck(b, a);
     if (!pre.ok) { await record(b, { name: a.name, outcome: "skipped", note: pre.why, precheck: true, trigger: "scheduled" }); continue; }

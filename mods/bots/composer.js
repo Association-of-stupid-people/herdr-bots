@@ -67,7 +67,7 @@ export function initComposer(v, cx) {
   const search = InputState.new({ placeholder: "Search models…", value: "" });
   search.on("change", (_e, cx) => cx.notify());
   v.cmp = {
-    drafts: {}, atts: {}, last: "", saveTick: 0, // drafts of every chat; what the box's pills are; its text a moment ago
+    drafts: {}, touched: new Set(), atts: {}, last: "", saveTick: 0, // drafts of every chat; what the box's pills are; its text a moment ago
     menu: null, menuScroll: ScrollHandle.new(), poolV: 0, skills: {}, // the open `@` or `/` picker
     queue: { paused: false, items: [] }, queueKey: null, queueOpen: true, showAll: false, hover: null, expanded: new Set(), drag: null, // the held messages of the shown chat
     editState: edit, editId: null,
@@ -121,24 +121,35 @@ export function swapDraft(v, fromKey, cx) {
   if (!v.cmp) return;
   const m = v.cmp, to = draftKey(v);
   if (fromKey === to) return;
-  if (fromKey) { const s = snapshot(v); if (s) m.drafts[fromKey] = s; else delete m.drafts[fromKey]; }
+  if (fromKey) setDraft(m, fromKey, snapshot(v));
   loadInto(v, to);
   m.menu = null; m.recall = null; m.editId = null; m.queue = { paused: false, items: [] }; m.ctx = null; m.ctxKey = null; m.notices = []; m.expanded = new Set(); m.showAll = false;
   save(v, cx);
   refreshQueue(v, cx);
 }
+/** Puts text in the box of the shown chat (after swapDraft) and keeps it as that chat's draft. */
+export function setBox(v, text, cx) {
+  if (!v.cmp) { v.msg.set_value(text); return; }
+  v.msg.set_value(text);
+  v.cmp.last = v.msg.value();
+  save(v, cx);
+}
 function flushDraft(v) {
   const key = draftKey(v), m = v.cmp;
   if (!key) return;
-  const s = snapshot(v);
+  setDraft(m, key, snapshot(v));
+}
+// A draft kept or dropped; the key is remembered so only this copy's changes are written.
+function setDraft(m, key, s) {
   if (s) m.drafts[key] = s; else delete m.drafts[key];
+  m.touched.add(key);
 }
 function save(v, cx) {
   const m = v.cmp, n = ++m.saveTick;
   flushDraft(v);
   if (checking()) return;
   // Written a moment after the last edit, not on every key.
-  cx.timer.after(700, (cx) => { if (n === m.saveTick) cx.spawn(async () => { try { await D.saveDrafts(m.drafts); } catch {} }); });
+  cx.timer.after(700, (cx) => { if (n === m.saveTick) cx.spawn(async () => { try { const keys = [...m.touched]; m.touched.clear(); await D.saveDrafts(m.drafts, keys); } catch {} }); });
 }
 
 // ---- the editor ----
@@ -455,7 +466,7 @@ export function refreshQueue(v, cx) {
 // Changes the held messages of a chat (`fn` gets what is held and returns what is held now).
 function mutate(v, b, chat, fn, cx) {
   cx.spawn(async (cx) => {
-    try { const q = await D.readQueue(b, chat); await D.writeQueue(b, chat, fn(q) ?? q); } catch (e) { notice(v, `Couldn't change the queue: ${e?.message ?? e}`); }
+    try { await D.changeQueue(b, chat, fn); } catch (e) { notice(v, `Couldn't change the queue: ${e?.message ?? e}`); }
     await readNow(v);
     cx.notify();
   });

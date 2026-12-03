@@ -353,7 +353,8 @@ export const stoppedAt = (g, slug, thread = "") => (g.stopped ?? {})[thread ? `$
  * (unless the room was stopped after that post). Whoever replaces the turns file first does it.
  * Returns true when something was added to the room.
  */
-export async function tick(g, bots) {
+export async function tick(shown, bots) {
+  const g = (await readGroup(shown)) ?? shown; // the caller's copy may be stale: who is a member is read now
   const raw = await readTextFile(turnsPath(g));
   let list = [];
   try { list = JSON.parse(raw ?? "[]"); } catch {}
@@ -489,6 +490,7 @@ async function mailed(b, chat, text, state) {
   const { g, thread } = at, author = { bot: b.slug, name: b.name };
   const from = /^\[Herdr from ([^\]·]*?)(?: · (\w+))?\]/.exec(text);
   if (text.startsWith("[Herdr group ")) return;
+  if (from && from[1].trim() === "Herdr" && from[2] !== "answer") return; // Herdr's own status mail is no peer's request: no line, no turn
   const root = await rootOfMember(g, b, thread);
   let peer, rooted = root;
   if (from && from[2] === "answer") peer = { kind: "read", reader: b.name, peer: from[1].trim() };
