@@ -71,9 +71,15 @@ Herdr's mod API, for the quotes below: `~/.config/herdr-app/AGENTS.md`, `herdr.d
 | Session History (closed chats, reopen) | Same | `chats.js` `renderHistory` | |
 | Fork / copy a chat | Same | `store.js` `forkChat`, `main.js` `forkChat` | Claude: the session copied under a new id (cut at the message). Other agents: a new chat seeded with the transcript. |
 | Chat menu: Open, Set Title…, Fork, Copy Session ID, Delete chat (Home has none) | Same | `chats.js` `chatMenuItems` | |
-| Selection "Add to chat" quote | Same | `transcript.js` | |
-| Side-chat pill and `/side` | Same | `composer.js` | |
-| Goal mode | Same | `composer.js` | |
+| Selection "Add to chat" quote | Same | `quotes.js`, `chatx.js` | As in Orca, the quote goes into the draft as `> ` text. Only the agent's replies are selectable. |
+| Chat right-click menu: Copy, Add to chat, Paste, Find in chat, Hand off to agent, Continue in terminal, Set Title…, Copy Session ID, Close tab | Same | `chatx.js` `chatContextMenu` | |
+| Continue in terminal (Resume in CLI), Ctrl/Cmd+Shift+J | Same | `chatx.js` `continueInTerminal` | Opens a Herdr tab with the agent resuming a fork of the session. |
+| Hand off to another agent (from the limit card, menu or `/handoff`), "Switched from X to Y" row | Same, adapted | `handoff.js` | A Herdr bot has one agent: the hand-off switches the bot's agent and sends Orca's hand-off text as the first message. |
+| Chat appearance: text size, code size, width, contrast; Ctrl/Cmd +/−/0 | Same, adapted | `appearance.js` | "Match terminal interface" and font family are not offered: a mod cannot pick fonts beyond the theme's. Contrast can only soften. |
+| Account usage dialog (`/usage`, gauge in the bar) | Same, adapted | `usage.js` | Claude Code and Codex read from their local sign-in files. On macOS Claude keeps the token in the Keychain, which a mod cannot read, so the dialog says so. |
+| MCP tray (`/mcp`): servers, states, Sign in, Reconnect, Manage MCP servers | Same, adapted | `mcptray.js` | No per-server on/off switch: Herdr's tool list has no "off" flag, so a tool is removed instead. |
+| Side-chat pill, `/side` and `/btw` | Same | `sidechat.js`, `composer.js` | |
+| Goal mode: Goal chip, banner, Clear goal, Show full goal | Same, adapted | `goal.js` | The banner reads Claude's goal messages; other agents get the chip and the command. Pause goal is not offered: in Orca it is only for goals Orca runs itself, not an agent's own `/goal`. |
 
 ## 3. The composer
 
@@ -155,10 +161,13 @@ Herdr's mod API, for the quotes below: `~/.config/herdr-app/AGENTS.md`, `herdr.d
 | Re-add guard (lines a tidy-up moved out) and the keep guard | Same | `memory.js` | |
 | Memory salvage offers | Same, adapted | | Orca runs them only for bots in its "memory pilot" format; this mod never used that format, so there is nothing to salvage. |
 | Tools: own and inherited, state (Won't start, Not confirmed, Needs sign-in), Check again, Edit details (URL/command, headers, args, env, Show/Hide), paste a config, applied to every agent | Same, adapted | `toolsui.js`, `tools.js`, `store.js` | Secrets are kept in a per-bot file outside the bot's folder; Orca seals them with the OS store and a local relay process, which a mod cannot run (no long-lived process or listener). |
-| Tool OAuth sign-in | Mod limit | | Needs a loopback listener for the browser to return to; a mod cannot listen on a port. Claude Code's own `/mcp` sign-in works in the bot's terminal. |
+| Tool OAuth sign-in | Same, adapted | `toolauth.js` | Discovery, client registration and PKCE as Orca; the owner pastes the address back (no loopback listener). Tokens renew when an agent starts, since there is no relay process. |
 | Skills: own skills with agent labels, Open folder, Link a project (search, checkboxes, counts), remove | Same | `skillsui.js` | |
-| Connectors (Slack, GitHub app, Linear, webhooks), Who can ask, access requests, Composio events | Needs server | | Their events reach Orca Cloud and are polled from there; "Who can ask" is policy over that inbound traffic. GitHub work as the owner uses the local `gh`, which the mod uses for PR state. |
-| Google (Gmail, Calendar, Drive) and Composio tools | Same, adapted | `toolsui.js` | Added as the bot's MCP tools with the owner's own keys, not Orca's built-in setup screens. |
+| Connectors (Slack, GitHub app, Linear triggers, webhooks), Who can ask, access requests, Composio events | Needs server | | Their events reach Orca Cloud and are polled from there; "Who can ask" is policy over that inbound traffic. GitHub work as the owner uses the local `gh`, which the mod uses for PR state. |
+| Add apps catalog: search, categories, brand marks, Add by URL, variable forms, adding/signing/failed states | Same | `apps.js`, `appdata.js`, `appkit.js` | Composio apps show a letter tile: their logos are web images a mod cannot draw. |
+| Google: own Desktop client file, guided setup, several accounts, per-service readiness, disconnect, accounts per bot, Gmail/Calendar triggers | Same, adapted | `google.js`, `googleui.js`, `google-cli.sh` | Sign-in ends by pasting the address the browser lands on: a mod cannot listen on a loopback port. Tokens live in `~/.herdr/bots-state/google/`. |
+| Composio tools with the owner's key: catalog, per-bot user, sign-in, Manage | Same | `composio.js`, `composioui.js` | |
+| Linear with a pasted API key | Same | `apps.js` `linearStep` | |
 | Other computers (Runs on, host picker, remote members), mobile, server bots | Needs server | | Need another machine or phone paired through Orca's server runtime. |
 
 ## 8. Groups and bot-to-bot mail
