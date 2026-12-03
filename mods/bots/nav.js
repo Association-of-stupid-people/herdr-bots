@@ -38,7 +38,7 @@ export function openPanel(pick, name) {
 /** Shows a group's room, where the bot view is. */
 export const openRoom = (id, name) => openPanel({ room: id }, name);
 
-export const newBotDialog = (template, offer) => openOverlay({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", width: 520 });
+export const newBotDialog = (template, offer) => openOverlay({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", modal: true, width: 520 });
 export const templatesDialog = () => openOverlay({ mod: "bots", props: { role: "templates" }, kind: "dialog", width: 920, height: 620 });
 /**
  * A popup menu at the pointer: items = [[label, command, danger?, hint?]]. A null command draws the
@@ -62,4 +62,4 @@ export const reviewDialog = (slug) => openOverlay({ mod: "bots", props: { role: 
 /** Hands the focused space to a bot. */
 export const handDialog = (space) => openOverlay({ mod: "bots", props: { role: "hand", space }, kind: "dialog", width: 460, height: 440 });
 /** Brings a bot over from another app: what to paste into it, then the folder it wrote. */
-export const importDialog = () => openOverlay({ mod: "bots", props: { role: "importapp" }, kind: "dialog", width: 520, height: 600 });
+export const importDialog = (app) => openOverlay({ mod: "bots", props: { role: "importapp", app: app ?? null }, kind: "dialog", width: 560, height: 640 });

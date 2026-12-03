@@ -12,12 +12,12 @@ import * as W from "./work.js";
 import * as M from "./memory.js";
 import * as G from "./groups.js";
 import { mail } from "./mail.js";
-import { slugify, templateSoul, proposalSoul } from "./bot.js";
-import { createBot, importExport, EXPORT_PROMPT, nameFromExport } from "./create.js";
+import { initNew, renderNew } from "./newbot.js";
+import { initTemplates, renderTemplates } from "./tpldialog.js";
+import { initImport, renderImport } from "./importdlg.js";
 import { CLEAR, MASCOTS, TILES, QUICK, ic, picture, button, iconButton, small, pills, label, lookOf, isDark, dayTime } from "./ui.js";
-import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
+import { openPanel, openRoom } from "./nav.js";
 import { faces } from "./side.js";
-import { picker } from "./pictures.js";
 
 export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp"];
 const close = () => closeOverlay(props()?.overlay);
@@ -57,14 +57,9 @@ export function initDialog(v, cx) {
   v.arrived = checking();
   if (!checking()) cx.timer.after(20, (cx) => { v.arrived = true; cx.notify(); });
   if (role === "new") initNew(v, cx);
-  else if (role === "templates") {
-    v.list = []; v.category = "all"; v.at = null;
-    v.search = InputState.new({ placeholder: "Search templates", value: "" });
-    v.search.on("change", (_e, cx) => cx.notify());
-    if (checking()) return;
-    cx.spawn(async (cx) => { v.list = (await v.templates()).templates; v.at = v.list[0]?.id ?? null; cx.notify(); });
-    cx.timer.after(400, (cx) => cx.notify()); cx.timer.after(1200, (cx) => cx.notify());
-  } else if (role === "ask") {
+  else if (role === "templates") initTemplates(v, cx);
+  else if (role === "importapp") initImport(v, cx);
+  else if (role === "ask") {
     v.text = p.lines ? TextareaState.new({ placeholder: p.placeholder ?? "", value: p.value ?? "" }) : InputState.new({ placeholder: p.placeholder ?? "", value: p.value ?? "" });
     if (p.lines) v.text.set_auto_grow(p.lines, p.lines + 4);
     v.text.on("change", (_e, cx) => cx.notify());
@@ -106,170 +101,12 @@ export function initDialog(v, cx) {
     if (checking()) return;
     cx.spawn(async (cx) => { try { v.all = await S.listBots(); } catch {} if (!v.to) v.to = v.all[0]?.slug ?? null; cx.notify(); });
     cx.timer.after(400, (cx) => cx.notify());
-  } else if (role === "importapp") {
-    v.folder = null; v.busy = false; v.copied = false;
-    v.iName = InputState.new({ placeholder: "Name", value: "" });
-    v.iName.on("change", (_e, cx) => cx.notify());
-    v.iReply = TextareaState.new({ placeholder: "Paste what the old bot replied (optional)", value: "" });
-    v.iReply.set_auto_grow(3, 6);
   }
 }
 
 export function renderDialog(v, t) {
   const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
-}
-
-// ---- New bot ----
-
-function initNew(v, cx) {
-  const p = props() ?? {};
-  v.agents = ["claude"]; v.busy = false; v.template = null; v.offer = p.offer ?? null; v.models = {}; v.picking = false; v.pic = {};
-  v.form = { agent: "claude", model: "", effort: "", permission: "edits", mascot: MASCOTS[Math.floor(Math.random() * MASCOTS.length)], color: TILES[0][1], outfit: "", image: null };
-  v.skillsOff = new Set();
-  v.fName = InputState.new({ placeholder: "Name", value: v.offer?.name ?? "" });
-  v.fName.on("change", (_e, cx) => cx.notify());
-  v.fName.on("submit", (_e, cx) => create(v, cx));
-  v.fAbout = TextareaState.new({ placeholder: "Who it is and what it does", value: v.offer ? proposalSoul({ ...v.offer, from: `Proposed by ${v.offer.byName}` }) : "" });
-  v.fAbout.set_auto_grow(4, 10);
-  v.fAbout.on("change", (_e, cx) => cx.notify());
-  v.pic.hex = InputState.new({ placeholder: "#rrggbb", value: "" });
-  v.pic.hex.on("change", (_e, cx) => cx.notify());
-  if (checking()) return;
-  v.fName.focus();
-  // The picture is drawn once it has loaded: look again shortly after opening.
-  cx.timer.after(250, (cx) => { v.fName.focus(); cx.notify(); }); cx.timer.after(900, (cx) => cx.notify());
-  cx.spawn(async (cx) => {
-    try { v.bots = await S.listBots(); } catch {}
-    try {
-      const known = await knownAgents();
-      S.registerAgents(known);
-      const found = known.filter((a) => a.installed).map((a) => a.key);
-      if (found.length) { v.agents = found; if (!found.includes(v.form.agent)) v.form.agent = found[0]; }
-    } catch {}
-    if (p.template) {
-      v.template = (await v.templates()).templates.find((x) => x.id === p.template) ?? null;
-      if (v.template) {
-        v.fName.set_value(v.template.name);
-        v.fAbout.set_value(templateSoul(v.template));
-        if (MASCOTS.includes(v.template.mascot)) v.form.mascot = v.template.mascot;
-      }
-    }
-    cx.notify();
-  });
-}
-
-// What the person says the bot is: one line of at most 200 characters (the rest of the text is its soul).
-const tooLong = (v) => (v.fAbout.value().split("\n")[0] ?? "").trim().length > 200;
-
-function create(v, cx) {
-  if (v.busy) return;
-  if (!v.fName.value().trim()) { v.note = "Add a name"; cx.notify(); return; }
-  if (tooLong(v)) { v.note = "Too long: keep what it is for to one line of 200 characters, and put the rest below it."; cx.notify(); return; }
-  v.busy = true; v.note = null;
-  cx.spawn(async (cx) => {
-    try {
-      const f = v.form, tp = v.template, all = tp ? await v.templates() : null;
-      const slug = await createBot({ name: v.fName.value(), about: v.fAbout.value(), agent: f.agent, model: f.model, effort: f.effort, permission: f.permission === "edits" ? "" : f.permission,
-        mascot: f.mascot, color: f.color, outfit: f.outfit, picture: f.image, template: tp, templates: all, skills: tp ? (tp.skills ?? []).filter((s) => !v.skillsOff.has(s)) : [] }, v.bots);
-      if (v.offer) { const by = v.bots.find((b) => b.slug === v.offer.by); if (by) { try { await W.dropOffer(by, v.offer.id); } catch {} } }
-      openPanel({ slug }, v.fName.value().trim()); // its view starts it: a bot marked `first` greets when first shown
-      close();
-      return;
-    } catch (e) { v.note = `Couldn't create the bot: ${e?.message ?? e}`; }
-    v.busy = false;
-    cx.notify();
-  });
-}
-
-function renderNew(v, t) {
-  const f = v.form, name = v.fName.value().trim(), tp = v.template;
-  const models = v.models[f.agent] ?? S.AGENTS[f.agent]?.models ?? [["", "Default"]], efforts = S.AGENTS[f.agent]?.efforts ?? null;
-  const skills = tp?.skills ?? [], on = skills.filter((s) => !v.skillsOff.has(s)).length;
-  const chip = (text) => h_flex().h(20).px(7).flex_none().items_center().rounded(20).bg(t.background).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(text);
-  const pickAgent = (key, cx) => {
-    f.agent = key; f.model = ""; f.effort = "";
-    if (!v.models[key]) cx.spawn(async (cx) => { try { v.models[key] = await S.modelsOf(key); } catch {} cx.notify(); });
-    cx.notify();
-  };
-  return v_flex().id("new-bot").w_full().bg(t.surface).text_color(t.foreground).text_size(13)
-    .child(h_flex().h(84).px(20).items_center().bg(f.color)
-      .child(div().text_size(15).font_semibold().text_color(isDark(f.color) ? "#fafafa" : "#18181b").child(tp ? `New bot · ${tp.name}` : v.offer ? `New bot · Proposed by ${v.offer.byName}` : "New bot")))
-    .child(v_flex().px(20).pb(20)
-      .child(h_flex().mt(-28).gap(10).items_end()
-        .child(div().id("new-face").p(3).flex_none().rounded(21).bg(t.surface).cursor_pointer().on_click((_e, cx) => { v.picking = !v.picking; cx.notify(); }).child(picture(f, 64)))
-        .child(h_flex().pb(4).child(small("new-pic", v.picking ? "Done" : "Change picture", t, (cx) => { v.picking = !v.picking; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); }))))
-      .when(v.picking, (el) => el.child(div().pt(10).child(picker("new", f, t, (patch, cx) => { Object.assign(f, patch); cx.notify(); }, v.pic, name || "new"))))
-      .child(label("NAME", t))
-      .child(field(v.fName, t))
-      .child(label("IDENTITY", t))
-      .child(div().p(10).rounded(8).border_1().border_color(tooLong(v) ? t.ansi1 : t.input).bg(t.background).child(Textarea.new(v.fAbout).w_full().text_size(13)))
-      .when(tooLong(v), (el) => el.child(div().pt(4).text_size(11.5).text_color(t.ansi1).child("Too long: the first line says what it is for, in up to 200 characters.")))
-      .when(Boolean(tp), (el) => el.child(h_flex().pt(8).flex_wrap().gap(6)
-        .when(skills.length > 0, (x) => x.child(chip(on === skills.length ? `${skills.length} ${skills.length === 1 ? "skill" : "skills"}` : `${on}/${skills.length} skills`)))
-        .when((tp.schedules ?? []).length > 0, (x) => x.child(chip(`${tp.schedules.length} ${tp.schedules.length === 1 ? "schedule" : "schedules"}, turned off`)))
-        .children((tp.connectors ?? []).map((c) => chip(`Needs ${{ github: "GitHub", slack: "Slack", linear: "Linear", google: "Google" }[c] ?? c}`)))
-        .child(chip("Set up in first chat"))))
-      .when(skills.length > 0, (el) => el.child(h_flex().pt(6).flex_wrap().gap(4).children(skills.map((s) => h_flex().id(`skill-${s}`).h(22).px(8).gap(4).items_center().rounded(6).cursor_pointer()
-        .border_1().border_color(v.skillsOff.has(s) ? t.input : t.accent).text_size(11.5).text_color(v.skillsOff.has(s) ? t.dim : t.foreground)
-        .on_click((_e, cx) => { if (v.skillsOff.has(s)) v.skillsOff.delete(s); else v.skillsOff.add(s); cx.notify(); })
-        .child(ic(v.skillsOff.has(s) ? "circle" : "check", 11, v.skillsOff.has(s) ? t.dim : t.accent)).child(s)))))
-      .child(label("RUNS ON THIS COMPUTER WITH", t))
-      .child(pills("new-agent", v.agents.map((key) => [key, S.agentName(key)]), f.agent, t, pickAgent))
-      .when(S.AGENTS[f.agent] != null, (el) => el.child(div().pt(6).child(pills("new-model", models, f.model, t, (key, cx) => { f.model = key; cx.notify(); }))))
-      .when(Boolean(efforts), (el) => el.child(div().pt(6).child(pills("new-effort", efforts, f.effort, t, (key, cx) => { f.effort = key; cx.notify(); }))))
-      .child(div().pt(6).child(pills("new-perm", S.PERMISSIONS.map(([key, text]) => [key, text]), f.permission, t, (key, cx) => { f.permission = key; cx.notify(); })))
-      .child(div().pt(12).text_size(11.5).text_color(t.dim).child(`Folder: ~/.herdr/bots/${name ? slugify(name) : "{name}"}`))
-      .when(Boolean(v.note), (el) => el.child(div().pt(10).text_size(12).text_color(t.ansi1).child(v.note)))
-      .child(h_flex().pt(16).gap(8).items_center()
-        .child(h_flex().id("to-templates").h(26).px(6).items_center().rounded(6).cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover))
-          .on_click(() => { close(); templatesDialog(); }).child("Template"))
-        .child(div().flex_1())
-        .child(button("cancel", "Cancel", t, () => close()))
-        .child(button("create", v.busy ? "Creating…" : "Create", t, (cx) => create(v, cx), true))));
-}
-
-// ---- Bot templates ----
-
-function renderTemplates(v, t) {
-  const CATS = [["all", "All"], ["coding", "Coding"], ["releases", "Releases & CI"], ["support", "Support & triage"], ["planning", "Planning & docs"], ["ops", "Ops"], ["personal", "Personal assistant"]];
-  const typed = v.search.value().trim(), q = typed.toLowerCase();
-  const list = v.list.filter((x) => (v.category === "all" || x.category === v.category) && (!q || x.name.toLowerCase().includes(q) || x.line.toLowerCase().includes(q)));
-  const cur = list.find((x) => x.id === v.at) ?? list[0] ?? null;
-  const use = (x) => { close(); newBotDialog(x.id); };
-  const face = (x, size) => picture(MASCOTS.includes(x.mascot) ? x.mascot : MASCOTS[0], TILES[Math.max(0, MASCOTS.indexOf(x.mascot)) % 8][1], size);
-  const part = (title, text) => v_flex().gap(2).child(div().text_size(10.5).font_semibold().text_color(t.dim).child(title)).child(div().text_size(12.5).child(text));
-  return frame("templates", t)
-    .child(h_flex().h(48).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
-      .child(div().flex_1().text_size(15).font_semibold().child("Bot templates"))
-      .child(button("tpl-blank", "Blank bot", t, () => { close(); newBotDialog(); }))
-      .child(iconButton("tpl-close", "x", t, () => close())))
-    .child(h_flex().px(16).py(10).gap(8).flex_none().items_center()
-      .child(div().w(220).h(30).px(8).flex().flex_none().items_center().rounded(7).border_1().border_color(t.input).child(Input.new(v.search).h_full().w_full().text_size(12.5)))
-      .child(pills("tpl-cat", CATS, v.category, t, (key, cx) => { v.category = key; cx.notify(); })))
-    .child(h_flex().flex_1().min_h(0)
-      .child(v_flex().flex_1().min_w(0).h_full().overflow_y_scrollbar().px(10).pb(10).gap(2)
-        .when(!list.length, (el) => el.child(v_flex().p(12).gap(10).items_start()
-          .child(div().text_size(13).text_color(t.muted).child(typed ? `No templates match “${typed}”` : "No templates here."))
-          .when(Boolean(typed), (x) => x.child(h_flex().gap(8)
-            .child(button("tpl-blank-for", `Blank bot for “${typed.slice(0, 30)}”`, t, () => { close(); newBotDialog(); }, true))
-            .child(button("tpl-clear", "Clear search", t, (cx) => { v.search.set_value(""); cx.notify(); }))))))
-        .children(list.map((x) => h_flex().id(`tpl-${x.id}`).px(8).py(7).gap(10).flex_none().items_center().rounded(8).cursor_pointer()
-          .bg(cur?.id === x.id ? t.selected : CLEAR).hover((s) => s.bg(cur?.id === x.id ? t.selected : t.hover))
-          .on_click((_e, cx) => { v.at = x.id; cx.notify(); })
-          .child(face(x, 32))
-          .child(v_flex().flex_1().min_w(0)
-            .child(div().text_size(13).font_medium().truncate().child(x.name))
-            .child(div().text_size(12).text_color(t.muted).truncate().child(x.line))))))
-      .when(Boolean(cur), (el) => el.child(v_flex().w(330).flex_none().h_full().overflow_y_scrollbar().p(16).gap(12).border_l(1).border_color(t.border)
-        .child(h_flex().gap(10).items_center().child(face(cur, 44)).child(div().flex_1().min_w(0).text_size(15).font_semibold().child(cur.name)))
-        .child(div().text_size(12.5).text_color(t.muted).child(cur.firstChat))
-        .child(part("WATCHES", cur.watches)).child(part("DOES", cur.does)).child(part("REPORTS", cur.reports))
-        .when(cur.schedules.length > 0, (x) => x.child(part("SCHEDULES (TURNED OFF)", cur.schedules.map((s) => `${s.when}: ${s.what}`).join("\n"))))
-        .when(cur.events.length > 0, (x) => x.child(part("NEEDS EVENTS HERDR DOESN'T HAVE", cur.events.map((e) => e.name).join("\n"))))
-        .when(cur.skills.length > 0, (x) => x.child(part("SKILLS", cur.skills.join(", "))))
-        .child(v_flex().p(10).gap(4).rounded(8).bg(t.background).text_size(12).text_color(t.muted).children(cur.example.map((line) => div().child(line))))
-        .child(h_flex().child(button("tpl-use", "Use template", t, () => use(cur), true))))));
 }
 
 // ---- a popup menu: items = [[label, command, danger?, hint?]]; a null command is greyed out ----
@@ -456,44 +293,6 @@ function renderHand(v, t) {
     .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
       .child(button("hand-no", "Cancel", t, () => close()))
       .child(button("hand-yes", v.busy ? "Handing over…" : "Hand over", t, (cx) => handOver(v, cx), true)));
-}
-
-// ---- a bot from another app ----
-
-function renderImport(v, t) {
-  const name = v.iName.value().trim();
-  const go = (cx) => {
-    if (!v.folder || !name || v.busy) return;
-    v.busy = true; v.note = null;
-    cx.spawn(async (cx) => {
-      try { const slug = await importExport(v.folder, v.iReply.value(), name, await S.listBots()); close(); openPanel({ slug }, name); return; }
-      catch (e) { v.note = String(e?.message ?? e); }
-      v.busy = false; cx.notify();
-    });
-    cx.notify();
-  };
-  const step = (n, title) => h_flex().gap(8).items_center().child(h_flex().size(18).rounded(18).flex_none().items_center().justify_center().bg(t.background).text_size(10.5).text_color(t.muted).child(String(n))).child(div().text_size(12.5).font_semibold().child(title));
-  return frame("bots-import", t)
-    .child(head("Bring a bot from another app", t, "The new bot reads the old one's files itself in its first turn, and tells you what it brought over."))
-    .child(v_flex().px(20).pt(10).gap(8).flex_1().min_h(0).overflow_y_scrollbar()
-      .child(step(1, "Paste this message into the old bot"))
-      .child(div().p(10).rounded(8).bg(t.background).text_size(12).text_color(t.muted).child(EXPORT_PROMPT))
-      .child(h_flex().child(button("import-copy", v.copied ? "Copied" : "Copy message", t, (cx) => { exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", EXPORT_PROMPT]).catch(() => {}); v.copied = true; cx.notify(); })))
-      .child(step(2, "Choose the folder it made, and paste its reply"))
-      .child(h_flex().gap(8).items_center()
-        .child(button("import-folder", v.folder ? "Change folder…" : "Choose folder…", t, (cx) => cx.spawn(async (cx) => {
-          const from = await pickFolder({ prompt: "Choose the old bot's export folder" });
-          if (from) { v.folder = from; if (!v.iName.value().trim()) v.iName.set_value(nameFromExport(from)); }
-          cx.notify();
-        })))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(v.folder ? v.folder.replace(home(), "~") : "~/Downloads/<its name>-export")))
-      .child(div().p(10).rounded(8).border_1().border_color(t.input).bg(t.background).child(Textarea.new(v.iReply).w_full().text_size(12.5)))
-      .child(div().pt(2).text_size(11.5).text_color(t.dim).child("Name of the new bot"))
-      .child(field(v.iName, t))
-      .when(Boolean(v.note), (el) => el.child(div().text_size(12).text_color(t.ansi1).child(v.note))))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
-      .child(button("import-no", "Cancel", t, () => close()))
-      .child(button("import-yes", v.busy ? "Bringing it over…" : "Create bot", t, go, true).when(!v.folder || !name, (el) => el.opacity(0.45))));
 }
 
 export { notify };

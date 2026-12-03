@@ -14,6 +14,7 @@ import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, i
 import { closeView, newBotDialog, templatesDialog, reviewDialog } from "./nav.js";
 import { side } from "./home.js";
 import { renderRoom } from "./room.js";
+import { renderFirstScreen } from "./firstrun.js";
 
 const closed = (i) => i.status === "done" || i.status === "canceled";
 // What the bot did to an item in a turn, as its note says it (Orca's wording); the last entry is what follows the item's name.
@@ -299,15 +300,23 @@ function chat(v, b, t) {
   const group = (field, title, options) => v_flex().gap(4)
     .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(title))
     .child(pills(`opt-${field}`, options, field === "agent" ? agent : b[field] ?? "", t, (key, cx) => v.configure(b, { [field]: key }, cx)));
+  // A bot just made greets in a first screen of its own: its setup, step by step, and what it finds as it reads.
+  const failure = (v.items.find((i) => i.kind === "error")?.text ?? "");
+  const replied = v.items.some((i) => i.kind === "text");
+  const recent = Date.now() - (Date.parse(b.created) || 0) < 30 * 60000;
+  // Shown from its creation until it says something (its steps in between are what the screen reads), or when its first message got no answer.
+  const showFirst = v.chat === S.HOME && read && !sent && !cards && !replied && (silent || (recent && v.items.every((i) => ["note", "step", "item", "error"].includes(i.kind))));
+  if (!showFirst) v.first = null;
   return v_flex().flex_1().min_h(0)
-    .child(empty
+    .child(showFirst
+      ? renderFirstScreen(v, b, t, { st, silent, replied, agents: v.agents, failure })
+      : empty
       ? v_flex().flex_1().min_h(0).items_center().justify_center().gap(10).px(24)
         .child(v.avatar(b, t, 56))
         .child(div().text_size(16).font_semibold().child(v.chat === S.HOME ? b.name : S.chatsOf(b).find((c) => c.id === v.chat)?.title ?? b.name))
         .child(div().max_w(460).text_size(12.5).text_color(t.muted)
-          .child(silent ? "Couldn’t finish setting up: its first message got no answer." : v.chat !== S.HOME ? `A side chat: a separate topic with ${b.name}. It knows the same soul and memory.`
+          .child(v.chat !== S.HOME ? `A side chat: a separate topic with ${b.name}. It knows the same soul and memory.`
             : v.purpose[b.slug] || `Ask ${b.name} anything. It remembers what matters across chats.`))
-        .when(silent, (el) => el.child(button("kick-again", "Try again", t, (cx) => v.retryKickoff(b, cx), true)))
       // The conversation fades in once it has been read.
       : v_flex().id("chat-rows").flex_1().min_h(0).track_scroll(v.scroll).overflow_y_scrollbar().opacity(read || sent ? 1 : 0).transition("opacity", FADE).children(rows))
     .when(Boolean(v.note), (el) => el.child(row(div().pb(6).text_size(12).text_color(t.ansi1).child(v.note))))

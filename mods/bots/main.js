@@ -28,7 +28,9 @@ import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templa
 import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, ROW, SUB } from "./side.js";
 import * as G from "./groups.js";
 import { DIALOGS, initDialog, renderDialog, snoozePresets, whenLabel } from "./dialogs.js";
-import { importPackage, chooseZip, clipboardImage } from "./create.js";
+import { pickerState } from "./pictures.js";
+import { tickFirst } from "./firstrun.js";
+import { importPackage, chooseZip, clipboardImage, firstMessage } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
 const SECTION_ORDER = ["needs_you", "working", "waiting", "planned", "snoozed", "stale", "closed"];
 import { renderBot } from "./panel.js";
@@ -612,13 +614,12 @@ export default class Bots extends View {
     this.factInput.on("submit", (_e, cx) => { const b = this.bot, f = M.parseFacts(this.disk ?? "").find((x) => x.key === this.factEdit); const text = this.factInput.value(); this.factEdit = null; if (b && f) this.act(cx, () => M.editFact(b, f, text)); });
     this.toolIn = InputState.new({ placeholder: "https://… or npx …", value: "" });
     this.toolIn.on("change", (_e, cx) => cx.notify());
-    this.pic.hex = InputState.new({ placeholder: "#rrggbb", value: "" });
-    this.pic.hex.on("change", (_e, cx) => cx.notify());
     this.sName = InputState.new({ placeholder: "Name", value: "" });
     this.sName.on("change", (_e, cx) => cx.notify());
     this.sFocus = InputState.new({ placeholder: "What to look for (optional)", value: "" });
     this.sFocus.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
+    this.pic = pickerState(cx);
     cx.spawn(async (cx) => {
       try {
         const known = await knownAgents();
@@ -728,6 +729,7 @@ export default class Bots extends View {
 
   // Every second and a half: what the shown bot's agents ask in their terminals, and its conversation.
   slow(cx) {
+    tickFirst(this, cx);
     if (this.room) { this.slowRoom(cx); return; }
     const b = this.bot;
     if (!b || this.loading) return;
@@ -833,6 +835,7 @@ export default class Bots extends View {
     if (!same) { const seen = shared("bots.itemsSeen") ?? {}; this.seenWas[slug] = seen[slug] ?? Date.now(); setShared("bots.itemsSeen", { ...seen, [slug]: Date.now() }); this.picked = new Set(); this.more = {}; }
     if (more.item != null) { this.item = more.item; this.side = "home"; }
     if (more.memory) this.memTab = more.memory;
+    if (more.draft) this.msg.set_value(String(more.draft));
     const next = chat ?? (same ? this.chat : S.HOME);
     const moved = !same || next !== this.chat;
     this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null; this.more = false;
@@ -852,8 +855,10 @@ export default class Bots extends View {
       if (b.first && !S.term(b)) {
         try {
           const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
-          await S.send(b, `${kickoff(tp)}${b.kick ? `\n\n${b.kick}` : ""}`);
-          if (b.kick) await S.saveMeta(b, { kick: null });
+          await S.send(b, firstMessage(b, tp));
+          // Kept as `kickWas`, so Try again can send the same first message again.
+          if (b.kick) await S.saveMeta(b, { kick: null, kickWas: b.kick });
+          this.firstAt = { ...(this.firstAt ?? {}), [b.slug]: Date.now() };
         } catch (e) { this.note = `Couldn't start ${b.name}: ${e?.message ?? e}`; }
       }
       this.loadChat(cx);
@@ -1075,7 +1080,9 @@ export default class Bots extends View {
   retryKickoff(b, cx) {
     this.act(cx, async () => {
       const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
-      await S.send(b, kickoff(tp));
+      const fresh = (await S.listBots()).find((x) => x.slug === b.slug) ?? b;
+      await S.send(fresh, firstMessage(fresh, tp));
+      this.firstAt = { ...(this.firstAt ?? {}), [b.slug]: Date.now() };
     });
   }
   // The card a bot's proposal makes: create it (the New bot dialog, filled in), or let it go.

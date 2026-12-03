@@ -246,7 +246,7 @@
    ]
   },
   {
-   "id": "ci-failures",
+   "id": "ci-failures", "needsSetup": true,
    "category": "releases",
    "name": "CI failures",
    "line": "Explains failed checks and keeps a list of flaky ones.",
@@ -286,7 +286,7 @@
    ]
   },
   {
-   "id": "deploy-watch",
+   "id": "deploy-watch", "needsSetup": true,
    "category": "releases",
    "name": "Deploy watch",
    "line": "Posts what changed in each deploy and flags failed ones.",
@@ -559,7 +559,7 @@
    ]
   },
   {
-   "id": "incident-notes",
+   "id": "incident-notes", "needsSetup": true,
    "category": "ops",
    "name": "Incident notes",
    "line": "Keeps a timeline in an incident channel and drafts the write-up.",
