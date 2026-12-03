@@ -1,5 +1,5 @@
 // Finding the session file of an agent the mod starts as a terminal (Codex, Grok, oh-my-pi,
-// OpenClaude). Orca learns each session's id from its agent hooks
+// OpenClaude; OpenCode 2 and ZCode in their SQLite databases). Orca learns each session's id from its agent hooks
 // (main/native-chat/session-file-resolver.ts); the mod has no hooks, so it looks where each agent
 // writes (Orca's roots, session-scanner-roots.ts) for a file started in the bot's folder after the
 // chat's agent was started, and keeps it on the chat. It also knows how each agent resumes one
@@ -30,16 +30,89 @@ const ROOTS = {
     id: (f) => /([^/]+)\.jsonl$/.exec(f)?.[1] ?? null,
   },
 };
+// OpenCode 2 and ZCode keep their sessions in SQLite (Orca session-scanner-opencode-sqlite.ts, -zcode-sources.ts);
+// they are read with the sqlite3 program where it is installed.
+const DBS = {
+  opencode2: 'for d in "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db" "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode-next.db" "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode-local.db"; do [ -f "$d" ] && echo "$d"; done; true',
+  zcode: '[ -f "$HOME/.zcode/cli/db/db.sqlite" ] && echo "$HOME/.zcode/cli/db/db.sqlite"; true',
+};
 /** The agents whose session files the mod can find this way. */
-export const FINDABLE = new Set(Object.keys(ROOTS));
+export const FINDABLE = new Set([...Object.keys(ROOTS), ...Object.keys(DBS)]);
+/** Whether an agent's sessions live in a SQLite database (`file` is the database, `session` the row). */
+export const inDatabase = (agent) => Boolean(DBS[agent]);
 
 const field = (s) => { try { return Object.values(JSON.parse(`{${s}}`))[0]; } catch { return null; } };
+const quote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+const rowsOf = async (db, sql) => {
+  const r = await exec("sqlite3", ["-json", "-readonly", db, sql]);
+  if (r.code !== 0) return null;
+  try { return JSON.parse(r.stdout || "[]"); } catch { return null; }
+};
+
+// Which tables a database has: OpenCode 1 writes session/message/part; OpenCode 2 session_v2/session_message (and session_part since 2.4).
+const tablesOf = async (db) => new Set(((await rowsOf(db, "SELECT name FROM sqlite_master WHERE type = 'table';")) ?? []).map((x) => x.name));
+
+// The first session of a SQLite agent started in `cwd` since `since`: { file: its database, session }.
+async function findDbSession(agent, cwd, since, taken) {
+  const dbs = (await exec("sh", ["-c", DBS[agent]])).stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+  const want = norm(cwd), from = Math.floor((since || 0) - 60000);
+  for (const db of dbs) {
+    const tables = await tablesOf(db);
+    for (const table of ["session_v2", "session"].filter((x) => tables.has(x))) {
+      const rows = await rowsOf(db, `SELECT id, directory, time_created FROM ${table} WHERE time_created >= ${from} ORDER BY time_created ASC LIMIT 50;`);
+      const hit = (rows ?? []).find((x) => norm(x.directory) === want && !taken.includes(x.id));
+      if (hit) return { file: db, session: hit.id };
+    }
+  }
+  return null;
+}
+// An OpenCode 2 message row as an export's { info, parts } (Orca transcript-opencode2-sqlite.ts, opencode2-session-parts.ts).
+function v2Message(row, parts) {
+  let d = {};
+  try { d = JSON.parse(row.data); } catch { return null; }
+  const content = Array.isArray(d.content) && d.content.length ? d.content : parts.length ? parts : typeof d.text === "string" ? [{ type: "text", text: d.text }] : [];
+  const list = content.map((p) => {
+    if (p?.type !== "tool") return p;
+    const st = p.state ?? {}, output = Array.isArray(st.content) ? st.content.map((c) => c?.text).filter((x) => typeof x === "string").join("\n") : st.output;
+    return { ...p, tool: p.name ?? p.tool, state: { ...st, output } };
+  });
+  for (const f of row.type === "user" && Array.isArray(d.files) ? d.files : []) {
+    const url = typeof f?.uri === "string" ? f.uri : typeof f?.data === "string" && f.mime ? `data:${f.mime};base64,${f.data}` : null;
+    if (url) list.push({ type: "file", url, mime: f.mime, filename: f.name });
+  }
+  return { info: { id: row.id, role: row.type, time: { created: row.time_created }, tokens: d.tokens, modelID: d.model?.id ?? d.modelID, error: d.error }, parts: list };
+}
+/** A SQLite agent's session as `parseOpencode` reads an export: { messages: [{ info, parts }] }, or null. */
+export async function readDbSession(db, session) {
+  const tables = await tablesOf(db), id = quote(session);
+  if (tables.has("session_message")) {
+    const rows = await rowsOf(db, `SELECT id, type, time_created, data FROM session_message WHERE session_id = ${id} AND type IN ('user', 'assistant') ORDER BY seq;`);
+    if (rows?.length) {
+      const parts = new Map();
+      if (tables.has("session_part")) for (const p of (await rowsOf(db, `SELECT message_id, data FROM session_part WHERE session_id = ${id} ORDER BY message_id, ordinal;`)) ?? []) {
+        try { parts.set(p.message_id, [...(parts.get(p.message_id) ?? []), JSON.parse(p.data)]); } catch {}
+      }
+      return { messages: rows.map((r) => v2Message(r, parts.get(r.id) ?? [])).filter(Boolean) };
+    }
+  }
+  if (!tables.has("message")) return null;
+  const rows = await rowsOf(db, `SELECT m.id AS id, m.data AS m, p.data AS p FROM message m LEFT JOIN part p ON p.message_id = m.id WHERE m.session_id = ${id} ORDER BY m.time_created, m.id, p.id;`);
+  if (!rows) return null;
+  const byId = new Map();
+  for (const x of rows) {
+    let m = byId.get(x.id);
+    if (!m) { try { m = { info: { id: x.id, ...JSON.parse(x.m) }, parts: [] }; } catch { continue; } byId.set(x.id, m); }
+    if (x.p) { try { m.parts.push(JSON.parse(x.p)); } catch {} }
+  }
+  return { messages: [...byId.values()] };
+}
 
 /**
- * The session file a chat's agent started in `cwd` at or after `since` (ms), none of `taken`:
- * { file, session } or null.
+ * The session file a chat's agent started in `cwd` at or after `since` (ms), none of `taken`
+ * (files; session ids for a SQLite agent): { file, session } or null.
  */
 export async function findSession(agent, cwd, since, taken = []) {
+  if (DBS[agent]) return cwd ? findDbSession(agent, cwd, since, taken) : null;
   const spec = ROOTS[agent];
   if (!spec || !cwd) return null;
   const minutes = Math.max(2, Math.ceil((Date.now() - (since || Date.now())) / 60000) + 2);
@@ -66,7 +139,8 @@ export function resumeArgs(agent, chat) {
   if (!chat?.file || !chat?.session) return [];
   if (agent === "codex") return ["resume", chat.session];
   if (agent === "omp") return ["--resume", chat.file];
-  if (agent === "grok" || agent === "openclaude") return ["--resume", chat.session];
+  if (agent === "grok" || agent === "openclaude" || agent === "zcode") return ["--resume", chat.session];
+  if (agent === "opencode2") return ["--session", chat.session];
   return [];
 }
 

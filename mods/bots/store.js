@@ -13,7 +13,10 @@
 //   others    any other installed agent Herdr can start: it runs in such a
 //             terminal with AGENTS.md as its brief. Its chat is read from its own
 //             session file where Orca reads one (readers/: Codex, Grok, oh-my-pi,
-//             OpenClaude; OpenCode 2 and ZCode run as OpenCode does), else it is its screen.
+//             OpenClaude; OpenCode 2 and ZCode from their SQLite databases when the
+//             sqlite3 program is installed), else it is its screen. The file it found
+//             is kept on the chat (`file`, with `session`; `launched` until then), and
+//             the agent resumes it when the chat's terminal is started again.
 //
 // A bot has one Home Chat (bot.json `session`) and any number of side chats
 // (`chats`: [{ id, title, session }]); every function here takes the chat's id.
@@ -26,8 +29,8 @@ import { readClaude, claudeLines, readClaudeSubagent } from "./readers/claude.js
 import { readCodex } from "./readers/codex.js";
 import { readGrok } from "./readers/grok.js";
 import { readOmp } from "./readers/omp.js";
-import { readOpencode } from "./readers/opencode.js";
-import { FINDABLE, findSession, resumeArgs } from "./readers/find.js";
+import { readOpencode, parseOpencode } from "./readers/opencode.js";
+import { FINDABLE, findSession, resumeArgs, inDatabase, readDbSession } from "./readers/find.js";
 
 /** Replaces a file whatever it holds now (writeTextFile wants the text it replaces). */
 export async function put(path, text) {
@@ -59,10 +62,10 @@ export function registerAgents(list) {
 }
 export const agentName = (key) => AGENTS[key]?.name ?? others.get(key)?.name ?? key;
 export const agentOf = (b) => (AGENTS[b.agent] || others.has(b.agent) ? b.agent : "claude");
-// The agents that run as OpenCode does (Orca maps OpenCode 2 and ZCode to its OpenCode transcript).
+// The agents whose chats read as OpenCode's (Orca maps OpenCode 2 and ZCode to its OpenCode transcript).
 const OPENCODES = new Set(["opencode", "opencode2", "zcode"]);
 /** How the mod drives the bot's agent: "claude", "opencode" (one run per message) or "screen" (any other). */
-export const driverOf = (b) => (agentOf(b) === "claude" ? "claude" : OPENCODES.has(agentOf(b)) ? "opencode" : "screen");
+export const driverOf = (b) => (AGENTS[agentOf(b)] ? agentOf(b) : "screen");
 /**
  * Whose session file the chat is read from (Orca resolveNativeChatTranscriptAgent): "claude"
  * (Claude Code, OpenClaude), "codex", "grok", "omp", "opencode" (also OpenCode 2, ZCode), or null (its screen).
@@ -309,7 +312,7 @@ async function runOpencode(b, chat, text) {
   if (term(b, chat)) throw new Error(`${b.name} is still working. Send this when it has finished.`);
   await brief(b);
   const session = sessionOf(b, chat);
-  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve(agentOf(b)), "run", "-s", session, "--title", `${b.name} · ${chatOf(b, chat).title}`,
+  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("opencode"), "run", "-s", session, "--title", `${b.name} · ${chatOf(b, chat).title}`,
     ...(b.model ? ["-m", b.model] : []), ...(b.permission === "full" ? ["--auto"] : []), text.startsWith("-") ? ` ${text}` : text]);
   await saveSession(b, chat, session, { first: false });
 }
@@ -517,7 +520,9 @@ function measure(b, chat, items) {
     if (i.usage) { found = i; break; }
   }
   const used = found ? contextTokens(found.usage) : 0;
-  const window = found ? found.window ?? windowOf(found.model ?? b.model, readerOf(b)) : null;
+  // Replies don't name a [1m] model; the bot's model setting may, and a context past 200k can only be the larger window.
+  const named = windowOf(/\[1m\]/i.test(String(b.model ?? "")) ? b.model : found?.model, readerOf(b));
+  const window = found ? found.window ?? (named && used > named ? 1000000 : named) : null;
   const u = found && used > 0 && window ? {
     used, window, percent: Math.round((used / window) * 100), model: found.model ?? null,
     rows: [["Cached", found.usage.cacheRead], ["New this turn", found.usage.input + found.usage.cacheWrite], ["Last reply", found.usage.output]].filter((r) => r[1] > 0),
@@ -530,7 +535,8 @@ async function screenFile(b, chat) {
   const c = chatOf(b, chat);
   if (c.file) return c.file;
   if (!FINDABLE.has(agentOf(b)) || !c.launched) return null;
-  const taken = allChats(b).filter((x) => x.id !== chat && x.file).map((x) => x.file);
+  // What other chats found already: their files (one database holds every session of a SQLite agent: its ids).
+  const taken = allChats(b).filter((x) => x.id !== chat && x.file).map((x) => (inDatabase(agentOf(b)) ? x.session : x.file));
   const hit = await findSession(agentOf(b), b.home, c.launched, taken);
   if (!hit) return null;
   if (hit.session) await saveSession(b, chat, hit.session);
@@ -543,7 +549,7 @@ export async function chatFile(b, chat = HOME) {
   const reader = readerOf(b);
   if (reader === "claude" && agentOf(b) === "claude") return sessionFile(chatOf(b, chat).session);
   if (reader && reader !== "opencode") return screenFile(b, chat);
-  return null;
+  return null; // OpenCode's sessions are read whole: no pages
 }
 
 /**
@@ -564,7 +570,11 @@ export async function chatFile(b, chat = HOME) {
 export async function transcript(b, chat = HOME, opts = {}) {
   const session = chatOf(b, chat).session, reader = readerOf(b), last = opts.last;
   let items;
-  if (reader === "opencode") items = await readOpencode(await resolve(agentOf(b)), b.home, session);
+  if (reader === "opencode" && agentOf(b) === "opencode") items = await readOpencode(await resolve("opencode"), b.home, session);
+  else if (reader === "opencode") {
+    const file = await screenFile(b, chat), data = file ? await readDbSession(file, chatOf(b, chat).session) : null;
+    items = data ? await parseOpencode(data) : null;
+  }
   else if (reader === "claude" && agentOf(b) === "claude") items = await readClaude(await sessionFile(session), last ?? 400);
   else if (reader) {
     const file = await screenFile(b, chat);

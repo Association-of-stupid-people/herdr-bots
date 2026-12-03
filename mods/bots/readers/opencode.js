@@ -1,5 +1,5 @@
-// OpenCode's conversation, from `opencode session export <id>` (OpenCode 2 and ZCode are read the same
-// way through their own program, as Orca maps them to OpenCode in
+// OpenCode's conversation, from `opencode session export <id>` (OpenCode 2 and ZCode from their SQLite
+// databases, readers/find.js `readDbSession`, in the same shape, as Orca maps them to OpenCode in
 // shared/native-chat/native-chat-agent-support.ts). Parts are read as Orca's
 // transcript-opencode-part-blocks.ts does: text (not synthetic), reasoning, tool calls with their
 // state (input, output, error), file parts that are pictures, and a message's error.
@@ -58,7 +58,7 @@ export async function parseOpencode(data) {
   return items;
 }
 
-/** A session's conversation through its program (`opencode`, `opencode2`, `zcode`); [] before it exists. */
+/** An OpenCode session's conversation; [] before it exists. */
 export async function readOpencode(bin, cwd, session) {
   if (!String(session ?? "").startsWith("ses_")) return [];
   const r = await exec(bin, ["session", "export", session], { cwd });
