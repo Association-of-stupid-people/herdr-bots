@@ -126,7 +126,7 @@ function empty(v, members, t) {
 export function groupPanel(v, g, members, t, wide) {
   const item = v.openItem;
   const body = (() => {
-    if (item && v.bot) return itemTab(v, v.bot, item, t);
+    if (item && v.bot) return itemTab(v, v.bot, item, t, wide);
     const all = merged(v, members), seen = v.gSeenWas ?? Date.now();
     const f = v.gFilter ?? { bots: [], needs: false };
     const by = new Map(SECTIONS.map(([k]) => [k, []]));

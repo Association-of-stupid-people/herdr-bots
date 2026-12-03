@@ -11,7 +11,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState } from "gpui-base";
-import { exec } from "./win.js";
+import { exec, mtimeOf } from "./win.js";
 import { shared, setShared, notify, props, closeOverlay, checking, openOverlay } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
@@ -100,7 +100,7 @@ export async function lastActive(b, rows = S.chatsOf(b)) {
   const found = [];
   for (const c of rows) { const p = await S.sessionFile(c.session); if (p) found.push([c.id, p]); }
   if (!found.length) return out;
-  const r = await exec("sh", ["-c", 'for p in "$@"; do stat -f %m "$p" 2>/dev/null || stat -c %Y "$p" 2>/dev/null || echo 0; done', "sh", ...found.map((x) => x[1])]);
+  const r = await exec("sh", ["-c", `for p in "$@"; do echo ${mtimeOf('"$p"')}; done`, "sh", ...found.map((x) => x[1])]);
   r.stdout.split("\n").filter(Boolean).forEach((line, i) => { const ms = Number(line) * 1000; if (ms > 0 && found[i]) out[found[i][0]] = ms; });
   return out;
 }

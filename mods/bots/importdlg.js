@@ -129,7 +129,7 @@ export function renderImport(v, t) {
         .child(step(1, "Paste this message into the old bot"))
         .child(div().p(10).rounded(8).bg(t.background).text_size(12).text_color(t.muted).child(EXPORT_PROMPT))
         .child(h_flex().child(button("im-copy", im.copied ? "Copied" : "Copy message", t, (cx) => {
-          exec("sh", ["-c", 'if command -v pbcopy >/dev/null; then printf %s "$1" | pbcopy; else printf %s "$1" | clip; fi', "sh", EXPORT_PROMPT]).catch(() => {}); im.copied = true; cx.notify(); })))
+          exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", EXPORT_PROMPT]).catch(() => {}); im.copied = true; cx.notify(); })))
         .child(step(2, "Choose the folder it made, and paste its reply"))
         .child(h_flex().gap(8).items_center()
           .child(button("im-folder", im.folder ? "Change folder…" : "Choose folder…", t, (cx) => cx.spawn(async (cx) => {

@@ -28,7 +28,13 @@ export async function loadSettings() { return { followUp: "queue", ...(await rea
 export async function saveSettings(s) { await exec("mkdir", ["-p", STATE()]); await S.put(`${STATE()}/composer.json`, JSON.stringify(s)); }
 /** Every unsent draft, by "<slug>/<chat>". */
 export const loadDrafts = () => readJson(`${STATE()}/drafts.json`, {});
-export async function saveDrafts(all) { await exec("mkdir", ["-p", STATE()]); await S.put(`${STATE()}/drafts.json`, JSON.stringify(all)); }
+/** Writes the drafts of `keys` (kept or dropped as `mine` has them) into what is on disk, so another copy's drafts stay. */
+export async function saveDrafts(mine, keys) {
+  await exec("mkdir", ["-p", STATE()]);
+  const all = await loadDrafts();
+  for (const k of keys) { if (mine[k]) all[k] = mine[k]; else delete all[k]; }
+  await S.put(`${STATE()}/drafts.json`, JSON.stringify(all));
+}
 
 // ---- the queue ----
 
@@ -43,16 +49,29 @@ export async function writeQueue(b, chat, q) {
   if (q.items.length || q.paused) await S.put(queuePath(b, chat), JSON.stringify(q));
   else await exec("rm", ["-f", queuePath(b, chat)]);
 }
-/** Adds a message at the end (or the front). */
-export async function pushQueue(b, chat, entry, front = false) {
-  const q = await readQueue(b, chat);
-  await writeQueue(b, chat, { ...q, items: front ? [entry, ...q.items] : [...q.items, entry] });
+// Every read-modify-write of a queue runs under a lock folder (mkdir is atomic), so copies of the mod don't lose each other's messages.
+async function withQueueLock(b, chat, fn) {
+  const lock = `${queuePath(b, chat)}.lock`;
+  await exec("mkdir", ["-p", S.stateDir(b)]);
+  let got = false;
+  for (let i = 0; i < 60 && !got; i++) {
+    await exec("sh", ["-c", 'find "$1" -maxdepth 0 -mmin +1 -exec rmdir {} \\; 2>/dev/null; true', "sh", lock]); // one left by a copy that died
+    got = (await exec("mkdir", [lock])).code === 0;
+    if (!got) await exec("sleep", ["0.05"]);
+  }
+  if (!got) throw new Error("The queue is busy.");
+  try { return await fn(); } finally { await exec("rmdir", [lock]); }
 }
+/** Changes what is held for a chat: `fn` gets { paused, items, sentAt } and returns what is held now (or nothing to keep it). */
+export const changeQueue = (b, chat, fn) => withQueueLock(b, chat, async () => { const q = await readQueue(b, chat); await writeQueue(b, chat, fn(q) ?? q); });
+/** Adds a message at the end (or the front). */
+export const pushQueue = (b, chat, entry, front = false) => changeQueue(b, chat, (q) => ({ ...q, items: front ? [entry, ...q.items] : [...q.items, entry] }));
 /**
  * Takes one message out of the queue (the first, or `id`) for sending. The file is claimed by
  * renaming it, so of several copies of the mod only one gets the message.
  */
-export async function takeQueued(b, chat, id) {
+export const takeQueued = (b, chat, id) => withQueueLock(b, chat, () => takeLocked(b, chat, id));
+async function takeLocked(b, chat, id) {
   const path = queuePath(b, chat), taken = `${path}.taking-${Date.now()}`;
   if (!(await S.claim(path, taken))) return null;
   let q = { items: [] };

@@ -21,7 +21,7 @@
 // A bot has one Home Chat (bot.json `session`) and any number of side chats
 // (`chats`: [{ id, title, session }]); every function here takes the chat's id.
 
-import { exec, IS_WINDOWS } from "./win.js";
+import { exec, IS_WINDOWS, mtimeOf } from "./win.js";
 import { home, readTextFile, writeTextFile, terminals, shared } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 import { inputProblem, originOf, freeName, parseOne } from "./toolparse.js";
@@ -376,6 +376,12 @@ export async function saveTool(b, input, prev = null) {
 }
 /** Adds servers from a paste ([{ name, url, headers? } | { name, command, args, env? }], renamed when a name is taken); returns the names added. */
 export async function addServers(b, list) {
+  // Every entry is checked as the editor checks one (a name is a file name under the state folder and a config key): one bad entry rejects the paste.
+  for (const s of list) {
+    const rows = Object.entries((s.url ? s.headers : s.env) ?? {}).map(([key, value]) => ({ key, value }));
+    const bad = inputProblem({ name: s.name, mode: s.url ? "url" : "command", url: s.url, command: s.command, args: s.args ?? [], headers: s.url ? rows : [], env: s.url ? [] : rows }, IS_WINDOWS);
+    if (bad) throw new Error(`${bad}${s.name ? ` (${String(s.name).slice(0, 40)})` : ""}`);
+  }
   const { servers, secrets } = await readTools(b);
   const taken = new Set(Object.keys(servers)), added = [];
   for (const s of list) {
@@ -699,6 +705,7 @@ export async function reopenChat(b, chat) {
 // that would leave a tool call without its result is moved back to before the call.
 const COPY_SESSION = `f="$1"; out="$2"; at="$3"; old="$4"; new="$5"; tmp="$out.tmp"; n=""
 [ -n "$at" ] && n=$(grep -n -m1 "\\"uuid\\":\\"$at\\"" "$f" | cut -d: -f1)
+if [ -n "$at" ] && [ -z "$n" ]; then echo "That message isn't in the conversation." >&2; exit 1; fi
 if [ -n "$n" ]; then head -n "$n" "$f" > "$tmp"; else cat "$f" > "$tmp"; fi
 while [ -n "$n" ] && [ -s "$tmp" ] && tail -n 1 "$tmp" | grep -q '"type":"tool_use"'; do c=$(wc -l < "$tmp"); head -n $((c - 1)) "$tmp" > "$tmp.2"; mv "$tmp.2" "$tmp"; done
 sed "s/$old/$new/g" "$tmp" > "$out"; rm -f "$tmp"`;
@@ -715,6 +722,7 @@ export async function forkChat(b, chat, atUuid) {
   if (driverOf(b) === "claude") {
     const path = await sessionFile(from.session);
     const at = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(String(atUuid ?? ""))?.[0] ?? "";
+    if (atUuid && !at) throw new Error("That message isn't in the conversation.");
     if (path) {
       const r = await exec("sh", ["-c", COPY_SESSION, "sh", path, path.replace(/[^/]+$/, `${session}.jsonl`), at, from.session, session]);
       if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't copy the conversation.");
@@ -866,7 +874,7 @@ export async function subagentTranscript(b, chat, callId) {
 
 // Every *.json file in a folder: [{ file, raw, data, mtime }], skipping ones that don't parse.
 export async function readJsonDir(dir) {
-  const r = await exec("sh", ["-c", 'for f in "$1"/*.json; do [ -f "$f" ] && { printf "\\n@@FILE %s %s\\n" "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)" "$(basename "$f")"; cat "$f"; }; done; true', "sh", dir]);
+  const r = await exec("sh", ["-c", 'for f in "$1"/*.json; do [ -f "$f" ] && { printf "\\n@@FILE %s %s\\n" "' + mtimeOf('"$f"') + '" "$(basename "$f")"; cat "$f"; }; done; true', "sh", dir]);
   const out = [];
   for (const chunk of r.stdout.split("\n@@FILE ").slice(1)) {
     const nl = chunk.indexOf("\n");

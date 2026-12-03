@@ -7,7 +7,7 @@
 
 import { exec } from "./win.js";
 import { home, appHome, readTextFile, pickFiles } from "herdr";
-import { put, saveMeta, isoNow } from "./store.js";
+import { put, saveMeta, isoNow, agentOf } from "./store.js";
 import { root, slugify, soulStarter, MEMORY_STARTER, kickoff } from "./bot.js";
 import { fileSize, squarePng, clipboardPng, unzipTo, PictureError } from "./imaging.js";
 import { IMPORT_APPS } from "./importsrc.js";
@@ -104,17 +104,22 @@ export async function importPackage(path, bots) {
   for (let n = 2; bots.some((b) => b.name.toLowerCase() === name.toLowerCase()); n++) name = `${String(from.name ?? "Imported bot").trim()} ${n}`;
   const slug = freeSlug(name, bots), home_ = `${root(home())}/${slug}`;
   await exec("mkdir", ["-p", ...HOME_DIRS(home_)]);
-  await exec("sh", ["-c", `cd "$1"; cp SOUL.md "$2/" 2>/dev/null; cp avatar.png "$2/" 2>/dev/null
+  const copied = await exec("sh", ["-c", `cd "$1" || exit 1; cp SOUL.md "$2/" 2>/dev/null; cp avatar.png "$2/" 2>/dev/null
 [ -d skills ] && cp -R skills/. "$2/.claude/skills/"; [ -d .claude/skills ] && cp -R .claude/skills/. "$2/.claude/skills/"
 for f in memory/*.md; do [ -f "$f" ] && cp "$f" "$2/memory/"; done; [ -f MEMORY.md ] && cp MEMORY.md "$2/"; true`, "sh", dir, home_]);
+  if (copied.code !== 0) { await exec("rm", ["-rf", home_]); throw new Error("That package couldn't be read."); }
   if ((await readTextFile(`${home_}/SOUL.md`)) == null) await put(`${home_}/SOUL.md`, soulStarter(name, from.purpose ?? ""));
   if ((await readTextFile(`${home_}/MEMORY.md`)) == null) await put(`${home_}/MEMORY.md`, MEMORY_STARTER);
   for (const s of manifest?.schedules ?? []) if (s?.name && s?.cron) await put(`${home_}/automations/${slugify(s.name)}.json`,
     JSON.stringify({ name: s.name, cron: s.cron, prompt: String(s.prompt ?? ""), ...(s.runs_in ? { runs_in: s.runs_in } : {}), ...(s.react ? { react: true } : {}), enabled: false }, null, 2) + "\n");
   let picture = null;
   if ((await exec("test", ["-f", `${home_}/avatar.png`])).code === 0) { try { picture = await makePicture(`${home_}/avatar.png`, slug); } catch {} }
-  await put(`${home_}/bot.json`, JSON.stringify({ name, agent: from.agent || "claude", avatar: picture ? "image" : from.avatar ?? "mascot:A1", color: from.color ?? "#b3dbf4",
-    ...(from.outfit ? { outfit: from.outfit } : {}), ...(picture ? { picture } : {}), created: new Date().toISOString(), first: true,
+  // A package is not trusted: only these shapes of agent, picture, color and outfit are taken from it.
+  const mascot = /^mascot:[A-Za-z0-9_-]{1,16}$/.test(String(from.avatar)) ? from.avatar : "mascot:A1";
+  const color = /^#[0-9a-f]{6}$/i.test(String(from.color)) ? from.color : "#b3dbf4";
+  const outfit = /^[A-Za-z0-9_-]{1,32}$/.test(String(from.outfit)) ? from.outfit : "";
+  await put(`${home_}/bot.json`, JSON.stringify({ name, agent: agentOf({ agent: from.agent }), avatar: picture ? "image" : mascot, color,
+    ...(outfit ? { outfit } : {}), ...(picture ? { picture } : {}), created: new Date().toISOString(), first: true,
     kick: "You were brought over from a package: your soul, skills and notes came with you, and your schedules arrived turned off. In your first reply, say in one line what you are for, then ask whether to turn each schedule on.", imported: isoNow() }, null, 2) + "\n");
   if (dir !== path) await exec("rm", ["-rf", dir]);
   return slug;

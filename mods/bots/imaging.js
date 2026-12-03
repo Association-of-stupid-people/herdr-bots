@@ -3,7 +3,7 @@
 // decoder on Windows), the picture on the clipboard, and zip files (zip and unzip on macOS;
 // tar.exe, which Windows 10 and later has, on Windows).
 
-import { exec, IS_WINDOWS } from "./win.js";
+import { exec, IS_WINDOWS, sizeOf } from "./win.js";
 import { home, writeTextFile } from "herdr";
 
 const TMP = () => `${home()}/.herdr/bots-state`;
@@ -57,7 +57,7 @@ export class PictureError extends Error {
 
 /** The size of a file in bytes (0 when it isn't there). */
 export async function fileSize(file) {
-  const r = await exec("sh", ["-c", 'stat -f %z "$1" 2>/dev/null || stat -c %s "$1"', "sh", file]);
+  const r = await exec("sh", ["-c", `echo ${sizeOf('"$1"')}`, "sh", file]);
   return Number(r.stdout.trim()) || 0;
 }
 

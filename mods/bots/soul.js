@@ -17,7 +17,7 @@ export function soulLoaded(v, text) { v.soulEdit = !text.trim(); v.soulLeave = n
 
 /** Leaves Edit: saves what was typed, shows it as text. */
 function enterRead(v, cx) {
-  if (v.dirty && !v.theirs) v.save(cx);
+  if (v.dirty && v.theirs == null) v.save(cx);
   v.soulEdit = false; cx.notify();
 }
 function enterEdit(v, cx) { v.soulEdit = true; cx.timer.after(16, (cx) => { v.editor.focus(); cx.notify(); }); cx.notify(); }
