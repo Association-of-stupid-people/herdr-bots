@@ -1533,13 +1533,16 @@ export default class Bots extends View {
     if (!b || !file) return;
     const typed = this.editor.value();
     const text = typed.endsWith("\n") || !typed ? typed : `${typed}\n`;
+    const key = `${b.slug}/${this.side}`, still = () => `${this.bot?.slug}/${this.side}` === key; // the page may have been left by the time it is written
+    this.saving = true;
     cx.spawn(async (cx) => {
       try {
         if (file === "MEMORY.md") await M.ownerWrite(b, text); // the owner's own removals stand
         else await S.put(`${b.home}/${file}`, text);
-        this.disk = text; this.editor.set_value(text); this.note = null;
+        if (still()) { this.disk = text; this.editor.set_value(text); this.note = null; }
       }
       catch (e) { this.note = `Couldn't save: ${e?.message ?? e}`; }
+      this.saving = false;
       cx.notify();
     });
   }

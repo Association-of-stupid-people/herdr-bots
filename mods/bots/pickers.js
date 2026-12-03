@@ -125,8 +125,10 @@ export function choices(v, b) {
   if (!pk) return [];
   const q = pk.query.toLowerCase();
   if (pk.kind === "/") {
-    return (v.skills ?? []).filter((s) => s.name.toLowerCase().includes(q)).slice(0, 8)
-      .map((s) => ({ label: `/${s.name}`, hint: s.what ?? "Skill", token: { id: `skill:${s.name}`, text: `/${s.name}`, label: `/${s.name}` } }));
+    // The bot's own skills and its linked projects' (skillsui.js `v.sk`), a name once.
+    const all = [...(v.sk?.own.skills ?? []), ...(v.sk?.linked ?? []).flatMap((p) => p.skills)];
+    return all.filter((s, i) => all.findIndex((x) => x.name === s.name) === i && s.name.toLowerCase().includes(q)).slice(0, 8)
+      .map((s) => ({ label: `/${s.name}`, hint: s.about || "Skill", token: { id: `skill:${s.name}`, text: `/${s.name}`, label: `/${s.name}` } }));
   }
   const bots = (v.bots ?? []).filter((x) => x.slug !== b.slug && x.name.toLowerCase().includes(q)).slice(0, 3)
     .map((x) => ({ label: `@${x.name}`, hint: "Mention bot", text: `@${x.name} ` }));

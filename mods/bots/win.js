@@ -33,6 +33,11 @@ async function unixBin() {
 // /c/Users/x -> C:/Users/x, at the start of each line
 const winPaths = (s) => String(s ?? "").replace(/^\/([a-zA-Z])\//gm, (_, d) => `${d.toUpperCase()}:/`);
 
+// Shell text that prints a file's mtime (seconds) or size (bytes), for GNU stat (Git for Windows, Linux) and BSD stat (macOS).
+// GNU's `-c` goes first: GNU's `stat -f` succeeds too, but prints the filesystem's status.
+export const mtimeOf = (file) => `$(stat -c %Y ${file} 2>/dev/null || stat -f %m ${file} 2>/dev/null || echo 0)`;
+export const sizeOf = (file) => `$(stat -c %s ${file} 2>/dev/null || stat -f %z ${file} 2>/dev/null || echo 0)`;
+
 function failed(command) {
   return { code: 127, stdout: "", stderr: `${command}: not available on Windows` };
 }
