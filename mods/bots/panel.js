@@ -18,6 +18,9 @@ import { chatCommand } from "./chats.js";
 import { renderComposer } from "./composer.js";
 import { renderFirstScreen } from "./firstrun.js";
 import { renderConversation, chatKeys } from "./transcript.js";
+import { colW, appearanceMenu } from "./appearance.js";
+import { continueInTerminal } from "./chatx.js";
+import { usageDialog, hasUsage } from "./usage.js";
 
 const closed = (i) => i.status === "done" || i.status === "canceled";
 
@@ -96,13 +99,17 @@ function strip(v, b, t, wide) {
       .tooltip("New chat with this bot").on_click(() => v.plusMenu(b)).child("+"),
   ], [
     barButton("new-chat", v.chat === S.HOME ? "New Home Chat" : "Start over", "square-pen", t, fresh),
+    // Chat settings (text size, width, contrast), account usage and the chat in a terminal tab (Orca's chat toolbar).
+    barButton("chat-prefs", "", "sliders", t, () => appearanceMenu()).tooltip("Chat settings"),
+    ...(hasUsage(S.agentOf(b)) ? [barButton("usage", "", "gauge", t, () => usageDialog(b.slug)).tooltip(`${S.agentName(S.agentOf(b))} usage`)] : []),
+    barButton("cli", "", "terminal", t, (cx) => continueInTerminal(v, b, cx)).tooltip("Continue in terminal (Ctrl+Shift+J, Cmd+Shift+J on macOS)"),
     ...(live ? [barButton("terminal", "Terminal", "square-terminal", t, () => v.peek(live.address))] : []),
     ...(!wide ? [barButton("show-home", v.needs(b) ? `Home · ${v.needs(b)}` : "Home", "house", t, (cx) => { v.narrowPanel = true; cx.notify(); })] : []),
   ]);
 }
 
 // One row of the conversation, centered in a readable column.
-const row = (el) => h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(760).child(el));
+const row = (el) => h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(colW()).child(el));
 
 function chat(v, b, t) {
   const st = S.statusOf(b, v.chat);

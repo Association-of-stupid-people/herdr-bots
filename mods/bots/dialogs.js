@@ -24,10 +24,11 @@ import { initPage, renderPage, initEdit, renderEdit, initAuto, renderAuto } from
 import { picker } from "./pictures.js";
 import { initSnooze, renderSnooze, whenLabel, snoozePresets } from "./snooze.js";
 import { initHand, renderHand } from "./hand.js";
+import { XROLES, initX, renderX } from "./chatx.js";
 
 export { whenLabel, snoozePresets };
 
-export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "history", "tip", "autos", "autoedit", "autodelete"];
+export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "history", "tip", "autos", "autoedit", "autodelete", ...XROLES];
 const close = () => closeOverlay(props()?.overlay);
 /** Hands a dialog's answer back to the copy that asked (main.js `ask`). */
 const answer = (value) => { setShared("bots.answer", { id: props()?.id, value, n: Date.now() }); close(); };
@@ -86,11 +87,11 @@ export function initDialog(v, cx) {
     });
   } else if (role === "hand") {
     initHand(v, cx, p);
-  }
+  } else if (XROLES.includes(role)) initX(v, cx, p);
 }
 
 export function renderDialog(v, t) {
-  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: (v, t) => renderSnooze(v, t, { frame, head, answer, close, props }), group: renderGroup, review: renderReview, hand: (v, t) => renderHand(v, t, { frame, head, close, open: openPanel }), importapp: renderImport, history: renderHistory, tip: renderTip, autos: renderPage, autoedit: renderEdit, autodelete: renderAuto }[v.role](v, t);
+  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: (v, t) => renderSnooze(v, t, { frame, head, answer, close, props }), group: renderGroup, review: renderReview, hand: (v, t) => renderHand(v, t, { frame, head, close, open: openPanel }), importapp: renderImport, history: renderHistory, tip: renderTip, autos: renderPage, autoedit: renderEdit, autodelete: renderAuto, ...Object.fromEntries(XROLES.map((r) => [r, (v2, t2) => renderX(v2, t2, { frame, head, close })])) }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
 }
 

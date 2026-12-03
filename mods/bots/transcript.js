@@ -27,6 +27,10 @@ import * as P from "./prompts.js";
 import { ICONS, verbOf, toolName, base } from "./readers/common.js";
 import { ORANGE, CLEAR, clip, span, hhmm, dayTime, clock, two, ic, button, iconButton, spinner } from "./ui.js";
 import { reviewDialog } from "./nav.js";
+import { fs, codeFs, colW, ink, zoomKey } from "./appearance.js";
+import { selectionHandler } from "./quotes.js";
+import { chatContextMenu, chatxKey } from "./chatx.js";
+import { handoffDialog } from "./handoff.js";
 
 // ---- small helpers ----
 
@@ -164,13 +168,15 @@ function context(v, b, opts) {
   const query = opts.nested ? "" : v.tx?.findOn ? String(v.tx.find?.value() ?? "").trim() : "";
   return { v, b, t: opts.t ?? theme(), tx: v.tx, rows: opts.rows ?? [], at: new Map(), matches: [], users: [], query, key: opts.key ?? "", nested: Boolean(opts.nested), tasks: null, chat: opts.chat ?? v.chat };
 }
-const row = (c, el) => (c.nested ? div().w_full().child(el) : h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(760).child(el)));
+const row = (c, el) => (c.nested ? div().w_full().child(el) : h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(colW()).child(el)));
 const push = (c, el, id) => { if (id != null && !c.at.has(id)) c.at.set(id, c.rows.length); c.rows.push(row(c, el)); };
 const toggle = (c, key) => (_e, cx) => { c.tx.open[key] = !c.tx.open[key]; cx.notify(); };
 
 // Markdown, with find matches painted (offsets are into `src`, as TextView counts them).
-function md(c, id, src) {
+// `quotable`: an agent's reply, whose selection offers "Add to chat" (quotes.js); any selection is kept for the right-click menu.
+function md(c, id, src, quotable = false) {
   let el = TextView.markdown(`${c.key}${id}`, src).selectable();
+  if (!c.nested) el = el.on_selection_change(selectionHandler(c.v, quotable));
   if (!c.query) return el;
   const hay = src.toLowerCase(), q = escapeMd(c.query).toLowerCase().replace(/ {2}\n/g, "\n");
   for (let k = hay.indexOf(q); q && k >= 0; k = hay.indexOf(q, k + q.length)) {
@@ -275,7 +281,7 @@ function drawEntries(c, entries, live) {
     else if (x.kind === "step" && x.category === "todoList") push(c, taskCard(c, x), x.id);
     else if (x.kind === "step") push(c, subagentCard(c, x, live), x.id);
     else if (x.kind === "thinking") push(c, thinkingRow(c, x, live && k === entries.length - 1), x.id);
-    else if (x.kind === "text") push(c, live ? div().py(5).text_size(13.5).child(md(c, `m-${x.id}`, x.text)) : div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(md(c, `m-${x.id}`, x.text)), x.id);
+    else if (x.kind === "text") push(c, live ? div().py(5).text_size(fs(13.5)).child(md(c, `m-${x.id}`, x.text, true)) : div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(md(c, `m-${x.id}`, x.text)), x.id);
     else if (x.kind === "item") push(c, itemNote(c, x), x.id);
     else if (x.kind === "error") push(c, errorNotice(c, x), x.id);
   }
@@ -511,7 +517,7 @@ function bubble(c, i, faint) {
   const caption = [results ? `Sent with ${results.slice(8) === "1" ? "1 automation result" : `${results.slice(8)} automation results`}` : "", marks.includes("soul") ? "Updated soul applied" : "", marks.includes("memory") ? "Memory edited outside this chat" : ""].filter(Boolean).join(" · ");
   return v_flex().id(key).w_full().items_end().pt(14).pb(2).gap(2)
     .on_hover((on, cx) => { if (on) tx.hover = key; else if (tx.hover === key) tx.hover = null; cx.notify(); })
-    .when(Boolean(text.trim()), (el) => el.child(v_flex().max_w(600).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised).text_size(13.5).opacity(faint ? 0.55 : 1)
+    .when(Boolean(text.trim()), (el) => el.child(v_flex().max_w(600).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised).text_size(fs(13.5)).opacity(faint ? 0.55 : 1)
       .child(md(c, `ut-${key}`, escapeMd(shown)))
       .when(long, (x) => x.child(div().id(`${c.key}fold-${key}`).pt(4).text_size(12).text_color(t.accent).cursor_pointer().on_click(toggle(c, `full-${key}`))
         .child(full ? "Show less" : "Show full message")))))
@@ -534,19 +540,19 @@ function segments(text) {
   if (prose.length) out.push({ text: prose.join("\n") });
   return out.map((s) => (s.lines ? { code: true, lang: s.lang, text: s.lines.join("\n") } : s)).filter((s) => s.code || s.text.trim());
 }
-function richText(c, id, text) {
+function richText(c, id, text, quotable = false) {
   const { t } = c;
-  return v_flex().gap(6).children(segments(text).map((s, k) => !s.code ? md(c, `${id}-${k}`, s.text)
+  return v_flex().gap(6).children(segments(text).map((s, k) => !s.code ? md(c, `${id}-${k}`, s.text, quotable)
     : v_flex().rounded(8).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
       .child(h_flex().h(28).px(10).gap(6).items_center().border_b_1().border_color(t.border).text_size(11.5).text_color(t.dim)
         .child(ic("code", 12, t.dim)).child(s.lang || "Code").child(div().flex_1()).child(copyButton(c, `code-${id}-${k}`, "Copy code", s.text)))
-      .child(div().px(4).text_size(12.5).child(md(c, `${id}-${k}c`, `\`\`\`${s.lang}\n${s.text}\n\`\`\``)))));
+      .child(div().px(4).text_size(codeFs(12.5)).child(md(c, `${id}-${k}c`, `\`\`\`${s.lang}\n${s.text}\n\`\`\``, quotable)))));
 }
 function assistant(c, x) {
   const key = `a-${c.key}${x.id}`, { tx } = c;
   return v_flex().id(key).w_full().py(5).gap(2)
     .on_hover((on, cx) => { if (on) tx.hover = key; else if (tx.hover === key) tx.hover = null; cx.notify(); })
-    .child(div().text_size(13.5).child(richText(c, `m-${x.id}`, x.text)))
+    .child(div().text_size(fs(13.5)).when(Boolean(ink(c.t)), (el) => el.text_color(ink(c.t))).child(richText(c, `m-${x.id}`, x.text, true)))
     .when(!c.nested, (el) => el.child(hoverBar(c, x, key, false)));
 }
 // What a message offers under the pointer: Copy message, its time, Fork from this response, Rewind to here.
@@ -612,6 +618,7 @@ function limitRow(c, i) {
   return v_flex().my(8).p(12).gap(6).rounded(10).border_1().border_color("#d97706").bg(t.surface)
     .child(h_flex().gap(8).items_center().child(ic("triangle-alert", 14, "#d97706")).child(div().flex_1().text_size(13).font_semibold().child(`${agent} limit hit`))
       .child(h_flex().id(`${c.key}${key}`).gap(4).items_center().cursor_pointer().text_size(11.5).text_color(t.dim).on_click(toggle(c, key)).child(open ? "Hide details" : "Show details"))
+      .child(button(`cl-ho-${key}`, "Hand off", c.t, () => handoffDialog(b.slug, c.chat)))
       .child(copyButton(c, `cl-${key}`, "Copy error", i.text)))
     .child(div().text_size(12).text_color(t.muted).child(i.reset ? `Back at ${resetAt(i.reset)}${i.window ? ` · ${i.window} limit` : ""}` : "Reset time unknown."))
     .when(Boolean(open), (el) => el.child(div().p(8).rounded(6).bg(t.background).text_size(12).font_family(mono()).text_color(t.muted).child(i.text)));
@@ -619,6 +626,8 @@ function limitRow(c, i) {
 function drawOther(c, i) {
   const { t, v, b } = c;
   if (i.kind === "user") { push(c, bubble(c, i, false), i.id); return; }
+  // The agent changed under the chat (handoff.js): Orca's "Switched from {from} to {to}".
+  if (i.kind === "handoff") { push(c, h_flex().w_full().justify_center().py(8).gap(6).items_center().text_size(11.5).text_color(t.dim).child(div().child(`Switched from ${i.r.from} to ${i.r.to}`)).child(ic("arrow-right", 12, t.dim)), i.id); return; }
   if (i.kind === "result") {
     // An automation's result, as the owner sees it; the bot itself reads it with their next message.
     const r = i.r, line = r.text.split("\n")[0];
@@ -922,6 +931,7 @@ function limitDock(c) {
         .on_click((_e, cx) => v.act(cx, () => S.saveMeta(b, { autoContinue: !auto }))).child(ic(auto ? "check" : "square", 11, auto ? t.accent : t.dim)).child("Auto-continue"))
       .child(button("ldock-details", open ? "Hide details" : "Details", t, (cx) => { tx.open["ldock"] = !open; cx.notify(); }))
       .when(Boolean(said?.text), (el) => el.child(button("ldock-copy", tx.copied === "ldock-copy" ? "Copied" : "Copy error", t, (cx) => copy(v, cx, "ldock-copy", said.text))))
+      .child(button("ldock-handoff", "Hand off", t, () => handoffDialog(b.slug, v.chat)))
       .child(button("ldock-go", "Continue", t, (cx) => v.act(cx, async () => {
         const all = shared("bots.limit") ?? {};
         setShared("bots.limit", { ...all, [b.slug]: { ...l, continued: true, reset: Date.now() } });
@@ -961,13 +971,15 @@ function findStep(tx, d) {
 /** The chat's keys: Ctrl/Cmd+F opens Find in chat, Escape closes it. */
 export function chatKeys(v, e, cx) {
   const tx = v.tx, k = String(e?.keystroke ?? "");
+  if (chatxKey(v, k, cx)) return;
+  if (zoomKey(k)) { cx.stop_propagation(); cx.notify(); return; }
   if (k === "cmd-f" || k === "ctrl-f") { tx.findOn = true; tx.find.focus(); tx.findJump = true; cx.stop_propagation(); cx.notify(); }
   else if (k === "escape" && tx.findOn) { tx.findOn = false; tx.find.set_value(""); v.msg?.focus(); cx.stop_propagation(); cx.notify(); }
   else if (k === "escape" && tx.gallery) { tx.gallery = null; cx.stop_propagation(); cx.notify(); }
 }
 function findBar(c) {
   const { t, tx, v } = c, total = c.matches.length, q = String(tx.find.value() ?? "").trim();
-  return h_flex().w_full().flex_none().justify_center().px(24).pt(6).child(h_flex().w_full().max_w(760).h(34).px(8).gap(6).items_center().rounded(8).border_1().border_color(t.border).bg(t.surface)
+  return h_flex().w_full().flex_none().justify_center().px(24).pt(6).child(h_flex().w_full().max_w(colW()).h(34).px(8).gap(6).items_center().rounded(8).border_1().border_color(t.border).bg(t.surface)
     .child(ic("search", 13, t.dim)).child(div().flex_1().child(Input.new(tx.find)))
     .child(div().flex_none().text_size(11.5).text_color(t.dim).child(!q ? "" : total ? `${Math.min(tx.findAt + 1, total)} of ${total}` : "No results"))
     .child(iconButton("find-prev", "chevron-up", t, (cx) => { findStep(tx, -1); cx.notify(); }).tooltip("Previous match"))
@@ -1014,12 +1026,12 @@ export function renderConversation(v, b, t, s) {
     ...(v.history ?? []).filter((r) => (r.by === "tidy" ? v.chat === S.HOME : ["chat", "forget", "kept"].includes(r.by) && r.source === title)).map((r) => ({ kind: "memory", id: `mem-${r.id}`, at: r.at, r })),
     ...(ex.answered ?? []).filter((r) => r.chat === v.chat).map((r) => ({ kind: "receipt", id: `rcpt-${r.id}`, at: r.at, r })),
     ...(ex.requests ?? []).filter((r) => (r.chat ?? S.HOME) === v.chat).map((r) => ({ kind: "request", id: `rq-${r.id}`, at: r.at, r })),
-    ...(ex.cards ?? []).filter((r) => (r.chat ?? S.HOME) === v.chat && (r.kind === "import-plan" || r.kind === "import-done")).map((r) => ({ kind: r.kind, id: `cc-${r.id}`, at: r.at, r })),
+    ...(ex.cards ?? []).filter((r) => (r.chat ?? S.HOME) === v.chat && (r.kind === "import-plan" || r.kind === "import-done" || r.kind === "handoff")).map((r) => ({ kind: r.kind, id: `cc-${r.id}`, at: r.at, r })),
   ];
   let clockAt = 0;
   const timed = v.items.map((i) => ({ ...i, _t: (clockAt = Math.max(clockAt, i.at || 0)) }));
   const first = timed[0]?._t ?? 0;
-  const all = [...timed, ...extra.filter((x) => x.at >= first || !timed.length).map((x) => ({ ...x, _t: x.at }))].sort((x, y) => x._t - y._t);
+  const all = [...timed, ...extra.filter((x) => x.at >= first || !timed.length || x.kind === "handoff").map((x) => ({ ...x, _t: x.at }))].sort((x, y) => x._t - y._t);
   // Earlier messages: a page more of the session file, above.
   const top = [div().h(8).flex_none()];
   const more = tx.lines > firstLines(v, b) && v.items.length > 0;
@@ -1073,7 +1085,7 @@ export function renderConversation(v, b, t, s) {
   const area = tx.gallery ? gallery(c) : h_flex().flex_1().min_h(0)
     .child(div().relative().flex_1().min_w(0).h_full().flex().flex_col()
       .child(v_flex().id("chat-rows").flex_1().min_h(0).track_scroll(v.scroll).overflow_y_scrollbar().opacity(s.read || sent ? 1 : 0).transition("opacity", { duration: 200, easing: "ease-out" })
-        .on_scroll_wheel((_e, cx) => cx.notify()).children(rows))
+        .on_scroll_wheel((_e, cx) => cx.notify()).on_mouse_down("right", () => chatContextMenu(v, b)).children(rows))
       .when(pill, (el) => el.child(h_flex().absolute().bottom(10).left(0).right(0).justify_center()
         .child(h_flex().id("jump").h(32).px(12).gap(6).items_center().rounded(16).border_1().border_color(t.border).bg(t.popover).cursor_pointer().shadow_md()
           .text_size(12).text_color(t.foreground).hover((x) => x.bg(t.hover)).tooltip("Jump to latest")
@@ -1086,6 +1098,6 @@ export function renderConversation(v, b, t, s) {
     el: v_flex().id("conversation").flex_1().min_h(0).on_size_change((size, cx) => { const w = size.width / (settings().zoom || 1); if (Math.abs(w - tx.width) > 4) { tx.width = w; cx.notify(); } })
       .when(tx.findOn, (el) => el.child(findBar(c)))
       .child(area)
-      .when(docked.length > 0, (el) => el.child(h_flex().w_full().flex_none().justify_center().px(24).pb(6).child(v_flex().w_full().max_w(760).gap(6).children(docked)))),
+      .when(docked.length > 0, (el) => el.child(h_flex().w_full().flex_none().justify_center().px(24).pb(6).child(v_flex().w_full().max_w(colW()).gap(6).children(docked)))),
   };
 }
