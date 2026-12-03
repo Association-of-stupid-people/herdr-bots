@@ -574,7 +574,8 @@ export async function send(b, message, chat = HOME, opts = {}) {
   for (const fn of riders) {
     try { const more = await fn(b, chat, { ...opts, launching: !term(b, chat) }); if (more) context += `${context ? "\n\n" : ""}${more}`; } catch {}
   }
-  const text = `${stamp()}\n${context ? `<herdr_context>\n${context}\n</herdr_context>\n` : ""}${message}`;
+  // `opts.raw`: a slash command sent as typed (a time stamp before it would stop the agent reading it as one).
+  const text = opts.raw ? message : `${stamp()}\n${context ? `<herdr_context>\n${context}\n</herdr_context>\n` : ""}${message}`;
   const driver = driverOf(b);
   if (driver === "opencode") return runOpencode(b, chat, text);
   const t = term(b, chat);

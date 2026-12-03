@@ -8,7 +8,8 @@
 //                                            { paused, sentAt, items: [{ id, at, text, shown, images, mentions, hold?: "failed", error? }] }
 //                                            messages held back while the chat's agent works; the first goes when it is free.
 //   ~/.herdr/bots-state/<slug>/restart.json  ["<chat>", ...]  chats to restart for their next message (model, effort or permission changed)
-// A token's id says what it is: "img:<n>", "txt:<n>", "file:<path>", "skill:<name>", "bot:<slug>[:<chat>]".
+// A token's id says what it is: "img:<n>", "txt:<n>", "file:<path>", "skill:<name>", "bot:<slug>[:<chat>]", "cmd:side" (the Side chat pill, sidechat.js).
+// A queued or sent entry may carry raw: true (a slash command, sent without the time stamp). Goal mode is v.cmp.goalMode (goal.js).
 
 import { exec, IS_WINDOWS } from "./win.js";
 import { home, readTextFile } from "herdr";

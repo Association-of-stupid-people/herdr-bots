@@ -15,6 +15,11 @@ import { exec, IS_WINDOWS } from "./win.js";
 import * as S from "./store.js";
 import { ORANGE, CLEAR, ic, labelOf, ago, clip, spinner } from "./ui.js";
 import * as D from "./composer-data.js";
+import { fs, colW, ink, loadAppearance } from "./appearance.js";
+import { goalChip, goalBanner, goalHint, goalMessage, setGoalMode, refreshGoal } from "./goal.js";
+import { parseSide, runSide, SIDE_TOKEN } from "./sidechat.js";
+import { mcpTray, mcpOpen, closeMcp } from "./mcptray.js";
+import { ownCommands, runOwn } from "./chatx.js";
 
 const PLACEHOLDER = "Ask anything, @ to mention files, / for commands";
 const IS_MAC = !IS_WINDOWS && String(home()).startsWith("/Users/");
@@ -41,7 +46,7 @@ const modesOf = (b) => (S.driverOf(b) === "claude" ? ["ask", "edits", "auto", "f
 const modeOf = (b) => (S.driverOf(b) === "opencode" ? (b.permission === "full" ? "full" : "ask") : (b.permission in MODES ? b.permission : S.permissionOf(b)[0]));
 // What Orca says of the default Claude models (native-chat-model-description.ts).
 const MODEL_ABOUT = { fable: "Most capable for the hardest, longest-running tasks", opus: "Best for everyday, complex tasks", sonnet: "Efficient for routine tasks", haiku: "Fastest for quick answers" };
-const TOKEN_ICON = { img: "image", txt: "file-text", file: "file", skill: "package", bot: "bot" };
+const TOKEN_ICON = { img: "image", txt: "file-text", file: "file", skill: "package", bot: "bot", cmd: "git-fork" };
 
 // What a message to a bot says about the bots the owner mentioned in it (the pill's `@name`).
 S.addRider(async (_b, _chat, opts) => {
@@ -80,6 +85,7 @@ export function initComposer(v, cx) {
       const loaded = await D.loadDrafts();
       v.cmp.drafts = { ...loaded, ...v.cmp.drafts };
       v.cmp.followUp = (await D.loadSettings()).followUp;
+      await loadAppearance();
       const key = draftKey(v);
       if (key && !v.msg.value() && v.cmp.drafts[key]) loadInto(v, key);
     } catch {}
@@ -208,6 +214,8 @@ function onKey(v, e, cx) {
     if (key === "left" && menu.drill) { drill(v, null, cx); eat(); return; }
   }
   if (key === "escape") {
+    if (!menu && mcpOpen(v)) { closeMcp(v, cx); eat(); return; }
+    if (!menu && m.goalMode) { setGoalMode(v, false, cx); eat(); return; }
     if (menu) { m.dismissed = `${menu.kind}:${menu.start}`; m.menu = null; eat(); cx.notify(); return; }
     if (m.editId) { m.editId = null; eat(); cx.notify(); return; }
     const b = v.bot;
@@ -269,7 +277,8 @@ function itemsOf(v, b, menu) {
   const skillItems = D.rank(skills, q, (s) => s.name).map((s) => ({ kind: "skill", name: s.name, token: `${D.skillSigil(agent)}${s.name}`, desc: s.about, scope: s.scope }));
   if (menu.kind === "skill") return skillItems;
   if (menu.kind === "slash") {
-    const cmds = D.rank(D.commandsFor(agent), menu.query, (c) => c[0]).map(([name, desc]) => ({ kind: "command", name, token: `/${name}`, desc }));
+    const own = ownCommands(agent), mine = new Set(own.map((c) => c[0]));
+    const cmds = D.rank([...own, ...D.commandsFor(agent).filter((c) => !mine.has(c[0]))], menu.query, (c) => c[0]).map(([name, desc]) => ({ kind: "command", name, token: `/${name}`, desc }));
     return [...cmds, ...(D.skillSigil(agent) === "/" ? skillItems : [])];
   }
   // `@`: bots (and, with Right arrow, a bot's chats), skills, then files and folders.
@@ -295,7 +304,12 @@ function accept(v, item, cx) {
   if (!menu || !item) return;
   const range = { start: menu.start, end: menu.end };
   const pill = (token) => { v.msg.replace_range_with_token(range, token); v.msg.replace(" "); };
-  if (item.kind === "command") { v.msg.set_selected_range(range); v.msg.replace(`${item.token} `); }
+  if (item.kind === "command" && item.name === "side") pill(SIDE_TOKEN);
+  else if (item.kind === "command" && ownCommands(S.agentOf(v.bot)).some((c) => c[0] === item.name) && item.name !== "side") {
+    v.msg.set_selected_range(range); v.msg.replace("");
+    if (!runOwn(v, item.name, cx)) { v.msg.replace(`${item.token} `); }
+  }
+  else if (item.kind === "command") { v.msg.set_selected_range(range); v.msg.replace(`${item.token} `); }
   else if (item.kind === "skill") pill({ id: `skill:${item.name}`, text: item.token, label: item.name });
   else if (item.kind === "file") {
     const e = item.entry, name = e.rel.replace(/\/$/, "").split("/").pop();
@@ -400,7 +414,7 @@ async function restartIfChanged(b, chat) {
 async function deliver(b, chat, entry, interrupt) {
   if (interrupt) { await S.interrupt(b, chat); await settle(b, chat, S.driverOf(b) === "opencode"); }
   else await restartIfChanged(b, chat);
-  await S.send(b, entry.text, chat, { owner: true, mentions: entry.mentions });
+  await S.send(b, entry.text, chat, { owner: true, mentions: entry.mentions, raw: entry.raw });
 }
 
 /**
@@ -411,10 +425,19 @@ async function deliver(b, chat, entry, interrupt) {
 export function submit(v, cx, alternate = false) {
   const b = v.bot;
   if (!b) return;
-  const content = v.msg.content(), text = content.text.trim();
-  if (!text) return;
+  const content = v.msg.content(), typed = content.text.trim();
+  if (!typed) return;
+  // /side forks the chat; /mcp, /usage, /handoff and a bare /goal open their own views (chatx.js); in goal mode a send is a goal.
+  const side = parseSide(typed);
+  if (side) { runSide(v, b, content, side, cx); return; }
+  const own = /^\/(mcp|usage|handoff|goal)\s*$/.exec(typed);
+  if (own && runOwn(v, own[1], cx)) { v.msg.set_value(""); v.cmp.last = ""; return; }
+  const goal = Boolean(v.cmp.goalMode);
+  const text = goal ? goalMessage(typed) : typed;
+  if (goal && text === "/goal") return;
   const chat = v.chat, m = v.cmp, st = S.statusOf(b, chat);
-  const entry = { id: newId(), at: Date.now(), text, shown: D.shownText(content), images: D.imageCount(content), mentions: mentionsOf(content) };
+  const entry = { id: newId(), at: Date.now(), text, shown: goal ? text : D.shownText(content), images: D.imageCount(content), mentions: mentionsOf(content), ...(/^\/[\w:-]+(\s|$)/.test(text) ? { raw: true } : {}) };
+  if (goal) setGoalMode(v, false, cx);
   m.notices = []; v.note = null;
   const restore = v.msg.content();
   v.msg.set_value(""); m.atts = {}; m.menu = null; m.recall = null; m.last = "";
@@ -541,6 +564,7 @@ function stopChat(v, b, cx) {
 export function tickComposer(v, b, cx) {
   const m = v.cmp, k = keyOf(b, v.chat), st = S.statusOf(b, v.chat);
   if (m.stopping[k] && (st !== "working" || Date.now() - m.stopping[k] > 12000)) delete m.stopping[k];
+  refreshGoal(v, b, cx);
   refreshQueue(v, cx);
   drainQueues(v, [b], cx);
   const key = `${k}/${S.chatsOf(b).find((c) => c.id === v.chat)?.session}`;
@@ -705,6 +729,7 @@ export function renderComposer(v, b, t, opts = {}) {
 
   const toolbar = h_flex().w_full().items_center().justify_between().gap(8).pt(2)
     .child(h_flex().items_center().gap(2)
+      .when(Boolean(m.goalMode), (el) => el.child(goalChip(v, t)))
       .when(!hidden.attach, (el) => el.child(tool("attach", "paperclip", "Attach file", (cx) => pickAttachments(v, cx))))
       .when(!hidden.perm && modeList.length > 0, (el) => el.child(popover("perm", "bottom_left", permTrigger, permBody)))
       .when(overflow, (el) => el.child(popover("more", "bottom_left", tool("more", "ellipsis", "More chat controls", () => {}, m.open === "more"), moreBody))))
@@ -715,8 +740,10 @@ export function renderComposer(v, b, t, opts = {}) {
 
   const queue = queueView(v, b, t), strip = attachStrip(v, t);
   return v_flex().id("composer-wrap").relative().w_full().flex_none().items_center().px(24)
-    .child(v_flex().w_full().max_w(760)
+    .child(v_flex().w_full().max_w(colW())
       .when(Boolean(queue), (el) => el.child(queue))
+      .when(Boolean(goalBanner(v, b, t)), (el) => el.child(goalBanner(v, b, t)))
+      .when(mcpOpen(v), (el) => el.child(mcpTray(v, b, t)))
       .when(m.notices.length > 0, (el) => el.child(noticeView(v, t)))
       .child(v_flex().id("composer").relative().w_full()
         .when(Boolean(m.menu), (el) => el.child(menuView(v, b, t, mono)))
@@ -727,14 +754,15 @@ export function renderComposer(v, b, t, opts = {}) {
           .on_key_down((e, cx) => onKey(v, e, cx))
           .on_modifiers_changed((e, cx) => { const held = IS_MAC ? e.modifiers.platform : e.modifiers.control; if (held !== m.mod) { m.mod = held; cx.notify(); } })
           .when(Boolean(strip), (el) => el.child(strip))
-          .child(div().px(6).pt(4).child(Textarea.new(v.msg).w_full().text_size(14).token((ctx) => pill(ctx))))
+          .when(Boolean(m.goalMode) && !draft, (el) => el.child(goalHint(t)))
+          .child(div().px(6).pt(4).child(Textarea.new(v.msg).w_full().text_size(fs(14)).when(Boolean(ink(t)), (x) => x.text_color(ink(t))).token((ctx) => pill(ctx))))
           .child(toolbar))));
 }
 
 // The room's box: the same card over the room's own editor.
 function roomBox(v, t, room) {
   const draft = Boolean(room.msg.value().trim());
-  return v_flex().id("composer-room").w_full().max_w(760).p(6).gap(4).rounded(12).border_1().border_color(t.input).bg(t.surface)
+  return v_flex().id("composer-room").w_full().max_w(colW()).p(6).gap(4).rounded(12).border_1().border_color(t.input).bg(t.surface)
     .on_drop((e, cx) => { const had = room.msg.value(); room.msg.set_value(`${had}${had && !had.endsWith("\n") ? "\n" : ""}${(e.paths ?? []).join("\n")}\n`); cx.notify(); })
     .child(div().px(6).pt(4).child(Textarea.new(room.msg).w_full().text_size(14)))
     .child(h_flex().w_full().justify_end().child(h_flex().id("room-send").size(32).items_center().justify_center().rounded(32).cursor_pointer().bg(draft ? t.solid : t.raised)

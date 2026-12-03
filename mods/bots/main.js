@@ -51,6 +51,7 @@ import { soulLoaded } from "./soul.js";
 import { addFactNow, saveFactEdit, saveMemoryDrafts } from "./memui.js";
 import { initTranscript, resetTranscript, chatOpts, readExtras, afterLoad } from "./transcript.js";
 import { parsePrompt } from "./prompts.js";
+import { chatxCommand } from "./chatx.js";
 
 const IDLE_STOP = 15 * 60000; // an idle agent is ended after this long; its next message resumes the chat
 const FILES = { soul: "SOUL.md", memory: "MEMORY.md" };
@@ -724,6 +725,7 @@ export default class Bots extends View {
         // Its group's reply mode, from the Replies menu.
         if (c.startsWith("reply-") && this.group) { const key = c.slice(6); this.act(cx, () => G.setReply(this.group, key === "all" ? { kind: "all" } : key === "mentions" ? { kind: "mentions" } : { kind: "bot", bot: key })); }
         if (this.roomCommand(c, cx)) { cx.notify(); continue; }
+        if (chatxCommand(this, c, cx)) { cx.notify(); continue; } // the chat's own menu, quotes and dialogs (chatx.js)
         // Where no sidebar section is shown, the header menu's commands come here.
         if (!this.leadsElsewhere()) {
           const [verb, ...rest] = c.split("-"), hb = this.bots.find((x) => x.slug === rest.join("-"));

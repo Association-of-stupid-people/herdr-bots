@@ -219,7 +219,7 @@ export function chatCommand(v, verb, b, id, cx) {
   else if (verb === "chatreopen") v.act(cx, async () => { await S.reopenChat(b, c.id); openPanel({ slug: b.slug, chat: c.id }, b.name); });
   else if (verb === "chattitle") v.ask({ title: "Set Title", label: "Title", value: c.title, ok: "Save", required: true, max: 60 }, (value, cx) => v.act(cx, () => S.renameChat(b, c.id, value)));
   else if (verb === "chatfork") forkNow(v, b, c.id, undefined, cx);
-  else if (verb === "chatcopy") { exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", c.session ?? ""]).catch(() => {}); notify({ title: "Session ID copied" }); }
+  else if (verb === "chatcopy") { cx.write_to_clipboard(c.session ?? ""); notify({ title: "Session ID copied" }); }
   else if (verb === "chatdel") openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title: `Delete ${clip(c.title, 40)}?`,
     detail: `It leaves ${b.name}’s chats. Its conversation file stays with ${S.agentName(S.agentOf(b))}.`, command: { name: `bots.chatdelyes-${b.slug}~${c.id}`, args: {} } } });
   else if (verb === "chatdelyes") v.act(cx, () => S.removeChat(b, c.id));
