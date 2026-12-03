@@ -15,11 +15,13 @@ import { mail } from "./mail.js";
 import { slugify, templateSoul, proposalSoul } from "./bot.js";
 import { createBot, importExport, EXPORT_PROMPT, nameFromExport } from "./create.js";
 import { CLEAR, MASCOTS, TILES, QUICK, ic, picture, button, iconButton, small, pills, label, lookOf, isDark, dayTime } from "./ui.js";
-import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
+import { openPanel, openRoom, newBotDialog, templatesDialog, renderMenu } from "./nav.js";
+import { initHistory, renderHistory } from "./chats.js";
+import { initTip, renderTip } from "./tips.js";
 import { faces } from "./side.js";
 import { picker } from "./pictures.js";
 
-export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp"];
+export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "history", "tip"];
 const close = () => closeOverlay(props()?.overlay);
 /** Hands a dialog's answer back to the copy that asked (main.js `ask`). */
 const answer = (value) => { setShared("bots.answer", { id: props()?.id, value, n: Date.now() }); close(); };
@@ -57,6 +59,8 @@ export function initDialog(v, cx) {
   v.arrived = checking();
   if (!checking()) cx.timer.after(20, (cx) => { v.arrived = true; cx.notify(); });
   if (role === "new") initNew(v, cx);
+  else if (role === "history") initHistory(v, cx);
+  else if (role === "tip") initTip(v, cx);
   else if (role === "templates") {
     v.list = []; v.category = "all"; v.at = null;
     v.search = InputState.new({ placeholder: "Search templates", value: "" });
@@ -116,7 +120,7 @@ export function initDialog(v, cx) {
 }
 
 export function renderDialog(v, t) {
-  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport }[v.role](v, t);
+  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport, history: renderHistory, tip: renderTip }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
 }
 
@@ -272,17 +276,7 @@ function renderTemplates(v, t) {
         .child(h_flex().child(button("tpl-use", "Use template", t, () => use(cur), true))))));
 }
 
-// ---- a popup menu: items = [[label, command, danger?, hint?]]; a null command is greyed out ----
-
-function renderMenu(v, t) {
-  const p = props() ?? {};
-  return v_flex().id("bots-menu").w_full().p(6).bg(t.popover).text_color(t.foreground).text_size(12.5)
-    .children((p.items ?? []).map(([text, command, danger, hint], n) => v_flex().id(`menu-${n}`).h(hint ? 46 : 30).px(9).justify_center().rounded(6)
-      .text_color(!command ? t.dim : danger ? t.ansi1 : t.foreground)
-      .when(Boolean(command), (el) => el.cursor_pointer().hover((s) => s.bg(t.selected)).on_click(() => { close(); run(`bots.${command}`); }))
-      .child(div().truncate().child(text))
-      .when(Boolean(hint), (el) => el.child(div().pl(14).text_size(11).text_color(t.dim).truncate().child(hint)))));
-}
+// ---- a popup menu: nav.js `menu` and `renderMenu` ----
 
 // ---- a question: one line or several ----
 

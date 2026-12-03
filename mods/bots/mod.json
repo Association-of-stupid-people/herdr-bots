@@ -1,1 +1,10 @@
-{ "place": "none", "title": "Bots" }
+{
+  "place": "none",
+  "title": "Bots",
+  "palette": [
+    { "title": "New bot", "command": "bots.new", "group": "Bots", "words": "create bot agent teammate" },
+    { "title": "Browse bot templates", "command": "bots.templates", "group": "Bots", "words": "bot templates catalog" },
+    { "title": "New group", "command": "bots.newgroup", "group": "Bots", "words": "group bots room" },
+    { "title": "Bots", "command": "mod.open", "args": { "name": "bots" }, "group": "Bots", "words": "bots home chats" }
+  ]
+}

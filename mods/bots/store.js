@@ -428,18 +428,85 @@ export async function newChat(b, chat = HOME) {
   await saveSession(b, chat, newSession(b));
 }
 
-/** Adds a side chat ("a separate topic with this bot") and returns its id. */
-export async function addChat(b, title) {
+/** Adds a side chat ("a separate topic with this bot") and returns its id. `more`: extra meta (agent, ...). */
+export async function addChat(b, title, more = {}) {
   const id = `c${hex(6)}`;
-  await saveMeta(b, { chats: [...(b.chats ?? []), { id, title: String(title || "Side chat").slice(0, 60), session: newSession(b), created: isoNow() }] });
+  await saveMeta(b, { chats: [...(b.chats ?? []), { id, title: String(title || "New chat").slice(0, 60), session: newSession(b), created: isoNow(), ...more }] });
   return id;
 }
 
-/** Closes a side chat: its run ends and it leaves the bot's list (its conversation stays with the agent). */
+/** Deletes a side chat: its run ends and it leaves the bot's list for good (its conversation stays with the agent). */
 export async function removeChat(b, chat) {
   if (chat === HOME) return;
   await stop(b, chat);
-  await saveMeta(b, { chats: (b.chats ?? []).filter((c) => c.id !== chat) });
+  await saveMeta(b, { chats: (b.chats ?? []).filter((c) => c.id !== chat), closedChats: closedChatsOf(b).filter((c) => c.id !== chat) });
+}
+
+// ---- chat meta ----
+// A side chat is { id, title, session, created, titled?, forkOf?, seed?, agent? }: `titled` once the owner named it
+// (an unnamed one takes its title from its first message, see chats.js), `forkOf` = { id, title } of the chat it was
+// forked from, `seed` = what a fork on an agent whose sessions can't be copied reads with its first message.
+// A chat closed from its tab moves to `closedChats` (same shape, plus closedAt in ms): Session History lists those.
+
+/** An untitled chat's title: the default names a new chat gets. */
+export const UNTITLED = /^(Chat \d+|New chat)$/;
+export const closedChatsOf = (b) => (Array.isArray(b.closedChats) ? b.closedChats : []);
+/** Names a side chat. `auto`: the title came from its first message, so the owner can still name it. */
+export async function renameChat(b, chat, title, auto = false) {
+  const name = String(title ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
+  if (!name || chat === HOME) return;
+  const patch = (c) => (c.id === chat ? { ...c, title: name, titled: !auto } : c);
+  await saveMeta(b, { chats: (b.chats ?? []).map(patch), closedChats: closedChatsOf(b).map(patch) });
+}
+/** Closes a side chat from its tab: its run ends and it moves to Session History (its conversation is kept). */
+export async function closeChat(b, chat) {
+  const c = (b.chats ?? []).find((x) => x.id === chat);
+  if (!c) return;
+  await stop(b, chat);
+  await saveMeta(b, { chats: (b.chats ?? []).filter((x) => x.id !== chat), closedChats: [{ ...c, closedAt: Date.now() }, ...closedChatsOf(b).filter((x) => x.id !== chat)] });
+}
+/** Brings a closed chat back as a tab. */
+export async function reopenChat(b, chat) {
+  const c = closedChatsOf(b).find((x) => x.id === chat);
+  if (!c) return;
+  const { closedAt: _gone, ...open } = c;
+  await saveMeta(b, { chats: [...(b.chats ?? []), open], closedChats: closedChatsOf(b).filter((x) => x.id !== chat) });
+}
+
+// Copies a Claude session's file under a new id, up to and including the entry `at` (all of it without one); a cut
+// that would leave a tool call without its result is moved back to before the call.
+const COPY_SESSION = `f="$1"; out="$2"; at="$3"; old="$4"; new="$5"; tmp="$out.tmp"; n=""
+[ -n "$at" ] && n=$(grep -n -m1 "\\"uuid\\":\\"$at\\"" "$f" | cut -d: -f1)
+if [ -n "$n" ]; then head -n "$n" "$f" > "$tmp"; else cat "$f" > "$tmp"; fi
+while [ -n "$n" ] && [ -s "$tmp" ] && tail -n 1 "$tmp" | grep -q '"type":"tool_use"'; do c=$(wc -l < "$tmp"); head -n $((c - 1)) "$tmp" > "$tmp.2"; mv "$tmp.2" "$tmp"; done
+sed "s/$old/$new/g" "$tmp" > "$out"; rm -f "$tmp"`;
+
+/**
+ * Forks a chat into a new side chat, "Fork of {title}", and returns its id. `atUuid`: only up to and including that
+ * transcript entry. Claude: its session file is copied under a new session id. Another agent: the new chat starts
+ * empty and its first message carries what was said so far (chats.js `seedRider`).
+ */
+export async function forkChat(b, chat, atUuid) {
+  const from = chatOf(b, chat);
+  const id = `c${hex(6)}`, session = newSession(b);
+  let seed = null;
+  if (driverOf(b) === "claude") {
+    const path = await sessionFile(from.session);
+    const at = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(String(atUuid ?? ""))?.[0] ?? "";
+    if (path) {
+      const r = await exec("sh", ["-c", COPY_SESSION, "sh", path, path.replace(/[^/]+$/, `${session}.jsonl`), at, from.session, session]);
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't copy the conversation.");
+    }
+  } else {
+    let items = await transcript(b, chat);
+    const cut = atUuid ? items.findIndex((i) => i.id === atUuid) : -1;
+    if (cut >= 0) items = items.slice(0, cut + 1);
+    const said = items.filter((i) => i.kind === "user" || i.kind === "text").map((i) => `${i.kind === "user" ? "Owner" : b.name}: ${i.text}`).join("\n\n");
+    if (said) seed = said.length > 12000 ? `…${said.slice(-12000)}` : said;
+  }
+  await saveMeta(b, { chats: [...(b.chats ?? []), { id, title: `Fork of ${from.title}`.slice(0, 60), session, created: isoNow(), titled: true,
+    forkOf: { id: chat, title: from.title }, ...(seed ? { seed } : {}) }] });
+  return id;
 }
 
 /** Where a deleted bot's folder is kept: ~/.herdr/bots-removed. */
