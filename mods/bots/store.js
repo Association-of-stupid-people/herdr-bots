@@ -59,6 +59,7 @@ export const PERMISSIONS = [
   ["edits", "Accept edits", "Edits files in its folder; asks before it runs a command.", "acceptEdits"],
   ["auto", "Approve for me", "Decides by itself what is safe to run; asks about the rest.", "auto"],
   ["full", "Full access", "Edits and runs anything without asking. Only for bots you trust with your computer.", "bypassPermissions"],
+  ["plan", "Plan", "Researches and plans first; changes nothing until you approve the plan.", "plan"],
 ];
 export const permissionOf = (b) => (PERMISSIONS.find(([key]) => key === b.permission) ?? PERMISSIONS[1]);
 

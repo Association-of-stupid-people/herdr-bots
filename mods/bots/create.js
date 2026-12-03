@@ -1,7 +1,7 @@
 // Making bots: from the New bot dialog, a template, another bot's proposal, a package another
 // Herdr made, or what a bot in another app wrote out for the move. Also a bot's own picture.
 
-import { exec } from "./win.js";
+import { exec, IS_WINDOWS } from "./win.js";
 import { home, appHome, readTextFile } from "herdr";
 import { put, saveMeta, isoNow } from "./store.js";
 import { root, slugify, soulStarter, MEMORY_STARTER } from "./bot.js";
@@ -143,12 +143,15 @@ export async function chooseZip() {
   const r = await exec("osascript", ["-e", 'POSIX path of (choose file with prompt "Choose a bot package" of type {"public.zip-archive"})']);
   return r.code === 0 ? r.stdout.trim() || null : null;
 }
-/** An image on the clipboard, saved as a PNG and returned as a path (null when there is none). */
+/** An image on the clipboard, saved as a PNG and returned as a path (null when there is none). macOS: osascript; Windows: PowerShell (System.Windows.Forms.Clipboard). */
 export async function clipboardImage() {
   const out = `${home()}/.herdr/bots-state/.paste-${Date.now()}.png`;
   await exec("mkdir", ["-p", `${home()}/.herdr/bots-state`]);
-  const r = await exec("osascript", ["-e", `set f to (open for access POSIX file "${out}" with write permission)`, "-e", "try", "-e", "write (the clipboard as «class PNGf») to f", "-e", "close access f",
-    "-e", "on error", "-e", "close access f", "-e", 'error "no image"', "-e", "end try"]);
+  const r = IS_WINDOWS
+    ? await exec("powershell", ["-NoProfile", "-STA", "-NonInteractive", "-Command",
+      `Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $i = [System.Windows.Forms.Clipboard]::GetImage(); if (-not $i) { exit 3 }; $i.Save('${out.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)`])
+    : await exec("osascript", ["-e", `set f to (open for access POSIX file "${out}" with write permission)`, "-e", "try", "-e", "write (the clipboard as «class PNGf») to f", "-e", "close access f",
+      "-e", "on error", "-e", "close access f", "-e", 'error "no image"', "-e", "end try"]);
   if (r.code !== 0) { await exec("rm", ["-f", out]); return null; }
   return out;
 }
