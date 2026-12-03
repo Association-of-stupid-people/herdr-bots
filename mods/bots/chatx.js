@@ -54,7 +54,10 @@ export function chatContextMenu(v, b) {
 }
 
 /** Continues the chat in a terminal tab: its session forked (Claude Code) or resumed (agents that resume by id). */
-export async function continueInTerminal(v, b, cx) {
+export function continueInTerminal(v, b, cx0) {
+  cx0.spawn((cx) => continueRun(v, b, cx));
+}
+async function continueRun(v, b, cx) {
   const chat = S.chatsOf(b).find((c) => c.id === v.chat);
   if (!chat) return;
   const agent = S.agentOf(b), live = S.term(b, v.chat);

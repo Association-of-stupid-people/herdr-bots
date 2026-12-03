@@ -110,5 +110,5 @@ export function renderHandoff(v, t, kit) {
       .when(Boolean(v.hErr), (el) => el.child(div().pt(8).text_size(12).text_color(t.ansi1).child(v.hErr))))
     .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
       .child(button("ho-cancel", "Cancel", t, () => kit.close()))
-      .child(button("ho-go", v.hBusy ? "Starting…" : "Start session", t, (cx) => { if (v.hAgent && !v.hBusy) start(v, kit.close, cx); }, true)));
+      .child(button("ho-go", v.hBusy ? "Starting…" : "Start session", t, (cx) => { if (v.hAgent && !v.hBusy) cx.spawn((cx) => start(v, kit.close, cx)); }, true)));
 }

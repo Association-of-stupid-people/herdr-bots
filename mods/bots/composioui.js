@@ -177,7 +177,7 @@ export function waitStep(v, t, ctx) {
     return v_flex().size_full().child(header).child(outcome(t, { mark, badge: "failed", title: w.err ? `Couldn’t connect ${w.app.name}` : `Couldn’t sign in to ${w.app.name}`,
       line: w.err ?? "The sign-in was turned down, failed, or took too long.",
       actions: [stepButton(t, "cw-close", "Close", close), ...(key ? [stepButton(t, "cw-key", "Change key", (cx) => { a.ck = null; a.step = { kind: "composio-key", app: w.app }; cx.notify(); }, { outline: true })] : []),
-        stepButton(t, "cw-retry", "Try again", (cx) => connect(v, ctx, w.app, cx, w.attempt + 1), { solid: true })] }));
+        stepButton(t, "cw-retry", "Try again", (cx) => { cx.spawn((cx) => connect(v, ctx, w.app, cx, w.attempt + 1)); }, { solid: true })] }));
   }
   return v_flex().size_full().child(header).child(outcome(t, { mark, title: "Finish in your browser",
     line: h_flex().gap(6).items_center().justify_center().child(spinner(14, t.muted)).child(`Sign in to ${w.app.name} on Composio’s page.`),
