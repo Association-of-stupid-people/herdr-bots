@@ -16,9 +16,10 @@
 // A bot has one Home Chat (bot.json `session`) and any number of side chats
 // (`chats`: [{ id, title, session }]); every function here takes the chat's id.
 
-import { exec } from "./win.js";
-import { home, readTextFile, writeTextFile, terminals } from "herdr";
+import { exec, IS_WINDOWS } from "./win.js";
+import { home, readTextFile, writeTextFile, terminals, shared } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
+import { inputProblem, originOf, freeName, parseOne } from "./toolparse.js";
 
 /** Replaces a file whatever it holds now (writeTextFile wants the text it replaces). */
 export async function put(path, text) {
@@ -60,7 +61,27 @@ export const PERMISSIONS = [
   ["auto", "Approve for me", "Decides by itself what is safe to run; asks about the rest.", "auto"],
   ["full", "Full access", "Edits and runs anything without asking. Only for bots you trust with your computer.", "bypassPermissions"],
 ];
-export const permissionOf = (b) => (PERMISSIONS.find(([key]) => key === b.permission) ?? PERMISSIONS[1]);
+/** What a chat starts with when its bot has no choice of its own ("Same as chats" in its settings): Accept edits, unless `shared("bots.chatPermission")` says another. */
+const chatDefault = () => PERMISSIONS.find(([key]) => key === shared("bots.chatPermission")) ?? PERMISSIONS[1];
+/** The bot's own permission choice, or null: it follows the chats' setting. */
+export const permissionChoice = (b) => PERMISSIONS.find(([key]) => key === b.permission) ?? null;
+export const permissionOf = (b) => permissionChoice(b) ?? chatDefault();
+export { chatDefault };
+
+/**
+ * The modes an agent's chats offer (Orca's agent-chat-permission-support.ts), as this mod names them:
+ * an array, or null for an agent that asks nothing and always runs with full access (Pi, Auggie).
+ */
+const ALL = ["ask", "edits", "auto", "full"];
+const MODES = {
+  claude: ALL, antigravity: ALL, "qwen-code": ALL, devin: ALL, codebuddy: ALL,
+  codex: ["ask", "auto", "full"], kimi: ["ask", "auto", "full"], goose: ["ask", "auto", "full"], droid: ["ask", "auto", "full"],
+  hermes: ["ask", "edits", "full"],
+  grok: ["ask", "full"], opencode: ["ask", "full"], opencode2: ["ask", "full"], omp: ["ask", "full"], copilot: ["ask", "full"], cursor: ["ask", "full"], kiro: ["ask", "full"],
+  kilo: ["ask", "full"], "mimo-code": ["ask", "full"], cline: ["ask", "full"], dsh: ["ask", "full"],
+  pi: null, aug: null,
+};
+export const permissionModes = (agent) => (agent in MODES ? MODES[agent] : ALL);
 
 const bins = new Map();
 
@@ -190,52 +211,221 @@ export async function sessionFile(session) {
   return path;
 }
 
-/** What starts Claude Code for this bot: its flags for permission, model and effort. */
+/** What starts Claude Code for this bot: its flags for permission, model, effort, its tools and the projects it loads skills from. */
 export const claudeFlags = (b) => ["--permission-mode", permissionOf(b)[3],
-  ...(b.model ? ["--model", b.model] : []), ...(b.effort ? ["--effort", b.effort] : []), ...(b.tools ? ["--mcp-config", `${b.home}/tools.json`] : [])];
+  ...(b.model ? ["--model", b.model] : []), ...(b.effort ? ["--effort", b.effort] : []),
+  ...(b.tools ? ["--mcp-config", `${stateDir(b)}/mcp-launch.json`] : []),
+  ...(skillPaths(b).length ? ["--add-dir", ...skillPaths(b)] : [])];
 
-// ---- the bot's own tools and skills ----
+// ---- the bot's own tools (MCP servers) ----
+//
+//   <home>/tools.json          { mcpServers: { name: { type: "http", url, headerKeys: [...] } | { command, args, envKeys: [...] } } }
+//                              what the bot has, with no secret value. Older files held the values inline; they move out on first read.
+//   <state>/tool-secrets.json  { name: { headers: { K: V }, env: { K: V } } }   the values, outside the bot's folder
+//   <state>/mcp-launch.json    the same servers with their values, as Claude Code's --mcp-config reads them (rewritten when anything changes)
+//   <state>/tool-secrets/      one file per value, which OpenCode's config reads with {file:...}
+//   <home>/opencode.json       generated for OpenCode: the servers, their values read from those files
+// Codex gets them on its command line (`-c mcp_servers...`). This app has no keychain: the state folder is plain text.
 
-async function toolsOf(b) { try { return JSON.parse((await readTextFile(`${b.home}/tools.json`)) ?? "{}").mcpServers ?? {}; } catch { return {}; } }
-/** The MCP servers only this bot has (tools.json in its home, given to its agent on top of the owner's own): [{ name, what }]. */
-export async function listTools(b) {
-  return Object.entries(await toolsOf(b)).map(([name, x]) => ({ name, what: x.url ?? [x.command, ...(x.args ?? [])].join(" ") }));
+const secretsPath = (b) => `${stateDir(b)}/tool-secrets.json`;
+const parseJson = (text, empty) => { try { const v = JSON.parse(text ?? ""); return v && typeof v === "object" ? v : empty; } catch { return empty; } };
+
+/** The bot's servers and their values, with any value an older tools.json held inline moved to the secrets file. */
+async function readTools(b) {
+  const servers = parseJson(await readTextFile(`${b.home}/tools.json`), {}).mcpServers ?? {};
+  const secrets = parseJson(await readTextFile(secretsPath(b)), {});
+  let moved = false;
+  for (const [name, s] of Object.entries(servers)) {
+    for (const [field, keys] of [["headers", "headerKeys"], ["env", "envKeys"]]) {
+      if (s[field] && typeof s[field] === "object" && !Array.isArray(s[field])) {
+        secrets[name] = { ...(secrets[name] ?? {}), [field]: { ...(secrets[name]?.[field] ?? {}), ...s[field] } };
+        s[keys] = Object.keys(s[field]); delete s[field]; moved = true;
+      }
+    }
+  }
+  if (moved) await writeTools(b, servers, secrets, false);
+  return { servers, secrets };
 }
-async function saveTools(b, servers) {
+async function writeTools(b, servers, secrets, restart = true) {
+  await exec("mkdir", ["-p", stateDir(b)]);
+  await put(secretsPath(b), JSON.stringify(secrets, null, 1) + "\n");
   await put(`${b.home}/tools.json`, JSON.stringify({ mcpServers: servers }, null, 2) + "\n");
-  await stopChats(b); // its next message starts its agent with them
+  await writeLaunchTools(b, servers, secrets);
+  if (restart) await stopChats(b); // its next message starts its agent with them
   await saveMeta(b, { tools: Object.keys(servers).length > 0 });
 }
-/** Adds a server from what the owner typed: an http(s) URL, or a command to run (in the bot's home folder). */
-export async function addTool(b, text) {
-  const typed = String(text).trim(), servers = await toolsOf(b);
-  let name, server;
-  if (/^https?:\/\//i.test(typed)) {
-    const host = /^https?:\/\/([^/?#]+)/i.exec(typed)?.[1] ?? "";
-    if (!host || host.includes("@")) throw new Error("Use an http(s) URL without a user name or password in it.");
-    name = host.replace(/:\d+$/, "").replace(/^(www|mcp|api)\./, "").split(".")[0];
-    server = { type: "http", url: typed };
-  } else {
-    const parts = typed.split(/\s+/);
-    if (parts.length > 65) throw new Error("A command takes up to 64 arguments.");
-    name = (parts.slice(1).find((x) => !x.startsWith("-")) ?? parts[0]).split("/").pop().replace(/^(server|mcp)-/, "").replace(/@.*$/, "");
-    server = { command: parts[0], args: parts.slice(1) };
+const valuesOf = (secrets, name, field) => secrets[name]?.[field] ?? {};
+const toClaude = (s, name, secrets) => (s.url ? { type: "http", url: s.url, ...(Object.keys(valuesOf(secrets, name, "headers")).length ? { headers: valuesOf(secrets, name, "headers") } : {}) }
+  : { command: s.command, args: s.args ?? [], ...(Object.keys(valuesOf(secrets, name, "env")).length ? { env: valuesOf(secrets, name, "env") } : {}) });
+
+/** Writes what each agent reads of the bot's tools: Claude's launch config and OpenCode's opencode.json. */
+export async function writeLaunchTools(b, servers, secrets) {
+  if (!servers) ({ servers, secrets } = await readTools(b));
+  const names = Object.keys(servers);
+  if (names.length) await exec("mkdir", ["-p", stateDir(b)]);
+  await put(`${stateDir(b)}/mcp-launch.json`, JSON.stringify({ mcpServers: Object.fromEntries(names.map((n) => [n, toClaude(servers[n], n, secrets)])) }, null, 2) + "\n");
+  // OpenCode: values stay in files outside the folder, named with {file:...}.
+  const marker = `${stateDir(b)}/opencode.written`, had = (await readTextFile(marker)) != null;
+  if (!names.length) {
+    if (had) { await exec("rm", ["-f", `${b.home}/opencode.json`, marker]); }
+    return;
   }
-  name = name.replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+/, "").slice(0, 60) || "tool";
-  let unique = name;
-  for (let n = 2; servers[unique]; n++) unique = `${name}-${n}`;
-  await saveTools(b, { ...servers, [unique]: server });
+  await exec("mkdir", ["-p", `${stateDir(b)}/tool-secrets`]);
+  const file = async (name, field, key, value) => { const path = `${stateDir(b)}/tool-secrets/${name}.${field}.${key}`; await put(path, value); return `{file:${path}}`; };
+  const mcp = {};
+  for (const n of names) {
+    const s = servers[n];
+    if (s.url) {
+      const headers = {};
+      for (const [k, v] of Object.entries(valuesOf(secrets, n, "headers"))) headers[k] = await file(n, "header", k, String(v));
+      mcp[n] = { type: "remote", url: s.url, enabled: true, ...(Object.keys(headers).length ? { headers } : {}) };
+    } else {
+      const environment = {};
+      for (const [k, v] of Object.entries(valuesOf(secrets, n, "env"))) environment[k] = await file(n, "env", k, String(v));
+      mcp[n] = { type: "local", command: [s.command, ...(s.args ?? [])], enabled: true, ...(Object.keys(environment).length ? { environment } : {}) };
+    }
+  }
+  await put(`${b.home}/opencode.json`, JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp }, null, 2) + "\n");
+  await put(marker, "1\n");
 }
-/** Removes one of the bot's servers. */
+
+const toml = (v) => (Array.isArray(v) ? `[${v.map(toml).join(", ")}]` : v && typeof v === "object" ? `{ ${Object.entries(v).map(([k, x]) => `${JSON.stringify(k)} = ${toml(x)}`).join(", ")} }` : JSON.stringify(String(v)));
+/** The command line words that give Codex the bot's tools (thread config), or []. */
+export async function toolArgs(b) {
+  if (agentOf(b) !== "codex" || !b.tools) return [];
+  const { servers, secrets } = await readTools(b);
+  return Object.entries(servers).flatMap(([n, s]) => {
+    const key = `mcp_servers.${n}`;
+    if (s.url) { const h = valuesOf(secrets, n, "headers"); return ["-c", `${key}.url=${toml(s.url)}`, ...(Object.keys(h).length ? ["-c", `${key}.http_headers=${toml(h)}`] : [])]; }
+    const env = valuesOf(secrets, n, "env");
+    return ["-c", `${key}.command=${toml(s.command)}`, "-c", `${key}.args=${toml(s.args ?? [])}`, ...(Object.keys(env).length ? ["-c", `${key}.env=${toml(env)}`] : [])];
+  });
+}
+
+/** The servers only this bot has: [{ name, mode: "url" | "command", what, remote }] (`what`: its URL or command line). */
+export async function listTools(b) {
+  return Object.entries((await readTools(b)).servers).map(([name, s]) => ({ name, mode: s.url ? "url" : "command", remote: Boolean(s.url), what: s.url ?? [s.command, ...(s.args ?? [])].join(" ") }));
+}
+/** A tool as the editor opens it, its values hidden: { name, mode, url, command, args, headers: [{ key, configured }], env: [...] } or null. */
+export async function toolDraft(b, name) {
+  const { servers } = await readTools(b), s = servers[name];
+  if (!s) return null;
+  return { name, mode: s.url ? "url" : "command", url: s.url ?? "", command: s.command ?? "", args: [...(s.args ?? [])],
+    headers: (s.headerKeys ?? []).map((key) => ({ key, configured: true })), env: (s.envKeys ?? []).map((key) => ({ key, configured: true })) };
+}
+/** The values a tool holds, for checking it: { server, headers, env }. */
+export async function toolValues(b, name) {
+  const { servers, secrets } = await readTools(b);
+  return { server: servers[name] ?? null, headers: valuesOf(secrets, name, "headers"), env: valuesOf(secrets, name, "env") };
+}
+/**
+ * Saves a tool from the editor: `input` { name, mode, url, command, args, headers: [{ key, value? | keep? }], env } (see
+ * toolparse.js `inputProblem`); `prev`: the name it had when it is being edited. A saved value kept ("keep") stays only for
+ * the same server: another URL or command needs it entered again.
+ */
+export async function saveTool(b, input, prev = null) {
+  const bad = inputProblem(input, IS_WINDOWS);
+  if (bad) throw new Error(bad);
+  const { servers, secrets } = await readTools(b);
+  if (input.name !== prev && servers[input.name]) throw new Error(`A tool named ${input.name} already exists. Choose another name.`);
+  const old = prev ? servers[prev] : null, remote = input.mode === "url", field = remote ? "headers" : "env", rows = (remote ? input.headers : input.env) ?? [];
+  const same = old && (remote ? Boolean(old.url) && originOf(old.url) === originOf(input.url) : !old.url && old.command === input.command);
+  const have = prev ? valuesOf(secrets, prev, field) : {};
+  const values = {};
+  for (const r of rows) {
+    if (r.keep) {
+      if (!same) throw new Error("Enter the saved values again: they can't be sent to a different server or command.");
+      if (!(r.key in have)) throw new Error("A saved value is missing. Enter it again.");
+      values[r.key] = have[r.key];
+    } else values[r.key] = r.value;
+  }
+  if (prev) { delete servers[prev]; delete secrets[prev]; }
+  servers[input.name] = remote ? { type: "http", url: input.url, ...(rows.length ? { headerKeys: rows.map((r) => r.key) } : {}) }
+    : { command: input.command, args: input.args ?? [], ...(rows.length ? { envKeys: rows.map((r) => r.key) } : {}) };
+  if (rows.length) secrets[input.name] = { [field]: values };
+  await writeTools(b, servers, secrets);
+}
+/** Adds servers from a paste ([{ name, url, headers? } | { name, command, args, env? }], renamed when a name is taken); returns the names added. */
+export async function addServers(b, list) {
+  const { servers, secrets } = await readTools(b);
+  const taken = new Set(Object.keys(servers)), added = [];
+  for (const s of list) {
+    const name = freeName(s.name, taken);
+    taken.add(name); added.push(name);
+    const values = s.url ? s.headers : s.env;
+    servers[name] = s.url ? { type: "http", url: s.url, ...(s.headers ? { headerKeys: Object.keys(s.headers) } : {}) } : { command: s.command, args: s.args ?? [], ...(s.env ? { envKeys: Object.keys(s.env) } : {}) };
+    if (values) secrets[name] = { [s.url ? "headers" : "env"]: values };
+  }
+  await writeTools(b, servers, secrets);
+  return added;
+}
+/** Adds one server from what the owner typed: an http(s) URL, or a command to run (in the bot's home folder). */
+export async function addTool(b, text) { return addServers(b, [parseOne(text, IS_WINDOWS)]); }
+/** Removes one of the bot's servers (`server` null), or replaces it. */
 export async function setTool(b, name, server) {
-  const servers = await toolsOf(b);
-  if (server) servers[name] = server; else delete servers[name];
-  await saveTools(b, servers);
+  const { servers, secrets } = await readTools(b);
+  if (server) servers[name] = server; else { delete servers[name]; delete secrets[name]; }
+  await writeTools(b, servers, secrets);
 }
-/** The bot's own skills (.claude/skills/<name>/SKILL.md): [{ name, about }]. */
+export const removeTool = (b, name) => setTool(b, name, null);
+
+// ---- the bot's skills ----
+//
+// Its own skills are folders with a SKILL.md: skills/ (which Orca links into every agent's folder), and the agents' own
+// folders, .claude/skills (what Claude Code loads) and .agents/skills (what other agents read). Projects the owner
+// links are scanned the same way: Claude Code gets them as extra folders at launch, other agents a list in their brief.
+// bot.json `skillProjects`: [folder] (up to 20).
+
+export const MAX_SKILL_PROJECTS = 20;
+const skillPaths = (b) => (Array.isArray(b.skillProjects) ? b.skillProjects.filter((p) => typeof p === "string" && p).slice(0, MAX_SKILL_PROJECTS) : []);
+export { skillPaths };
+
+// The skills in one folder: [{ folder, name, about }].
+async function scanSkills(dir) {
+  const r = await exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; for d in */; do d="${d%/}"; [ -f "$d/SKILL.md" ] && printf "%s\\t%s\\n" "$d" "$(grep -m1 "^description:" "$d/SKILL.md" | sed "s/^description:[[:space:]]*//")"; done; true', "sh", dir]);
+  return r.stdout.split("\n").filter(Boolean).map((l) => { const [folder, about = ""] = l.split("\t"); return { folder, name: folder, about: about.replace(/^["'>|-]+\s*/, "").replace(/["']+$/, "").trim() }; });
+}
+/**
+ * The bot's own skills: { dir, skills: [{ folder, name, about, loadedBy: ["claude" | "agents"] }] }. `dir`: the folder Open folder shows.
+ * `loadedBy`: which agents' folders reach the skill, so a row can say Claude only, Not for Claude, or that no agent loads it.
+ */
 export async function listSkills(b) {
-  const r = await exec("sh", ["-c", 'cd "$1/.claude/skills" 2>/dev/null || exit 0; for d in */; do [ -f "${d}SKILL.md" ] && printf "%s\\t%s\\n" "${d%/}" "$(grep -m1 "^description:" "${d}SKILL.md" | sed "s/^description:[[:space:]]*//")"; done; true', "sh", b.home]);
-  return r.stdout.split("\n").filter(Boolean).map((l) => { const [name, about] = l.split("\t"); return { name, about: about ?? "" }; });
+  const [own, claude, agents] = await Promise.all([scanSkills(`${b.home}/skills`), scanSkills(`${b.home}/.claude/skills`), scanSkills(`${b.home}/.agents/skills`)]);
+  const c = new Set(claude.map((x) => x.folder)), a = new Set(agents.map((x) => x.folder)), ownNames = new Set(own.map((x) => x.folder));
+  const mark = (x) => ({ ...x, loadedBy: [...(c.has(x.folder) ? ["claude"] : []), ...(a.has(x.folder) ? ["agents"] : [])] });
+  const only = [...claude, ...agents.filter((x) => !c.has(x.folder))].filter((x) => !ownNames.has(x.folder));
+  const dir = own.length || (!claude.length && !agents.length) ? `${b.home}/skills` : claude.length ? `${b.home}/.claude/skills` : `${b.home}/.agents/skills`;
+  return { dir, skills: [...own.map(mark), ...only.map(mark)] };
+}
+/** Gives each skill in skills/ a link in the agents' folders where one is missing (never replaces anything). Not on Windows, where a link isn't one every program reads. */
+export async function linkOwnSkills(b) {
+  if (IS_WINDOWS) return;
+  await exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; [ -d skills ] || exit 0; mkdir -p .claude/skills .agents/skills; for d in skills/*/; do n=$(basename "$d"); [ -f "skills/$n/SKILL.md" ] || continue; for t in .claude/skills .agents/skills; do [ -e "$t/$n" ] || [ -L "$t/$n" ] || ln -s "../../skills/$n" "$t/$n" 2>/dev/null; done; done; true', "sh", b.home]);
+}
+/** The linked projects with their skills: [{ path, name, status: "local" | "missing", dir, skills }]. */
+export async function linkedSkills(b, names = {}) {
+  const out = [];
+  for (const path of skillPaths(b)) {
+    const name = names[path] ?? path.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+    if ((await exec("test", ["-d", path])).code !== 0) { out.push({ path, name, status: "missing", dir: null, skills: [] }); continue; }
+    const claude = await scanSkills(`${path}/.claude/skills`), agents = await scanSkills(`${path}/.agents/skills`);
+    const seen = new Set(claude.map((x) => x.folder));
+    const dir = claude.length ? `${path}/.claude/skills` : agents.length ? `${path}/.agents/skills` : null;
+    out.push({ path, name, status: "local", dir, skills: [...claude.map((x) => ({ ...x, at: `${path}/.claude/skills/${x.folder}/SKILL.md` })), ...agents.filter((x) => !seen.has(x.folder)).map((x) => ({ ...x, at: `${path}/.agents/skills/${x.folder}/SKILL.md` }))] });
+  }
+  return out;
+}
+/** Links or unlinks projects (folders): a running chat is ended, so its next message starts with their skills. */
+export async function setSkillProjects(b, paths) {
+  await saveMeta(b, { skillProjects: paths.slice(0, MAX_SKILL_PROJECTS) });
+  await stopChats(b);
+}
+/** What the brief says of linked projects' skills for an agent that can't load them itself; "" when there are none (Claude Code loads them from its launch folders). */
+export async function linkedSkillsText(b) {
+  if (driverOf(b) === "claude") return "";
+  const found = (await linkedSkills(b)).filter((p) => p.skills.length);
+  if (!found.length) return "";
+  return found.map((p) => `- ${p.name}\n${p.skills.map((s) => `  - ${s.name}${s.about ? `: ${s.about}` : ""} (${s.at})`).join("\n")}`).join("\n");
 }
 
 /**
@@ -245,9 +435,11 @@ export async function listSkills(b) {
 export async function brief(b) {
   const soul = (await readTextFile(`${b.home}/SOUL.md`)) ?? "";
   const memory = (await readTextFile(`${b.home}/MEMORY.md`)) ?? "";
-  const text = instructions(b.name, soul, memory);
+  const text = instructions(b.name, soul, memory, await linkedSkillsText(b));
   // The folders its tools name exist before it looks for them.
   await exec("mkdir", ["-p", `${b.home}/items`, `${b.home}/automations`, `${b.home}/outbox`, `${b.home}/workers`, `${b.home}/memory`, `${b.home}/requests`]);
+  // Its tools and skills, as each agent reads them.
+  try { await writeLaunchTools(b); await linkOwnSkills(b); } catch {}
   await put(`${b.home}/CLAUDE.md`, text);
   await put(`${b.home}/AGENTS.md`, text);
   try { await writeRoster(await listBots()); } catch {}
@@ -293,7 +485,7 @@ async function runOpencode(b, chat, text) {
 async function launchScreen(b, chat, text) {
   await brief(b);
   const run = others.get(agentOf(b))?.run ?? [agentOf(b)];
-  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve(run[0]), ...run.slice(1)]);
+  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve(run[0]), ...run.slice(1), ...(await toolArgs(b))]);
   await saveSession(b, chat, chatOf(b, chat).session ?? uuid(), { first: false });
   for (let i = 0; i < 20 && !term(b, chat); i++) await exec("sleep", ["0.3"]);
   await exec("sleep", ["2.5"]);
