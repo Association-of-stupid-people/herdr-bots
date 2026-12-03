@@ -39,6 +39,23 @@ export async function put(path, text) {
   if (now !== text) await writeTextFile(path, text, now);
 }
 
+/** `put` for a file that holds a secret: owner-only (0600) from its first byte, in a bots-state folder only the owner can open (0700). */
+export async function putPrivate(path, text) {
+  const lock = ["-c", 'umask 077; mkdir -p "${1%/*}"; chmod 700 "$2" "${1%/*}" 2>/dev/null; [ -e "$1" ] || : > "$1"; chmod 600 "$1"', "sh", path, `${home()}/.herdr/bots-state`];
+  await exec("sh", lock);
+  await put(path, text);
+  await exec("sh", lock);
+}
+
+const quoted = (v) => `"${String(v).replace(/[\\"]/g, "\\$&").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t")}"`;
+/** Runs curl with the secret options ([["header", "K: V"], ["data-urlencode", "k=v"], ...]) in a 0600 config file (`-K`), not on its command line where ps shows them; the file is removed right after. */
+export async function curlSecret(args, secret, options) {
+  if (!secret.length) return exec("curl", args, options);
+  const file = `${home()}/.herdr/bots-state/.curl-${Date.now()}-${hex(8)}`;
+  await putPrivate(file, secret.map(([k, v]) => `${k} = ${quoted(v)}\n`).join(""));
+  try { return await exec("curl", ["-K", file, ...args], options); } finally { await exec("rm", ["-f", file]); }
+}
+
 export const HOME = "home";
 const two = (n) => String(n).padStart(2, "0");
 const hex = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
@@ -277,7 +294,7 @@ async function readTools(b) {
 }
 async function writeTools(b, servers, secrets, restart = true) {
   await exec("mkdir", ["-p", stateDir(b)]);
-  await put(secretsPath(b), JSON.stringify(secrets, null, 1) + "\n");
+  await putPrivate(secretsPath(b), JSON.stringify(secrets, null, 1) + "\n");
   await put(`${b.home}/tools.json`, JSON.stringify({ mcpServers: servers }, null, 2) + "\n");
   await writeLaunchTools(b, servers, secrets);
   if (restart) await stopChats(b); // its next message starts its agent with them
@@ -292,7 +309,7 @@ export async function writeLaunchTools(b, servers, secrets) {
   if (!servers) ({ servers, secrets } = await readTools(b));
   const names = Object.keys(servers);
   if (names.length) await exec("mkdir", ["-p", stateDir(b)]);
-  await put(`${stateDir(b)}/mcp-launch.json`, JSON.stringify({ mcpServers: Object.fromEntries(names.map((n) => [n, toClaude(servers[n], n, secrets)])) }, null, 2) + "\n");
+  await putPrivate(`${stateDir(b)}/mcp-launch.json`, JSON.stringify({ mcpServers: Object.fromEntries(names.map((n) => [n, toClaude(servers[n], n, secrets)])) }, null, 2) + "\n");
   // OpenCode: values stay in files outside the folder, named with {file:...}.
   const marker = `${stateDir(b)}/opencode.written`, had = (await readTextFile(marker)) != null;
   if (!names.length) {
@@ -300,7 +317,7 @@ export async function writeLaunchTools(b, servers, secrets) {
     return;
   }
   await exec("mkdir", ["-p", `${stateDir(b)}/tool-secrets`]);
-  const file = async (name, field, key, value) => { const path = `${stateDir(b)}/tool-secrets/${name}.${field}.${key}`; await put(path, value); return `{file:${path}}`; };
+  const file = async (name, field, key, value) => { const path = `${stateDir(b)}/tool-secrets/${name}.${field}.${key}`; await putPrivate(path, value); return `{file:${path}}`; };
   const mcp = {};
   for (const n of names) {
     const s = servers[n];
@@ -319,16 +336,33 @@ export async function writeLaunchTools(b, servers, secrets) {
 }
 
 const toml = (v) => (Array.isArray(v) ? `[${v.map(toml).join(", ")}]` : v && typeof v === "object" ? `{ ${Object.entries(v).map(([k, x]) => `${JSON.stringify(k)} = ${toml(x)}`).join(", ")} }` : JSON.stringify(String(v)));
-/** The command line words that give Codex the bot's tools (thread config), or []. */
+const shq = (v) => `'${String(v).replace(/'/g, "'\\''")}'`;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/**
+ * What launching Codex needs for the bot's tools (thread config): { args, wrapper }. The values stay off the command line (any user
+ * can read it with ps): headers go by environment variable name (`env_http_headers`), a command's env is forwarded (`env_vars`),
+ * and `wrapper` (or null) is a 0600 script in the state folder that sets those variables and execs the rest. Windows has no `sh`
+ * for the terminal to run, so there the values go inline.
+ */
 export async function toolArgs(b) {
-  if (agentOf(b) !== "codex" || !b.tools) return [];
-  const { servers, secrets } = await readTools(b);
-  return Object.entries(servers).flatMap(([n, s]) => {
+  if (agentOf(b) !== "codex" || !b.tools) return { args: [], wrapper: null };
+  const { servers, secrets } = await readTools(b), vars = {};
+  const hide = (value, name) => { if (IS_WINDOWS || !ENV_NAME.test(name)) return false; vars[name] = String(value); return true; };
+  const args = Object.entries(servers).flatMap(([n, s]) => {
     const key = `mcp_servers.${n}`;
-    if (s.url) { const h = valuesOf(secrets, n, "headers"); return ["-c", `${key}.url=${toml(s.url)}`, ...(Object.keys(h).length ? ["-c", `${key}.http_headers=${toml(h)}`] : [])]; }
-    const env = valuesOf(secrets, n, "env");
-    return ["-c", `${key}.command=${toml(s.command)}`, "-c", `${key}.args=${toml(s.args ?? [])}`, ...(Object.keys(env).length ? ["-c", `${key}.env=${toml(env)}`] : [])];
+    if (s.url) {
+      const inline = {}, byEnv = {};
+      Object.entries(valuesOf(secrets, n, "headers")).forEach(([k, v], i) => { const name = `HERDR_TOOL_${i}_${n}`.replace(/[^A-Za-z0-9_]/g, "_"); if (hide(v, name)) byEnv[k] = name; else inline[k] = v; });
+      return ["-c", `${key}.url=${toml(s.url)}`, ...(Object.keys(inline).length ? ["-c", `${key}.http_headers=${toml(inline)}`] : []), ...(Object.keys(byEnv).length ? ["-c", `${key}.env_http_headers=${toml(byEnv)}`] : [])];
+    }
+    const inline = {}, forwarded = [];
+    for (const [k, v] of Object.entries(valuesOf(secrets, n, "env"))) { if (hide(v, k)) forwarded.push(k); else inline[k] = v; }
+    return ["-c", `${key}.command=${toml(s.command)}`, "-c", `${key}.args=${toml(s.args ?? [])}`, ...(forwarded.length ? ["-c", `${key}.env_vars=${toml(forwarded)}`] : []), ...(Object.keys(inline).length ? ["-c", `${key}.env=${toml(inline)}`] : [])];
   });
+  if (!Object.keys(vars).length) return { args, wrapper: null };
+  const wrapper = `${stateDir(b)}/codex-env.sh`;
+  await putPrivate(wrapper, `${Object.entries(vars).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n")}\nexec "$@"\n`);
+  return { args, wrapper };
 }
 
 /** The servers only this bot has: [{ name, mode: "url" | "command", what, remote }] (`what`: its URL or command line). */
@@ -542,7 +576,8 @@ async function runOpencode(b, chat, text) {
 async function launchScreen(b, chat, text) {
   await brief(b);
   const run = others.get(agentOf(b))?.run ?? [agentOf(b)], c = chatOf(b, chat);
-  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve(run[0]), ...run.slice(1), ...resumeArgs(agentOf(b), c), ...(await toolArgs(b))]);
+  const tools = await toolArgs(b), argv = [await resolve(run[0]), ...run.slice(1), ...resumeArgs(agentOf(b), c), ...tools.args];
+  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, tools.wrapper ? ["sh", tools.wrapper, ...argv] : argv);
   await saveSession(b, chat, c.session ?? uuid(), { first: false });
   if (!c.file) await patchChat(b, chat, { launched: Date.now() });
   for (let i = 0; i < 20 && !term(b, chat); i++) await exec("sleep", ["0.3"]);

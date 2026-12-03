@@ -191,7 +191,7 @@ export async function saveKey(text, bots) {
   if (!key) throw new ComposioError("key", "Paste your Composio key.");
   await api(key, "GET", "/toolkits?sort_by=usage&limit=1");
   await exec("mkdir", ["-p", `${home()}/.herdr/bots-state`]);
-  await S.put(keyPath(), key + "\n");
+  await S.putPrivate(keyPath(), key + "\n");
   health = { rejected: false, limit: null };
   for (const b of bots) {
     try { if (await hasTool(b)) { const saved = await sessionOf(b); let live = false; if (saved.sessionId) { try { await api(key, "PATCH", `/tool_router/session/${encodeURIComponent(saved.sessionId)}`, SESSION_SETTINGS); live = true; } catch {} }

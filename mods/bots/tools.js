@@ -4,7 +4,7 @@
 
 import { exec, IS_WINDOWS } from "./win.js";
 import { home, readTextFile } from "herdr";
-import { agentOf, toolValues } from "./store.js";
+import { agentOf, toolValues, curlSecret } from "./store.js";
 
 const parse = (text) => { try { const v = JSON.parse(text ?? ""); return v && typeof v === "object" ? v : {}; } catch { return {}; } };
 const keys = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v) : []);
@@ -45,9 +45,8 @@ export async function checkTool(b, name) {
   if (!s) return { state: "failed", detail: "This tool is no longer saved." };
   if (s.url) {
     const args = ["-sS", "-m", "15", "-o", IS_WINDOWS ? "NUL" : "/dev/null", "-w", "%{http_code}", "-X", "POST", s.url,
-      "-H", "Content-Type: application/json", "-H", "Accept: application/json, text/event-stream",
-      ...Object.entries(headers).flatMap(([k, v]) => ["-H", `${k}: ${v}`]), "-d", INIT];
-    const r = await exec("curl", args, { timeout: 25000 });
+      "-H", "Content-Type: application/json", "-H", "Accept: application/json, text/event-stream", "-d", INIT];
+    const r = await curlSecret(args, Object.entries(headers).map(([k, v]) => ["header", `${k}: ${v}`]), { timeout: 25000 }); // the saved values stay off the command line
     const code = Number(String(r.stdout).trim().slice(-3));
     if (r.code === 28) return { state: "unconfirmed" };
     if (r.code !== 0 || !code) return { state: "failed", detail: String(r.stderr || "It didn't answer.").trim().split("\n").pop().slice(0, 300) };

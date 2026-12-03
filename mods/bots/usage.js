@@ -10,7 +10,6 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking, home, readTextFile, openOverlay } from "herdr";
-import { exec } from "./win.js";
 import * as S from "./store.js";
 import { button, spinner, dayTime, span } from "./ui.js";
 
@@ -20,8 +19,8 @@ export const hasUsage = (agent) => agent === "codex" || agent === "claude";
 
 const fail = (message) => ({ error: message });
 async function get(url, headers) {
-  const args = ["-sS", "-m", "20", "-w", "\n%{http_code}", ...headers.flatMap((h) => ["-H", h]), url];
-  const r = await exec("curl", args);
+  const args = ["-sS", "-m", "20", "-w", "\n%{http_code}", url];
+  const r = await S.curlSecret(args, headers.map((h) => ["header", h])); // the tokens ride in a private config file, not on the command line
   const at = r.stdout.lastIndexOf("\n"), status = Number(r.stdout.slice(at + 1)), body = r.stdout.slice(0, Math.max(0, at));
   if (r.code !== 0 || !(status >= 200 && status < 300)) return { failed: true, status };
   try { return { data: JSON.parse(body) }; } catch { return { failed: true, status }; }

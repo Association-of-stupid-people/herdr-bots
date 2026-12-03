@@ -86,7 +86,7 @@ export async function saveClient(text) {
   const p = parseClientFile(text);
   if (!p.ok) throw new Error(p.message);
   await exec("mkdir", ["-p", DIR()]);
-  await S.put(`${DIR()}/client.env`, envText({ client_id: p.clientId, client_secret: p.clientSecret, project_id: p.projectId, saved: Date.now() }));
+  await S.putPrivate(`${DIR()}/client.env`, envText({ client_id: p.clientId, client_secret: p.clientSecret, project_id: p.projectId, saved: Date.now() }));
   return readClient();
 }
 /** The client as Google's own Desktop app file, for the owner to keep or hand on. */
@@ -115,7 +115,7 @@ export async function accounts() {
   return out.sort((a, b) => a.connectedAt - b.connectedAt);
 }
 const readAccount = async (email) => { const e = parseEnv(await readTextFile(fileOf(email))); return e.email ? e : null; };
-const writeAccount = async (e) => { await exec("mkdir", ["-p", DIR()]); await S.put(fileOf(e.email), envText(e)); };
+const writeAccount = async (e) => { await exec("mkdir", ["-p", DIR()]); await S.putPrivate(fileOf(e.email), envText(e)); };
 /** The account calls without a name use: the saved pick while it is connected, else the oldest connected account. */
 export async function defaultAccount() {
   const list = (await accounts()).filter((a) => a.status === "connected"), saved = ((await readTextFile(`${DIR()}/default.txt`)) ?? "").trim().toLowerCase();

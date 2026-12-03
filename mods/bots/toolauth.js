@@ -22,12 +22,13 @@ const pathOf = (b) => `${S.stateDir(b)}/tool-oauth.json`;
 
 /** One HTTP request with curl: { status, headers: { lowercase: value }, body } or { status: 0, error }. Redirects are not followed. */
 export async function call(method, url, { headers = {}, json, form, timeout = 20 } = {}) {
-  const args = ["-sS", "-i", "-m", String(timeout), "-X", method, url];
-  for (const [k, v] of Object.entries(headers)) args.push("-H", `${k}: ${v}`);
-  if (json !== undefined) args.push("-H", "Content-Type: application/json", "-d", JSON.stringify(json));
-  if (form) { args.push("-H", "Content-Type: application/x-www-form-urlencoded"); for (const [k, v] of Object.entries(form)) args.push("--data-urlencode", `${k}=${v}`); }
+  // headers and bodies can hold tokens and client secrets: they go in curl's config file, not on its command line
+  const args = ["-sS", "-i", "-m", String(timeout), "-X", method, url], secret = [];
+  for (const [k, v] of Object.entries(headers)) secret.push(["header", `${k}: ${v}`]);
+  if (json !== undefined) secret.push(["header", "Content-Type: application/json"], ["data", JSON.stringify(json)]);
+  if (form) { secret.push(["header", "Content-Type: application/x-www-form-urlencoded"]); for (const [k, v] of Object.entries(form)) secret.push(["data-urlencode", `${k}=${v}`]); }
   let r;
-  try { r = await exec("curl", args, { timeout: (timeout + 5) * 1000 }); } catch (e) { return { status: 0, error: String(e?.message ?? e) }; }
+  try { r = await S.curlSecret(args, secret, { timeout: (timeout + 5) * 1000 }); } catch (e) { return { status: 0, error: String(e?.message ?? e) }; }
   if (r.code !== 0) return { status: 0, error: String(r.stderr || "No answer.").trim().split("\n").pop() };
   let text = String(r.stdout), head = "";
   // A 100 Continue or a proxy's line comes first; the last header block before the body is the answer's.
@@ -132,7 +133,7 @@ export async function discover(url) {
 // ---- the stored sign-ins ----
 
 async function readAll(b) { return parse(await readTextFile(pathOf(b))) ?? {}; }
-async function writeAll(b, all) { await exec("mkdir", ["-p", S.stateDir(b)]); await S.put(pathOf(b), JSON.stringify(all, null, 1) + "\n"); }
+async function writeAll(b, all) { await exec("mkdir", ["-p", S.stateDir(b)]); await S.putPrivate(pathOf(b), JSON.stringify(all, null, 1) + "\n"); }
 /** A tool's sign-in as the row shows it: "signed-in" | "limited" (no refresh token) | "lost" | "signed-out"; null when it has none kept. */
 export function stateOf(entry) {
   if (!entry) return null;
