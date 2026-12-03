@@ -10,7 +10,7 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile } from "herdr";
-import { put, stateDir } from "./store.js";
+import { put, stateDir, transcript } from "./store.js";
 import { uuid, MEMORY_CAP } from "./bot.js";
 
 const BULLET = /^(\s*[-*]\s+)(.*)$/;
@@ -20,6 +20,30 @@ const FROM = /\s+·\s+from:\s+(.*)$/;
 const KEEP_DAYS = 90, KEEP_ROWS = 1000;
 
 const fold = (s) => String(s).toLowerCase().replace(/\s+/g, " ").trim();
+
+// ---- how alike two lines are (Orca's bot-memory-line-words.ts) ----
+
+const STOPWORDS = new Set("a an the and or but of to in on at for by with from as is are was were be been being it its this that these those then than so if into over under via per their they them our we you your i he she his her has have had also just there here which who what when where how all any each every one".split(" "));
+export const lineWords = (text) => String(text).toLowerCase().replace(/’/g, "'").match(/[\p{L}\p{N}][\p{L}\p{N}'_-]*/gu) ?? [];
+// A word's plain stem, so "merged", "merges" and "merge" read the same.
+const stem = (w) => { const s = w.replace(/'s$/, "").replace(/ies$/, "y").replace(/(?:ing|ed|es|s)$/, "").replace(/e$/, ""); return s.length >= 3 ? s : w; };
+/** A line's key words: its words without the little ones, each as its stem. */
+export const keyWords = (text) => new Set(lineWords(text).filter((w) => !STOPWORDS.has(w)).map(stem));
+/** Jaccard similarity of two key-word sets. */
+export function wordSimilarity(x, y) {
+  if (!x.size || !y.size) return 0;
+  const shared = [...x].filter((w) => y.has(w)).length;
+  return shared / (x.size + y.size - shared);
+}
+/** How much of a line's key words `words` holds: 1 when every one is there. */
+export function lineCoverage(line, words) {
+  const wanted = keyWords(line);
+  if (!wanted.size) { const whole = fold(line); return whole && fold(words).includes(whole) ? 1 : 0; }
+  const have = keyWords(words), text = String(words).toLowerCase();
+  // Scripts written without spaces read as one long word: found inside the text counts too.
+  const held = (w) => have.has(w) || ([...w].some((c) => c.charCodeAt(0) > 127) && text.includes(w));
+  return [...wanted].filter(held).length / wanted.size;
+}
 
 /** The fact lines of a MEMORY.md: [{ index, line, text, date, from, key }]. A fact is a bullet line; `key` is its words without date or source. */
 export function parseFacts(text) {
@@ -100,7 +124,39 @@ const forgetKeys = (text) => new Set(String(text ?? "").split("\n").map((l) => k
  * its owner's request. `source`: what the bot was doing ("Home Chat", "Automation Morning digest").
  * Returns what the turn changed ({ added, removed, kept, id }), or null when nothing did.
  */
-export async function guard(b, source = "") {
+// ---- the re-add guard (Orca's bot-memory-readd-guard.ts) ----
+// A chat that rewrites MEMORY.md from what it read at its start can put back lines a tidy-up moved out
+// since. At its turn end such a line is kept out of MEMORY.md and filed in memory/archive.md instead,
+// unless its owner's own words in that turn ask for it.
+
+const READD_MS = 14 * 86400000, SAME_LINE = 0.8, OWNER_ASKED = 0.5;
+const plain = (line) => { const t = parseFacts(line)[0]?.text ?? line; return lineWords(t).join(" ") || fold(t); };
+
+/** The lines of `added` that a tidy-up moved out of MEMORY.md in the last two weeks (by their words, or near enough) and `ownerWords` doesn't ask for. `rows`: `history()`. */
+export function linesToKeepOut(added, rows, ownerWords, now = Date.now()) {
+  const moved = rows.filter((r) => r.by === "tidy" && r.at >= now - READD_MS).flatMap((r) => r.removed);
+  if (!moved.length) return [];
+  const words = new Set(moved.map(plain).filter(Boolean)), movedWords = moved.map((l) => keyWords(parseFacts(l)[0]?.text ?? l));
+  return added.filter((line) => {
+    const text = parseFacts(line)[0]?.text ?? line, mine = keyWords(text);
+    return (words.has(plain(line)) || movedWords.some((old) => wordSimilarity(old, mine) >= SAME_LINE)) && lineCoverage(text, ownerWords) < OWNER_ASKED;
+  });
+}
+// What the owner said in a chat lately: the words a re-added line may be what they asked for.
+async function ownerWordsOf(b, chat) {
+  try { return (await transcript(b, chat)).filter((i) => i.kind === "user").slice(-6).map((i) => i.text ?? "").join("\n"); } catch { return ""; }
+}
+// Files lines in memory/archive.md, marked as kept out; false when it can't, and then they stay in MEMORY.md.
+async function fileKeptOut(b, lines) {
+  try {
+    const path = `${b.home}/memory/archive.md`, had = await readTextFile(path);
+    await exec("mkdir", ["-p", `${b.home}/memory`]);
+    await put(path, `${(had ?? "# Archive\n").trimEnd()}\n${lines.map((l) => `${l.trimEnd()}  (${today()}: kept out)`).join("\n")}\n`);
+    return true;
+  } catch { return false; }
+}
+
+export async function guard(b, source = "", opts = {}) {
   const path = `${b.home}/MEMORY.md`;
   const now = await readTextFile(path);
   if (now == null) return null;
@@ -116,15 +172,20 @@ export async function guard(b, source = "") {
   let text = now;
   if (named.length) text = apply(text, { removed: named });
   if (lost.length) text = apply(text, { added: lost });
+  // Lines a tidy-up moved out that this turn wrote back are filed in the archive instead (turn ends only: the owner's words are known then).
+  let out = opts.chat && diff.added.length ? linesToKeepOut(diff.added.map((x) => x.line), await history(b), await ownerWordsOf(b, opts.chat)) : [];
+  if (out.length && !(await fileKeptOut(b, out))) out = [];
+  if (out.length) text = apply(text, { removed: out.map((line) => ({ line })) });
   if (text !== now) { try { await writeTextFile(path, text, now); } catch { return null; } } // changed meanwhile: next time
   if (forget.size) await exec("rm", ["-f", forgetPath]);
   await record(b, text);
   // A line added from outside the owner's own chat says where it came from (Orca's " · from: ").
+  const added = diff.added.filter((x) => !out.includes(x.line));
   let row = null;
-  if (diff.added.length) row = await log(b, { by: "chat", source, added: diff.added.map((x) => x.line) });
+  if (added.length) row = await log(b, { by: "chat", source, added: added.map((x) => x.line) });
   if (forgotten.length) row = await log(b, { by: "forget", source, removed: forgotten.map((x) => x.line) });
   if (lost.length) await log(b, { by: "kept", source, kept: lost.map((x) => x.line) });
-  return diff.added.length || forgotten.length || lost.length ? { added: diff.added.length, removed: forgotten.length, kept: lost.length, id: row?.id ?? null } : null;
+  return added.length || forgotten.length || lost.length || out.length ? { added: added.length, removed: forgotten.length, kept: lost.length, keptOut: out.length, id: row?.id ?? null } : null;
 }
 
 /** The owner's own change to MEMORY.md (the editor, a fact added, edited or forgotten in the list): written, recorded, and it stands. */
@@ -146,8 +207,15 @@ export async function addFact(b, words) {
   const text = String(words).replace(/\s+/g, " ").trim();
   if (!text) return;
   const before = (await readTextFile(`${b.home}/MEMORY.md`)) ?? "";
+  if (parseFacts(before).some((f) => f.key === fold(text))) return { already: true };
   if (countFacts(before) >= MEMORY_CAP) throw new Error(`Memory is full (${MEMORY_CAP} lines). Forget something first.`);
   await ownerWrite(b, apply(before, { added: [{ line: `- ${today()} ${text}`, after: null }] }));
+  return { already: false };
+}
+/** A fact's source as the list shows it: "Home Chat" or "Name <https://link>" -> { text, url }. */
+export function sourceLink(source) {
+  const m = /^(.*?)\s*<(https:\/\/[^\s<>]+)>$/.exec(String(source ?? ""));
+  return m ? { text: m[1], url: m[2] } : { text: String(source ?? ""), url: null };
 }
 /** The owner rewrites one fact's words; its date and source stay. */
 export async function editFact(b, fact, words) {
@@ -193,22 +261,27 @@ export async function topicFiles(b) {
 /** A history row's title, as Orca words it. */
 export function titleOf(row) {
   const short = (l) => { const f = parseFacts(l)[0]; const t = looksSecret(l) ? "(a secret-looking line)" : f ? f.text : String(l).trim(); return t.length > 90 ? `${t.slice(0, 89)}…` : t; };
-  const a = row.added.length, r = row.removed.length;
+  const a = row.added.length, r = row.removed.length, n = (row.kept ?? []).length;
+  // One row for the whole night, so it says so rather than naming one change.
   if (row.by === "tidy") return `Tidied ${a + r} ${a + r === 1 ? "line" : "lines"}`;
-  if (row.by === "kept") return `Kept ${(row.kept ?? []).length === 1 ? "a line" : `${(row.kept ?? []).length} lines`} a chat took out`;
-  if (row.by === "undo") return a + r === 1 ? `Undid: ${short(row.added[0] ?? row.removed[0])}` : `Undid ${a + r} lines`;
-  if (a === 1 && r === 1) return `Edited: ${short(row.added[0])}`;
-  if (a === 1 && !r) return `Added: ${short(row.added[0])}`;
-  if (r === 1 && !a) return `Forgot: ${short(row.removed[0])}`;
-  if (a && !r) return `Added ${a} lines`;
-  if (r && !a) return `Forgot ${r} lines`;
+  if (row.by === "kept") return n === 1 ? "Kept a line another chat wrote over" : `Kept ${n} lines other chats wrote over`;
+  if (a === 1 && r <= 1) return r ? `Edited: ${short(row.added[0])}` : `Added: ${short(row.added[0])}`;
+  if (!a && r === 1) return `Forgot: ${short(row.removed[0])}`;
+  if (!r) return `Added ${a} lines`;
+  if (!a) return `Forgot ${r} lines`;
   return `Changed ${a + r} lines`;
 }
-/** A history row's second line: who made the change. */
+/** What kind of change a history row is (the mark on its chip): "tidy" | "undo" | "edit" | "forget" | "add". */
+export function kindOf(row) {
+  if (row.by === "tidy") return "tidy";
+  if (row.by === "undo" || row.by === "kept") return "undo";
+  if (row.added.length && row.removed.length) return "edit";
+  return row.removed.length ? "forget" : "add";
+}
+/** A history row's second line: who made the change, and why it can't be undone when it held a secret. */
 export function sourceOf(row) {
-  if (row.by === "tidy") return "Tidy-up · Undo puts back all of its MEMORY.md changes";
-  if (row.by === "owner") return row.source || "You, in Settings";
-  if (row.by === "forget") return `Forget, from ${row.source || "a chat"}`;
-  if (row.by === "undo") return "You, with Undo";
-  return row.source ? `Chat "${row.source}"` : "A chat";
+  const named = row.source ? `Chat “${row.source}”` : "A chat";
+  const by = row.by === "tidy" ? "Tidy-up · Undo puts back all of its MEMORY.md changes" : row.by === "owner" ? "You, in Settings" : row.by === "forget" ? `Forget, from ${named}`
+    : row.by === "undo" ? "Undo" : row.by === "kept" ? `Herdr · ${named} wrote over it` : named;
+  return [...row.added, ...row.removed].some(looksSecret) ? `${by} · Can’t be undone: it held a secret` : by;
 }

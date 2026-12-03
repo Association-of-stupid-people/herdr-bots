@@ -386,21 +386,30 @@ function renderReview(v, t) {
   const group = (title, lines) => (lines.length ? v_flex().gap(4).child(div().text_size(11.5).font_semibold().text_color(t.dim).child(title))
     .children(lines.map((l) => div().pl(8).text_size(12.5).text_color(t.foreground).child(l))) : div());
   const strip = (l) => (M.looksSecret(l) ? "(a secret-looking line)" : String(l).replace(/^\s*[-*]\s+/, ""));
+  // Orca's BotTidyUpReview.tsx: merged first, then replaced, filed and moved.
   const tidied = s ? [
+    ...(s.merged ? [`Merged ${s.merged} repeated ${s.merged === 1 ? "line" : "lines"}`] : []),
     ...s.replaced.map((l) => `Marked replaced: ${strip(l)}`),
     ...Object.entries(s.filed ?? {}).map(([file, n]) => `Filed ${n} ${n === 1 ? "line" : "lines"} into ${file}`),
     ...(s.archived ? [`Moved ${s.archived} old ${s.archived === 1 ? "line" : "lines"} to memory/archive.md`] : []),
   ] : [];
+  const mins = Math.max(1, Math.round((s?.took ?? v.tidy?.took ?? 0) / 60000)), n = s?.chats ?? 0;
+  const changes = v.tidy?.changes ?? 0;
+  const meta = v.tidy?.last ? [dayTime(v.tidy.last), ...(s?.chats != null ? [`read ${n} ${n === 1 ? "chat" : "chats"}`] : []), `took ${mins} min`, `${changes} ${changes === 1 ? "change" : "changes"}`].join(" · ") : "It hasn’t tidied yet.";
+  // A nightly run reads as last night's; one from Tidy now during the day doesn't.
+  const title = v.tidy?.last && new Date(v.tidy.last).getHours() >= 9 ? "Last tidy-up" : "Last night’s tidy-up";
   const undo = (cx) => cx.spawn(async (cx) => {
-    try { await M.undo(b, v.tidy.historyId); v.note = "Undone: MEMORY.md has its lines back."; v.row = { ...v.row, undone: true }; }
+    try { await M.undo(b, v.tidy.historyId); v.note = "Undone: MEMORY.md is back as it was before this tidy-up."; v.row = { ...v.row, undone: true }; }
     catch (e) { v.note = String(e?.message ?? e); }
     cx.notify();
   });
-  return frame("bots-review", t)
-    .child(head("Last night’s tidy-up", t, v.tidy?.last ? `${b?.name ?? ""} · ${dayTime(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : "It hasn’t tidied yet."))
+  // Done is the default action: Enter or Escape closes.
+  return frame("bots-review", t).on_key_down((e, cx) => { if (e.key === "enter" || e.key === "escape") { cx.stop_propagation(); close(); } })
+    .child(head(title, t, meta))
     .child(v_flex().px(20).pt(10).gap(14).flex_1().min_h(0).overflow_y_scrollbar()
       .when(Boolean(s), (el) => el.child(group("Learned from chats", (s?.learned ?? []).map(strip))).child(group("Tidied", tidied)))
       .when(Boolean(s) && !(s.learned ?? []).length && !tidied.length, (el) => el.child(div().text_size(12.5).text_color(t.muted).child("Nothing needed changing.")))
+      .when(Boolean(v.row) && !v.row.undone, (el) => el.child(div().text_size(11.5).text_color(t.muted).child("Undo puts MEMORY.md back as it was before this tidy-up, all at once. The copies in topic files and the archive stay.")))
       .when(Boolean(v.tidy?.note), (el) => el.child(div().text_size(12).text_color(t.muted).child(v.tidy.note)))
       .when(Boolean(v.note), (el) => el.child(div().text_size(12).text_color(t.muted).child(v.note))))
     .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().items_center()

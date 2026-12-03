@@ -16,10 +16,10 @@
 import { exec } from "./win.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf,
-  isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, HOME, STATUS_NAMES } from "./store.js";
+  isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, HOME, STATUS_NAMES, writeLaunchTools } from "./store.js";
 import { uuid, identity, MEMORY_CAP } from "./bot.js";
 import { mail } from "./mail.js";
-import { parseFacts, keyOf, change, apply, record, log, looksSecret, countFacts } from "./memory.js";
+import { parseFacts, keyOf, change, apply, record, log, looksSecret, countFacts, keyWords, wordSimilarity } from "./memory.js";
 
 const base = (p) => String(p ?? "").replace(/\/+$/, "").split("/").pop();
 const expand = (p) => (String(p).startsWith("~") ? home() + String(p).slice(1) : String(p));
@@ -145,6 +145,7 @@ async function launchWorker(b, w, projects) {
     } else { try { drift = await driftOf(repo, folder); } catch {} }
   }
   const session = uuid();
+  try { await writeLaunchTools(b); } catch {} // its tools file is there before the worker asks for it
   await start([`bot=${b.slug}`, `worker=${w.n}`], folder, ["claude", ...claudeFlags(b), "--session-id", session, "--", workerBrief(b, w, branch, drift)]);
   return { folder, branch, session, started: Date.now() };
 }
@@ -319,6 +320,12 @@ async function saveSuggestions(b, state) {
   await put(`${stateDir(b)}/suggestions.json`, JSON.stringify({ ...state, list: [...rest, ...live] }, null, 1) + "\n");
 }
 
+/** The owner turned Look around back on: the failures that turned it off are forgotten. */
+export async function clearLookFailures(b) {
+  const s = await suggestions(b);
+  if (s.failures || s.turnedOff) await saveSuggestions(b, { ...s, failures: 0, turnedOff: null, lastFailure: null });
+}
+
 /** When the bot next looks around by itself (ms), or null when it won't. */
 export function nextLook(b, from = Date.now()) {
   const l = lookOf(b);
@@ -396,8 +403,9 @@ export async function lookAround(b) {
     // A usage limit is not a failure: the next look waits for the reset (an hour, when it isn't known).
     if (e instanceof LimitStop) { await saveSuggestions(b, { ...now, limitedUntil: e.limit.reset ?? Date.now() + 3600000 }); throw e; }
     const failures = (now.failures ?? 0) + 1;
-    await saveSuggestions(b, { ...now, failures, lastFailure: String(e?.message ?? e) });
-    if (failures >= SUGGEST.failures) { await saveMeta(b, { look: { ...(b.look ?? {}), on: false } }); e.turnedOff = true; }
+    const off = failures >= SUGGEST.failures, why = String(e?.message ?? e);
+    await saveSuggestions(b, { ...now, failures, lastFailure: why, ...(off ? { turnedOff: why } : {}) }); // ten in a row turns it off, and its page says why
+    if (off) { await saveMeta(b, { look: { ...(b.look ?? {}), on: false } }); e.turnedOff = true; }
     e.first = failures === 1;
     throw e;
   }
@@ -450,6 +458,11 @@ const block = (name, body) => `BEGIN ${name}\n${body}\nEND ${name}`;
 /** Where the bot's tidying stands: { last, slot, checkedAt, failures, changes, summary, historyId, took, note } (see tidyUp). */
 export const tidyState = (b) => readState(`${stateDir(b)}/tidy.json`, { last: 0, slot: 0, failures: 0 });
 const saveTidy = async (b, state) => { await exec("mkdir", ["-p", stateDir(b)]); await put(`${stateDir(b)}/tidy.json`, JSON.stringify(state) + "\n"); };
+/** The owner turned memory upkeep back on: the failures that turned it off are forgotten. */
+export async function clearTidyFailures(b) {
+  const state = await tidyState(b);
+  if (state.failures || state.turnedOff) await saveTidy(b, { ...state, failures: 0, turnedOff: null, note: "" });
+}
 
 // The night a tidy-up belongs to: the latest 3 AM that has passed.
 function night(now = new Date()) {
@@ -580,9 +593,10 @@ export async function tidyUp(b) {
     const now = await tidyState(b);
     if (e instanceof LimitStop) { await saveTidy(b, { ...now, slot: 0, limitedUntil: e.limit.reset ?? Date.now() + 3600000 }); throw e; }
     const failures = (now.failures ?? 0) + 1;
-    await saveTidy(b, { ...now, failures, note: why });
+    const off = failures >= TIDY.failures;
+    await saveTidy(b, { ...now, failures, note: why, ...(off ? { turnedOff: why } : {}) }); // after ten in a row it is off, and its page says why
     const err = e ?? new Error(why);
-    if (failures >= TIDY.failures) { await saveMeta(b, { tidy: "off" }); err.turnedOff = true; }
+    if (off) { await saveMeta(b, { tidy: "off" }); err.turnedOff = true; }
     throw err;
   };
   await exec("mkdir", ["-p", stateDir(b), `${b.home}/memory`]);
@@ -599,7 +613,8 @@ export async function tidyUp(b) {
   const removed = plan.removed.filter((x) => here.has(x.line.trim()));
   const after = apply(now, { added: plan.added, removed });
   if (countFacts(after) > MEMORY_CAP && countFacts(after) >= countFacts(now)) return fail(`It left MEMORY.md over ${MEMORY_CAP} lines.`);
-  const summary = { learned: plan.added.map((x) => x.line), replaced: [], filed: {}, archived: 0 };
+  // What the review dialog reads: what it learned, replaced, merged, filed and moved, and how many chats it read and how long it took.
+  const summary = { learned: plan.added.map((x) => x.line), replaced: [], filed: {}, archived: 0, merged: 0, chats: chats.length, took: 0 };
   if (after !== now) {
     // What leaves MEMORY.md is kept: filed lines in their topic file, the rest in the archive.
     for (const [name, lines] of plan.topics) {
@@ -615,12 +630,16 @@ export async function tidyUp(b) {
       const p = `${b.home}/memory/archive.md`, had = await readTextFile(p);
       await put(p, `${(had ?? "# Archive\n").trimEnd()}\n${gone.map((x) => `${x.line}  (${today}: ${plan.replaced.has(x.key) ? "replaced" : "tidied"})`).join("\n")}\n`);
       summary.replaced = gone.filter((x) => plan.replaced.has(x.key)).map((x) => x.line);
-      summary.archived = gone.length - summary.replaced.length;
+      // A retired line that another line still says again was merged into it; the rest is moved to the archive.
+      const rest = gone.filter((x) => !plan.replaced.has(x.key)), kept = parseFacts(after);
+      summary.merged = rest.filter((x) => kept.some((f) => wordSimilarity(keyWords(x.line), keyWords(f.line)) >= 0.6)).length;
+      summary.archived = rest.length - summary.merged;
     }
     try { await writeTextFile(path, after, now); } catch { return fail("MEMORY.md changed while it was being tidied."); }
     await record(b, after);
   }
   const changes = plan.added.length + removed.length;
+  summary.took = Date.now() - startedAt;
   const row = changes ? await log(b, { by: "tidy", source: "Tidy-up", added: plan.added.map((x) => x.line), removed: removed.map((x) => x.line), tidy: summary }) : null;
   await saveTidy(b, { ...(await tidyState(b)), last: Date.now(), failures: 0, changes, summary, historyId: row?.id ?? null, took: Date.now() - startedAt, note: "", limitedUntil: null });
   return { changes, summary };
