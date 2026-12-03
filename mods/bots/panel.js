@@ -15,6 +15,7 @@ import { closeView, newBotDialog, templatesDialog, reviewDialog } from "./nav.js
 import { side } from "./home.js";
 import { renderRoom } from "./room.js";
 import { chatCommand } from "./chats.js";
+import { renderComposer } from "./composer.js";
 
 const closed = (i) => i.status === "done" || i.status === "canceled";
 // What the bot did to an item in a turn, as its note says it (Orca's wording); the last entry is what follows the item's name.
@@ -294,15 +295,6 @@ function chat(v, b, t) {
   const silent = v.chat === S.HOME && !sent && !busy && !cards && v.items.length > 0 && v.items.every((i) => i.kind === "note") && st == null && S.driverOf(b) === "claude";
   const read = v.loadedKey === `${b.slug}/${v.chat}/${S.chatsOf(b).find((c) => c.id === v.chat)?.session}`;
   const empty = read && (v.items.length === 0 || silent) && !sent && !busy && !cards;
-  const glow = (v.glow ?? 0) > Date.now();
-  const ready = Boolean(v.msg.value().trim());
-  const agent = S.agentOf(b);
-  const models = v.models[agent] ?? S.AGENTS[agent]?.models ?? [["", "Default"]];
-  const efforts = S.AGENTS[agent]?.efforts ?? null;
-  const picked = [S.agentName(agent), b.model ? labelOf(models, b.model) : "", b.effort && efforts ? labelOf(efforts, b.effort) : ""].filter(Boolean).join(" ");
-  const group = (field, title, options) => v_flex().gap(4)
-    .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(title))
-    .child(pills(`opt-${field}`, options, field === "agent" ? agent : b[field] ?? "", t, (key, cx) => v.configure(b, { [field]: key }, cx)));
   return v_flex().flex_1().min_h(0)
     .child(empty
       ? v_flex().flex_1().min_h(0).items_center().justify_center().gap(10).px(24)
@@ -315,28 +307,7 @@ function chat(v, b, t) {
       // The conversation fades in once it has been read.
       : v_flex().id("chat-rows").flex_1().min_h(0).track_scroll(v.scroll).overflow_y_scrollbar().opacity(read || sent ? 1 : 0).transition("opacity", FADE).children(rows))
     .when(Boolean(v.note), (el) => el.child(row(div().pb(6).text_size(12).text_color(t.ansi1).child(v.note))))
-    .child(h_flex().w_full().flex_none().justify_center().px(24)
-      // Files dropped on the composer are named in the message, for the bot to read.
-      .child(v_flex().id("composer").w_full().max_w(760).p(6).gap(4).rounded(12).border_1().border_color(glow ? t.accent : t.input).bg(t.surface)
-        .on_drop((e, cx) => { const had = v.msg.value(); v.msg.set_value(`${had}${had && !had.endsWith("\n") ? "\n" : ""}${(e.paths ?? []).join("\n")}\n`); cx.notify(); })
-        .child(div().px(6).pt(4).child(Textarea.new(v.msg).w_full().text_size(13.5)))
-        .when(Boolean(v.menu), (el) => el.child(v_flex().gap(8).px(6).py(6).rounded(8).bg(t.background)
-          .when(v.agents.length > 1, (x) => x.child(group("agent", "AGENT", v.agents.map((key) => [key, S.agentName(key)]))))
-          .when(S.driverOf(b) !== "screen", (x) => x.child(group("model", "MODEL", models)))
-          .when(Boolean(efforts), (x) => x.child(group("effort", "EFFORT", efforts)))))
-        .child(h_flex().items_center().gap(2)
-          .child(iconButton("attach", "folder", t, () => { exec("open", [b.home]).catch(() => {}); }))
-          .child(div().flex_1())
-          .child(h_flex().id("chip-model").h(24).px(8).gap(4).flex_none().items_center().rounded(7).cursor_pointer()
-            .text_size(12).text_color(v.menu ? t.foreground : t.muted).bg(v.menu ? t.selected : CLEAR)
-            .hover((s) => s.bg(t.hover)).on_click((_e, cx) => v.openMenu(b, cx))
-            .child(picked).child(ic("chevron-down", 12, t.dim)))
-          .child(st === "working" && !ready
-            ? h_flex().id("stop").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer().bg(t.solid)
-              .on_click((_e, cx) => v.act(cx, () => S.interrupt(b, v.chat))).child(ic("square", 11, t.solid_foreground))
-            : h_flex().id("send").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer()
-              .bg(ready ? t.solid : t.raised).on_click((_e, cx) => v.sendMsg(cx))
-              .child(ic("arrow-up", 14, ready ? t.solid_foreground : t.dim))))))
+    .child(renderComposer(v, b, t))
     .child(row(div().h(24).px(8).pt(4).text_size(10.5).text_color(t.dim).truncate()
       .child(`This computer · ${b.home.replace(home(), "~")}`)));
 }

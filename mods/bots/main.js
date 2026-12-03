@@ -32,11 +32,12 @@ import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templa
 import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, ROW, SUB } from "./side.js";
 import * as G from "./groups.js";
 import { DIALOGS, initDialog, renderDialog, snoozePresets, whenLabel } from "./dialogs.js";
-import { importPackage, chooseZip, clipboardImage } from "./create.js";
+import { importPackage, chooseZip } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
 const SECTION_ORDER = ["needs_you", "working", "waiting", "planned", "snoozed", "stale", "closed"];
 import { renderBot } from "./panel.js";
 import { next as cronNext } from "./cron.js";
+import { initComposer, submit, pasteClipboard, swapDraft, draftKey, tickComposer, drainQueues } from "./composer.js";
 
 const IDLE_STOP = 15 * 60000; // an idle agent is ended after this long; its next message resumes the chat
 const FILES = { soul: "SOUL.md", memory: "MEMORY.md" };
@@ -250,6 +251,7 @@ export default class Bots extends View {
   // Every two seconds: tells the owner when a bot starts needing them, and sees each chat's turn end.
   watchBots(cx) {
     const busy = (s) => s === "working" || s === "starting" || s === "blocked";
+    drainQueues(this, this.bots, cx);
     for (const b of this.bots) {
       for (const c of S.allChats(b)) {
         const key = `${b.slug}/${c.id}`, now = S.statusOf(b, c.id), before = this.wasChat[key];
@@ -629,11 +631,7 @@ export default class Bots extends View {
     this.editor = TextareaState.new({ placeholder: "", value: "" });
     this.editor.set_auto_grow(14, 60);
     this.editor.on("change", (_e, cx) => cx.notify());
-    this.msg = TextareaState.new({ placeholder: "Ask anything; drop or paste files and images", value: "" });
-    this.msg.on("paste_other", (_e, cx) => this.pasteImage(cx));
-    this.msg.set_auto_grow(1, 10);
-    this.msg.on("submit", (e, cx) => { if (!e?.shift) this.sendMsg(cx); });
-    this.msg.on("change", (_e, cx) => cx.notify());
+    initComposer(this, cx);
     this.chatQuery = InputState.new({ placeholder: "Search chats and workers", value: "" });
     this.chatQuery.on("change", (_e, cx) => C.onQuery(this, cx));
     this.reply = TextareaState.new({ placeholder: "Reply, or add a comment…", value: "" });
@@ -831,6 +829,7 @@ export default class Bots extends View {
         cx.notify();
       }
     } else this.goneAt = null;
+    tickComposer(this, b, cx);
     if (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt) this.loadChat(cx);
   }
 
@@ -897,6 +896,7 @@ export default class Bots extends View {
   }
 
   pick(slug, cx, chat, side, more = {}) {
+    const was = draftKey(this);
     const same = slug === this.sel && !this.room;
     this.room = null; this.group = null;
     if (shared("bots.room")) setShared("bots.room", null);
@@ -909,6 +909,7 @@ export default class Bots extends View {
     if (this.sel && moved) C.markSeen(this.sel, this.chat); // what the chat just left said is not news
     C.showing(slug, next); C.markSeen(slug, next);
     this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null; this.more = false;
+    swapDraft(this, was, cx);
     if (moved) { this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; }
     if (!same) { this.item = null; this.side = "home"; this.asks = {}; this.perms = {}; this.firstSeen = {}; }
     if (side) { this.side = side; if (more.item == null) this.item = null; }
@@ -940,8 +941,10 @@ export default class Bots extends View {
 
   selectChat(id, cx) {
     if (id === this.chat) return;
+    const was = draftKey(this);
     if (this.sel) { C.markSeen(this.sel, this.chat); C.showing(this.sel, id); C.markSeen(this.sel, id); }
     this.chat = id; this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; this.note = null; this.toBottom = true;
+    swapDraft(this, was, cx);
     this.loadChat(cx);
     this.msg.focus();
     cx.notify();
@@ -1031,26 +1034,8 @@ export default class Bots extends View {
     });
   }
 
-  sendMsg(cx) {
-    const b = this.bot;
-    const text = this.msg.value().trim();
-    if (!b || !text) return;
-    const chat = this.chat;
-    const entry = { text, base: this.items.filter((i) => i.kind === "user").length, at: Date.now() };
-    this.pending.push(entry);
-    this.msg.set_value("");
-    this.note = null; this.toBottom = true; this.menu = null;
-    cx.spawn(async (cx) => {
-      try { await S.send(b, text, chat, { owner: true }); }
-      catch (e) {
-        this.pending = this.pending.filter((p) => p !== entry);
-        this.msg.set_value(text);
-        this.note = `Couldn't send: ${e?.message ?? e}`;
-      }
-      cx.notify();
-    });
-    cx.notify();
-  }
+  // The message box's Send path (composer.js): sends, queues or steers.
+  sendMsg(cx, alternate) { submit(this, cx, alternate); }
 
   // The owner's words on the open item: an answer to the question it shows, else a comment.
   // With several questions, answers are held until the last one and sent as one comment.
@@ -1156,23 +1141,8 @@ export default class Bots extends View {
     this.narrowPanel = false; this.chat = S.HOME;
     this.msg.set_value("Set up an automation that "); this.msg.focus();
   }
-  // An image on the clipboard, pasted into the message box: saved in the bot's folder and named in the message.
-  pasteImage(cx) {
-    const b = this.bot;
-    if (!b) return;
-    cx.spawn(async (cx) => {
-      try {
-        const file = await clipboardImage();
-        if (!file) return;
-        await exec("mkdir", ["-p", `${b.home}/uploads`]);
-        const to = `${b.home}/uploads/image-${Date.now()}.png`;
-        await exec("mv", [file, to]);
-        const had = this.msg.value();
-        this.msg.set_value(`${had}${had && !had.endsWith("\n") ? "\n" : ""}[Image: ${to}]\n`);
-      } catch (e) { this.note = `Couldn't paste the image: ${e?.message ?? e}`; }
-      cx.notify();
-    });
-  }
+  // An image (or files) on the clipboard, pasted into the message box: it becomes a pill (composer.js).
+  pasteImage(cx) { pasteClipboard(this, cx); }
   // A new bot whose first message never got an answer is greeted again.
   retryKickoff(b, cx) {
     this.act(cx, async () => {
