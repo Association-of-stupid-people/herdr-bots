@@ -13,7 +13,8 @@
 // The prompts and limits follow Orca's (stablyai/orca, MIT): worker-dispatch-preamble.ts,
 // bot-look-around-*.ts, bot-memory-tidy-up*.ts, bot-memory-journal.ts.
 
-import { exec, home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
+import { exec } from "./win.js";
+import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf,
   isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, HOME, STATUS_NAMES } from "./store.js";
 import { uuid, identity, MEMORY_CAP } from "./bot.js";

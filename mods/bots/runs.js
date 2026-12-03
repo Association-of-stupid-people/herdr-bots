@@ -15,7 +15,8 @@
 // seen by the bot or not), run-history.jsonl (every run, miss and skip), schedule.json (when each
 // schedule was last looked at).
 
-import { exec, readTextFile, writeTextFile, terminals } from "herdr";
+import { exec } from "./win.js";
+import { readTextFile, writeTextFile, terminals } from "herdr";
 import { put, send, start, stateDir, readJsonDir, claim, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, limitOf, isoNow, HOME } from "./store.js";
 import { uuid, identity, quiet } from "./bot.js";
 import { parse, latestDue } from "./cron.js";

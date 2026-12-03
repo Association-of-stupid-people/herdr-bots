@@ -14,8 +14,8 @@
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
-import { exec, home, appHome, theme, panes, spaces, focused, run, readTextFile, watchFolder, checking, nextCommand, props, shared, setShared,
-  knownAgents, layout, terminals, openOverlay, closeOverlay, notify, pickFolder } from "herdr";
+import { exec } from "./win.js";
+import { home, appHome, theme, panes, spaces, focused, run, readTextFile, watchFolder, checking, nextCommand, props, shared, setShared, knownAgents, layout, terminals, openOverlay, closeOverlay, notify, pickFolder } from "herdr";
 import { root, slugify, soulStarter, MEMORY_STARTER, kickoff, templateSoul } from "./bot.js";
 import * as S from "./store.js";
 import * as W from "./work.js";

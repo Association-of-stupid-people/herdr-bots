@@ -8,7 +8,8 @@
 //                          by: "chat" (a turn of the bot) | "kept" (a line it took out, put back) | "owner"
 //                              | "forget" (the bot, asked by its owner) | "undo" | "tidy"
 
-import { exec, readTextFile, writeTextFile } from "herdr";
+import { exec } from "./win.js";
+import { readTextFile, writeTextFile } from "herdr";
 import { put, stateDir } from "./store.js";
 import { uuid, MEMORY_CAP } from "./bot.js";
 

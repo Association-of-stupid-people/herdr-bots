@@ -4,7 +4,8 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, Textarea, TextView } from "gpui-base";
-import { exec, shared } from "herdr";
+import { exec } from "./win.js";
+import { shared } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";

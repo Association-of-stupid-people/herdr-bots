@@ -4,7 +4,8 @@
 
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Input, Textarea, TextView } from "gpui-base";
-import { exec, home, panes, spaces, focused, run, shared, layout, window, settings } from "herdr";
+import { exec } from "./win.js";
+import { home, panes, spaces, focused, run, shared, layout, window, settings } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";

@@ -10,7 +10,8 @@
 //
 // State, outside the bot's home: ctx-<chat>.json.
 
-import { exec, readTextFile } from "herdr";
+import { exec } from "./win.js";
+import { readTextFile } from "herdr";
 import { put, stateDir, addRider, driverOf, chatsOf, listItems, claudeTranscript, sessionFile, readJsonDir, statusOf, HOME, STATUS_NAMES } from "./store.js";
 import { rulesText } from "./bot.js";
 import { change } from "./memory.js";

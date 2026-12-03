@@ -5,7 +5,8 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { exec, home, props, run, shared, setShared, closeOverlay, checking, knownAgents, spaces, panes, terminals, pickFolder, notify } from "herdr";
+import { exec } from "./win.js";
+import { home, props, run, shared, setShared, closeOverlay, checking, knownAgents, spaces, panes, terminals, pickFolder, notify } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as M from "./memory.js";

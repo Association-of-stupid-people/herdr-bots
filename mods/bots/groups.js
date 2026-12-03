@@ -12,7 +12,8 @@
 // else to whoever the room's reply mode names: one bot, all of them, or nobody. All addressed bots
 // run at once. A bot that writes @Name in its reply asks that member to take a turn under the same post.
 
-import { exec, home, readTextFile, writeTextFile } from "herdr";
+import { exec } from "./win.js";
+import { home, readTextFile, writeTextFile } from "herdr";
 import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, claudeTranscript, driverOf, readJsonDir } from "./store.js";
 import { uuid } from "./bot.js";
 

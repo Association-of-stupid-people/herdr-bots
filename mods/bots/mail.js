@@ -9,7 +9,8 @@
 //
 // State, outside the bot's home: mail-queue.jsonl (held mail), requests.json (questions it has not answered yet).
 
-import { exec, readTextFile, writeTextFile, shared } from "herdr";
+import { exec } from "./win.js";
+import { readTextFile, writeTextFile, shared } from "herdr";
 import { put, send, stateDir, readJsonDir, claim, statusOf, term, addChat, claudeTranscript, chatsOf, driverOf, HOME, setMailer } from "./store.js";
 
 const queuePath = (b) => `${stateDir(b)}/mail-queue.jsonl`;

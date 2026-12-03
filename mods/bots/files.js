@@ -3,7 +3,8 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, Textarea, TextView } from "gpui-base";
-import { exec, home, shared, setShared } from "herdr";
+import { exec } from "./win.js";
+import { home, shared, setShared } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as M from "./memory.js";

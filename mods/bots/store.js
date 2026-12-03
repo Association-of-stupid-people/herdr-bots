@@ -16,7 +16,8 @@
 // A bot has one Home Chat (bot.json `session`) and any number of side chats
 // (`chats`: [{ id, title, session }]); every function here takes the chat's id.
 
-import { exec, home, readTextFile, writeTextFile, terminals } from "herdr";
+import { exec } from "./win.js";
+import { home, readTextFile, writeTextFile, terminals } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 
 /** Replaces a file whatever it holds now (writeTextFile wants the text it replaces). */

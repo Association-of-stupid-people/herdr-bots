@@ -1,7 +1,8 @@
 // Making bots: from the New bot dialog, a template, another bot's proposal, a package another
 // Herdr made, or what a bot in another app wrote out for the move. Also a bot's own picture.
 
-import { exec, home, appHome, readTextFile } from "herdr";
+import { exec } from "./win.js";
+import { home, appHome, readTextFile } from "herdr";
 import { put, saveMeta, isoNow } from "./store.js";
 import { root, slugify, soulStarter, MEMORY_STARTER } from "./bot.js";
 

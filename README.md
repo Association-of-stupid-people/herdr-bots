@@ -35,7 +35,8 @@ The bot in these pictures ("Scout") is a made-up demo bot.
 
 ## Requirements
 
-- macOS with the Herdr desktop app (`herdr-app`) and herdr-core (`hc`), both from Herdr. Start Herdr once so `~/.config/herdr-app` exists.
+- macOS or Windows with the Herdr desktop app (`herdr-app`) and herdr-core (`hc`), both from Herdr. Start Herdr once so `~/.config/herdr-app` exists.
+- On Windows: [Git for Windows](https://git-scm.com/download/win). The mod runs its Unix tools (`sh`, `cp`, `tail`, ...) from Git's `usrin` by full path (see `mods/bots/win.js`), so nothing has to be added to `PATH`. Run `install.sh` from Git Bash. Picking or pasting a bot picture uses macOS tools and is not available on Windows yet.
 - [Claude Code](https://claude.com/claude-code) (`claude`) on your `PATH`, signed in. Bots run on it by default.
 - Optional: OpenCode or oh-my-pi (`omp`) for bots on those agents; `gh` for pull-request state on workers.
 
@@ -102,7 +103,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 
 **Herdr Bots** thêm "Bots" của Orca vào Herdr: mỗi bot là một agent (Claude Code, OpenCode, ...) chạy nền, có *soul* (tính cách), *memory* (trí nhớ), bảng việc và lịch chạy.
 
-**Yêu cầu:** macOS, app Herdr (đã mở ít nhất một lần để có `~/.config/herdr-app`), Claude Code (`claude`) đã đăng nhập và nằm trong `PATH`.
+**Yêu cầu:** macOS hoặc Windows (Windows cần Git for Windows, chạy `install.sh` trong Git Bash), app Herdr (đã mở ít nhất một lần để có `~/.config/herdr-app`), Claude Code (`claude`) đã đăng nhập và nằm trong `PATH`.
 
 **Cài:**
 
