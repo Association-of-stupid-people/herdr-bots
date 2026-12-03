@@ -686,7 +686,12 @@ export async function listItems(b, live = new Set()) {
       asks: status === "needs_you" ? asks : [], ask: status === "needs_you" ? asks[0] ?? null : null,
       snoozed, stale, chat: data.chat ? String(data.chat) : HOME,
       links: Array.isArray(data.links) ? data.links.map(String).slice(0, ITEM_LIMITS.links) : [],
-      activity: Array.isArray(data.activity) ? data.activity.filter((a) => a && a.text).map((a) => ({ at: a.at ? String(a.at) : "", text: String(a.text), by: ["bot", "owner", "herdr"].includes(a.by) ? a.by : "" })) : [],
+      created: Date.parse(String(data.created_at ?? data.created ?? data.createdAt ?? "")) || 0,
+      // An entry: who, when, what; for the owner's own also what it answered (answers, total, reply_to) and carried (images, files).
+      activity: Array.isArray(data.activity) ? data.activity.filter((a) => a && a.text).map((a) => ({ at: a.at ? String(a.at) : "", text: String(a.text), by: ["bot", "owner", "herdr"].includes(a.by) ? a.by : "",
+        ...(a.kind ? { kind: String(a.kind), data: a.data && typeof a.data === "object" ? a.data : {} } : {}),
+        ...(Array.isArray(a.answers) ? { answers: a.answers.map((x) => ({ question: String(x.question ?? ""), answer: String(x.answer ?? "") })), total: Number(a.total) || a.answers.length } : {}),
+        ...(a.reply_to ? { reply_to: String(a.reply_to) } : {}), ...(Array.isArray(a.images) ? { images: a.images.map(String) } : {}), ...(Array.isArray(a.files) ? { files: a.files.map(String) } : {}) })) : [],
     };
   }).sort((x, y) => y.n - x.n);
 }
@@ -742,7 +747,7 @@ export async function answerItem(b, item, answers) {
     d.ask = rest.length ? rest : null;
     if (!rest.length) d.status = "working"; // nothing left to decide
     d.snoozed_until = null;
-    note(d, { by: "owner", text: lines });
+    note(d, { by: "owner", text: lines, answers, total: item.asks.length });
   });
   await tell(b, `[Herdr item #${item.n} answered] ${lines}\n\n${left
     ? `Your owner answered ${answers.length === 1 ? "one of your questions" : "some of your questions"} on item ${item.n} "${item.title}"; the rest still wait on them, so the item stays Needs you.`
@@ -750,14 +755,14 @@ export async function answerItem(b, item, answers) {
 }
 
 /** The owner's comment on an item: recorded on it, then sent to the bot. A reply to a Needs you item moves it to In progress; any comment ends a snooze. */
-export async function commentItem(b, item, text) {
+export async function commentItem(b, item, text, extra = {}) {
   const replied = item.status === "needs_you";
   await patchItem(b, item, (d) => {
-    note(d, { by: "owner", text });
+    note(d, { by: "owner", text, ...(extra.images?.length ? { images: extra.images } : {}), ...(extra.files?.length ? { files: extra.files } : {}), ...(extra.reply_to ? { reply_to: extra.reply_to } : {}) });
     if (replied) { d.status = "working"; d.ask = null; }
     if (d.snoozed_until) { d.snoozed_until = null; note(d, { by: "herdr", text: "Back from snooze early" }); }
   });
-  await tell(b, `[Herdr item #${item.n} comment] ${text}${replied
+  await tell(b, `[Herdr item #${item.n} comment] ${text}${extra.skills?.length ? `\n\nUse these skills for it: ${extra.skills.join(", ")}.` : ""}${replied
     ? `\n\nYour owner replied to your question on item ${item.n} "${item.title}", so the item moved to In progress. If their reply doesn't answer it, set it to Needs you again with only what's left.` : ""}\n${CHECK([item.n])}`, item.chat);
 }
 

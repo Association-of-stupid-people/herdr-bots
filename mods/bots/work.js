@@ -58,8 +58,8 @@ export async function writeProjects(bots, list) {
 /** The bot's workers, newest first: what it asked for and where each stands. */
 export async function listWorkers(b) {
   const found = await readJsonDir(`${b.home}/workers`);
-  return found.map(({ file, raw, data }) => ({
-    file, raw, n: Number(data.n) || Number(file.replace(/\D+/g, "")) || 0,
+  return found.map(({ file, raw, data, mtime }) => ({
+    file, raw, mtime, n: Number(data.n) || Number(file.replace(/\D+/g, "")) || 0,
     title: String(data.title ?? "").trim() || String(data.spec ?? "").split("\n")[0].slice(0, 60) || "Worker",
     project: String(data.project ?? ""), spec: String(data.spec ?? ""), item: Number(data.item) || null,
     status: String(data.status ?? "requested"), folder: data.folder ? String(data.folder) : "", branch: data.branch ? String(data.branch) : "",
@@ -170,9 +170,7 @@ async function hintFor(b, w, kind) {
 
 // The pull request of a worker's branch, as one line: "PR #12: CI green, approved". Needs `gh`; null without one.
 async function prOf(folder, branch) {
-  const gh = await resolve("gh");
-  if (!gh.startsWith("/")) return null;
-  const r = await exec(gh, ["pr", "view", branch, "--json", "number,state,isDraft,url,reviewDecision,statusCheckRollup"], { cwd: folder, timeout: 20000 });
+  const r = await exec(await resolve("gh"), ["pr", "view", branch, "--json", "number,state,isDraft,url,reviewDecision,statusCheckRollup"], { cwd: folder, timeout: 20000 });
   if (r.code !== 0) return null;
   const d = JSON.parse(r.stdout);
   const checks = Array.isArray(d.statusCheckRollup) ? d.statusCheckRollup : [];
