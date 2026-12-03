@@ -11,7 +11,12 @@
 //             with `opencode session export`. Its models are whatever
 //             `opencode models` lists (the providers the person connected).
 //   others    any other installed agent Herdr can start: it runs in such a
-//             terminal with AGENTS.md as its brief, and its chat is its screen.
+//             terminal with AGENTS.md as its brief. Its chat is read from its own
+//             session file where Orca reads one (readers/: Codex, Grok, oh-my-pi,
+//             OpenClaude; OpenCode 2 and ZCode from their SQLite databases when the
+//             sqlite3 program is installed), else it is its screen. The file it found
+//             is kept on the chat (`file`, with `session`; `launched` until then), and
+//             the agent resumes it when the chat's terminal is started again.
 //
 // A bot has one Home Chat (bot.json `session`) and any number of side chats
 // (`chats`: [{ id, title, session }]); every function here takes the chat's id.
@@ -20,6 +25,13 @@ import { exec, IS_WINDOWS } from "./win.js";
 import { home, readTextFile, writeTextFile, terminals, shared } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 import { inputProblem, originOf, freeName, parseOne } from "./toolparse.js";
+import { CONTEXT, limitOf, contextTokens, resolveImages } from "./readers/common.js";
+import { readClaude, claudeLines, readClaudeSubagent } from "./readers/claude.js";
+import { readCodex } from "./readers/codex.js";
+import { readGrok } from "./readers/grok.js";
+import { readOmp } from "./readers/omp.js";
+import { readOpencode, parseOpencode } from "./readers/opencode.js";
+import { FINDABLE, findSession, resumeArgs, inDatabase, readDbSession } from "./readers/find.js";
 
 /** Replaces a file whatever it holds now (writeTextFile wants the text it replaces). */
 export async function put(path, text) {
@@ -51,8 +63,15 @@ export function registerAgents(list) {
 }
 export const agentName = (key) => AGENTS[key]?.name ?? others.get(key)?.name ?? key;
 export const agentOf = (b) => (AGENTS[b.agent] || others.has(b.agent) ? b.agent : "claude");
-/** How the mod drives the bot's agent: "claude", "opencode" or "screen" (any other). */
+// The agents whose chats read as OpenCode's (Orca maps OpenCode 2 and ZCode to its OpenCode transcript).
+const OPENCODES = new Set(["opencode", "opencode2", "zcode"]);
+/** How the mod drives the bot's agent: "claude", "opencode" (one run per message) or "screen" (any other). */
 export const driverOf = (b) => (AGENTS[agentOf(b)] ? agentOf(b) : "screen");
+/**
+ * Whose session file the chat is read from (Orca resolveNativeChatTranscriptAgent): "claude"
+ * (Claude Code, OpenClaude), "codex", "grok", "omp", "opencode" (also OpenCode 2, ZCode), or null (its screen).
+ */
+export const readerOf = (b) => { const a = agentOf(b); return a === "claude" || a === "openclaude" ? "claude" : OPENCODES.has(a) ? "opencode" : ["codex", "grok", "omp"].includes(a) ? a : null; };
 
 /** How much a bot may do without asking, as Orca names the modes; the last entry is Claude Code's --permission-mode. */
 export const PERMISSIONS = [
@@ -136,16 +155,25 @@ export async function saveMeta(b, patch) {
 }
 
 /** The bot's chats: its Home Chat first, then its side chats. */
-export const chatsOf = (b) => [{ id: HOME, title: "Home Chat", session: b.session ?? null }, ...(Array.isArray(b.chats) ? b.chats : [])];
+export const chatsOf = (b) => [{ ...(b.homeChat ?? {}), id: HOME, title: "Home Chat", session: b.session ?? null }, ...(Array.isArray(b.chats) ? b.chats : [])];
 /** The bot's conversations in group rooms (groups.js): [{ id: "g-<group>", title, session, room: true }]. They are not listed among its chats. */
 export const roomsOf = (b) => (Array.isArray(b.rooms) ? b.rooms : []).map((r) => ({ ...r, room: true }));
 /** Every conversation of the bot: its chats, then its group rooms. */
 export const allChats = (b) => [...chatsOf(b), ...roomsOf(b)];
 const chatOf = (b, chat) => allChats(b).find((c) => c.id === chat) ?? chatsOf(b)[0];
+// A chat's agent session; a new one drops what was found for the old (its session file, when its agent was started).
 async function saveSession(b, chat, session, more = {}) {
-  if (chat === HOME) await saveMeta(b, { session, ...more });
-  else if (String(chat).startsWith("g-")) await saveMeta(b, { rooms: (b.rooms ?? []).map((c) => (c.id === chat ? { ...c, session } : c)), ...more });
-  else await saveMeta(b, { chats: (b.chats ?? []).map((c) => (c.id === chat ? { ...c, session } : c)), ...more });
+  const same = chatOf(b, chat).session === session;
+  const set = (c) => (same ? { ...c, session } : { ...c, session, file: null, launched: null });
+  if (chat === HOME) await saveMeta(b, { session, ...(same ? {} : { homeChat: { ...(b.homeChat ?? {}), file: null, launched: null } }), ...more });
+  else if (String(chat).startsWith("g-")) await saveMeta(b, { rooms: (b.rooms ?? []).map((c) => (c.id === chat ? set(c) : c)), ...more });
+  else await saveMeta(b, { chats: (b.chats ?? []).map((c) => (c.id === chat ? set(c) : c)), ...more });
+}
+// Changes fields of one chat's record (Home's extra fields live in bot.json `homeChat`).
+async function patchChat(b, chat, patch) {
+  if (chat === HOME) await saveMeta(b, { homeChat: { ...(b.homeChat ?? {}), ...patch } });
+  else if (String(chat).startsWith("g-")) await saveMeta(b, { rooms: (b.rooms ?? []).map((c) => (c.id === chat ? { ...c, ...patch } : c)) });
+  else await saveMeta(b, { chats: (b.chats ?? []).map((c) => (c.id === chat ? { ...c, ...patch } : c)) });
 }
 /** Gives the bot a conversation for a group room (a new one, when it has none), and takes it away again. */
 export async function joinRoom(b, id, title) {
@@ -483,11 +511,13 @@ async function runOpencode(b, chat, text) {
 }
 
 // Any other agent: started as Herdr starts it, with AGENTS.md as its brief; the message is typed once it is up.
+// One whose session file was found before resumes it; else the time it started is kept, to find its file by.
 async function launchScreen(b, chat, text) {
   await brief(b);
-  const run = others.get(agentOf(b))?.run ?? [agentOf(b)];
-  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve(run[0]), ...run.slice(1), ...(await toolArgs(b))]);
-  await saveSession(b, chat, chatOf(b, chat).session ?? uuid(), { first: false });
+  const run = others.get(agentOf(b))?.run ?? [agentOf(b)], c = chatOf(b, chat);
+  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve(run[0]), ...run.slice(1), ...resumeArgs(agentOf(b), c), ...(await toolArgs(b))]);
+  await saveSession(b, chat, c.session ?? uuid(), { first: false });
+  if (!c.file) await patchChat(b, chat, { launched: Date.now() });
   for (let i = 0; i < 20 && !term(b, chat); i++) await exec("sleep", ["0.3"]);
   await exec("sleep", ["2.5"]);
   const t = term(b, chat);
@@ -507,7 +537,6 @@ const riders = [];
  * `<herdr_context>` block the chat view never shows.
  */
 export const addRider = (fn) => { riders.push(fn); };
-export const CONTEXT = /^<herdr_context>\n([\s\S]*?)\n<\/herdr_context>\n?/;
 
 /**
  * Sends a message to one of the bot's chats, starting its agent when it isn't running. It carries
@@ -720,165 +749,117 @@ export async function removeBot(b) {
 
 // ---- conversations ----
 
-const base = (p) => String(p ?? "").replace(/\/+$/, "").split("/").pop();
-const clip = (s, n) => { s = String(s ?? "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
-
-// One line for a tool call, as a person would say it. Claude's tool names are
-// capitalized and OpenCode's are not; their inputs name files differently.
-function step(name, input) {
-  const i = input ?? {};
-  const file = base(i.file_path ?? i.filePath ?? i.path);
-  const tool = String(name ?? "").toLowerCase();
-  if (tool === "edit" || tool === "multiedit" || tool === "patch") return `Edited ${file}`;
-  if (tool === "write") return `Wrote ${file}`;
-  if (tool === "read") return `Read ${file}`;
-  if (tool === "bash") return `Ran ${clip(i.description || i.command, 90)}`;
-  if (tool === "grep" || tool === "glob") return `Searched for ${clip(i.pattern, 60)}`;
-  if (tool === "webfetch") return `Fetched ${clip(i.url, 70)}`;
-  if (tool === "websearch") return `Searched the web for ${clip(i.query, 60)}`;
-  if (tool === "agent" || tool === "task") return `Started a helper: ${clip(i.description, 70)}`;
-  return String(name ?? "Used a tool");
-}
-
-// What a message from the owner's side is: their words, a schedule firing, an answer on an
-// item, a worker reporting, another bot writing.
-function fromOwner(id, raw, at) {
-  // A long message typed into Claude Code arrives as pasted content; one from another terminal, in an <hc> tag.
-  let text = String(raw ?? "").replace(/^\s*<hc[^>]*>([\s\S]*)<\/hc>\s*$/, "$1")
-    .replace(/^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/, "$2").trim()
-    .replace(/^\[Herdr time: [^\]]*\]\s*/, "");
-  // What rode along (store.js `addRider`) is not the message; its marks become a caption.
-  const rode = CONTEXT.exec(text);
-  const marks = rode ? [...rode[1].matchAll(/^\[Herdr mark: ([^\]]*)\]$/gm)].map((m) => m[1]) : [];
-  if (rode) text = text.slice(rode[0].length).trim();
-  if (!text || text.startsWith("<")) return null; // tool results, command output
-  const items = text.match(/^\[Herdr items: (\w+) ([\d,]+)(?: to ([\w ]+))?\]\s*([\s\S]*)$/);
-  if (items) return { id, kind: "owner-items", verb: items[1], ns: items[2].split(",").map(Number), to: items[3] ?? "", at };
-  const result = text.match(/^\[Herdr result: ([^\]]*)\]\s*([\s\S]*)$/);
-  if (result) return { id, kind: "sched", text: result[1], body: result[2], result: true, at };
-  if (text.startsWith("[Herdr group ")) return { id, kind: "note", text: "Asked in a group", at };
-  if (text.startsWith("[Herdr limit]")) return { id, kind: "note", text: "Continued after its usage limit reset", at };
-  if (text.startsWith("[Herdr handed over]")) return { id, kind: "note", text: `Handed over: ${clip(text.replace(/^\[Herdr handed over\]\s*/, "").split("\n")[0], 80)}`, at };
-  const sched = text.match(/^\[Herdr schedule: ([^\]]*)\]\s*([\s\S]*)$/);
-  const answer = text.match(/^\[Herdr item #(\d+) (answered|comment)\]\s*([\s\S]*)$/);
-  const mail = text.match(/^\[Herdr from ([^\]·]*?)(?: · (\w+))?\]\s*([\s\S]*)$/);
-  const worker = text.match(/^\[Herdr worker #(\d+) (\w+)\]\s*([\s\S]*)$/);
-  if (sched) return { id, kind: "sched", text: sched[1], body: sched[2], at };
-  if (answer) return { id, kind: "user", text: answer[3].split("\n\n")[0], tag: `#${answer[1]}`, at }; // the owner's words, without what Herdr adds for the bot
-  if (worker) return { id, kind: "worker", n: Number(worker[1]), type: worker[2], text: worker[3], at };
-  if (mail) return { id, kind: "mail", from: mail[1].trim(), type: mail[2] ?? "", text: mail[3].replace(/\n\n\(The final message of this turn is mailed back[^)]*\)\s*$/, ""), at };
-  if (text.startsWith(KICKOFF)) return { id, kind: "note", text: "Bot created", at };
-  if (text.startsWith("[Request interrupted")) return { id, kind: "note", text: "Interrupted", at };
-  return { id, kind: "user", text, at, marks };
-}
-
-// What a write to an item's file did, from the words written: "added" | "asked" | "done" | "canceled" | "commented" | "linked" | "updated".
-function itemVerb(name, input) {
-  const wrote = name === "Write" ? String(input?.content ?? "") : name === "Edit" ? String(input?.new_string ?? "") : (input?.edits ?? []).map((e) => e.new_string).join("\n");
-  const status = /"status"\s*:\s*"([a-z_-]+)"/.exec(wrote)?.[1]?.replace("-", "_");
-  if (name === "Write") return status === "needs_you" ? "added-asked" : "added";
-  if (status === "done" || status === "canceled") return status;
-  if (status === "needs_you") return "asked";
-  if (/"by"\s*:\s*"bot"/.test(wrote)) return "commented";
-  if (/"links"\s*:/.test(wrote) && !/"status"/.test(wrote)) return "linked";
-  return status ? `moved:${status}` : "updated";
-}
-
-/**
- * Claude Code's own line when a plan's usage limit stops a turn, as Orca reads it:
- * { reset: ms | null, window: "session" | "weekly" | "" }, or null for any other text.
- */
-export function limitOf(text) {
-  const t = String(text ?? "").trim();
-  const old = /^Claude AI usage limit reached\|(\d{9,11})\s*$/.exec(t);
-  if (old) return { reset: Number(old[1]) * 1000, window: "" };
-  const hit = /^You(?:'|’)ve hit your ((?:[\w-]+ )*)limit\b/.exec(t);
-  const pooled = /all available accounts have exhausted a shared session or weekly usage limit/i.test(t);
-  if (!hit && !pooled) return null;
-  const window = /week/i.test(hit?.[1] ?? "") ? "weekly" : /session|5-hour/i.test(hit?.[1] ?? "") ? "session" : "";
-  const iso = /earliest reset at (\S+)/.exec(t);
-  if (iso && Number.isFinite(Date.parse(iso[1]))) return { reset: Date.parse(iso[1]), window };
-  const at = /resets (?:(\w{3}) (\d{1,2}),? (?:(\d{4}),? )?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i.exec(t);
-  if (!at) return { reset: null, window };
-  const d = new Date();
-  if (at[1]) { const m = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].indexOf(at[1].toLowerCase()); if (m >= 0) d.setMonth(m, Number(at[2])); if (at[3]) d.setFullYear(Number(at[3])); }
-  d.setHours((Number(at[4]) % 12) + (at[6].toLowerCase() === "pm" ? 12 : 0), Number(at[5] ?? 0), 0, 0);
-  if (!at[1] && d.getTime() < Date.now() - 60000) d.setDate(d.getDate() + 1); // "resets 3am", said in the evening
-  return { reset: d.getTime(), window };
-}
+export { CONTEXT, limitOf };
 
 /** A Claude session's conversation (see `transcript`). `last`: only its final lines. */
 export async function claudeTranscript(session, last = 400) {
-  const path = await sessionFile(session);
-  if (!path) return [];
-  // Claude's file also holds whole API requests (hundreds of KB a turn): keep only the turns.
-  const r = await exec("sh", ["-c", `grep -v '"type":"api-request' "$1" | grep -E '"type":"(user|assistant)"' | tail -n ${Number(last) || 400}`, "sh", path]);
-  const items = [];
-  for (const line of r.stdout.split("\n")) {
-    let d;
-    try { d = JSON.parse(line); } catch { continue; }
-    const m = d.message;
-    if (!m || d.isSidechain || d.isMeta) continue;
-    const at = Date.parse(d.timestamp) || 0;
-    if (d.type === "user") {
-      const text = typeof m.content === "string" ? m.content
-        : (m.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
-      const item = fromOwner(d.uuid, text, at);
-      if (item) items.push(item);
-    } else if (d.type === "assistant") {
-      (m.content ?? []).forEach((c, n) => {
-        // A reply that is only NO_REPLY tells nobody; nor does what Claude Code says by itself when a stopped chat resumes.
-        const said = c.type === "text" && c.text.trim() !== "No response requested." ? quiet(c.text) : null;
-        const limit = said ? limitOf(said.text) : null;
-        if (limit) items.push({ id: `${d.uuid}-${n}`, kind: "limit", text: said.text.split("|")[0].trim(), reset: limit.reset, window: limit.window, at });
-        else if (said?.text.trim()) items.push({ id: `${d.uuid}-${n}`, kind: "text", text: said.text, at });
-        if (c.type === "tool_use") {
-          // A write to items/<n>.json is the bot changing its task board: shown as a note, not a step.
-          const item = String(c.input?.file_path ?? "").match(/\/items\/(\d+)\.json$/);
-          if (item && ["Write", "Edit", "MultiEdit"].includes(c.name)) items.push({ id: `${d.uuid}-${n}`, kind: "item", n: Number(item[1]), verb: itemVerb(c.name, c.input), text: c.name === "Write" ? "Added" : "Updated", at });
-          else items.push({ id: `${d.uuid}-${n}`, kind: "step", text: step(c.name, c.input), at });
-        }
-      });
-    }
-  }
-  return items;
+  return readClaude(await sessionFile(session), last);
 }
 
-async function opencodeTranscript(b, session) {
-  if (!String(session ?? "").startsWith("ses_")) return [];
-  const r = await exec(await resolve("opencode"), ["session", "export", session], { cwd: b.home });
-  const from = r.stdout.indexOf("{");
-  if (r.code !== 0 || from < 0) return []; // no session yet
-  const items = [];
-  for (const m of JSON.parse(r.stdout.slice(from)).messages ?? []) {
-    if (m.type === "user") {
-      const item = fromOwner(m.id, m.text, m.time?.created);
-      if (item) items.push(item);
-    } else if (m.type === "assistant") {
-      const parts = typeof m.content === "string" ? [{ type: "text", text: m.content }] : Array.isArray(m.content) ? m.content : [];
-      const at = m.time?.completed ?? m.time?.created ?? 0;
-      parts.forEach((c, n) => {
-        const said = c.type === "text" ? quiet(c.text) : null;
-        if (said?.text.trim()) items.push({ id: `${m.id}-${n}`, kind: "text", text: said.text, at });
-        if (c.type === "tool") items.push({ id: `${m.id}-${n}`, kind: "step", text: step(c.tool ?? c.name, c.input ?? c.state?.input), at });
-      });
-      if (m.error?.message) items.push({ id: `${m.id}-error`, kind: "error", text: m.error.message });
-    }
-  }
-  return items;
+const usages = new Map(); // "slug/chat" -> what its context holds, as last read (contextUsage)
+
+/** A model's context window in tokens, when known: Claude's is 200k unless its name ends in [1m] (Orca claude-context-usage.ts). */
+export function windowOf(model, reader) {
+  if (reader === "claude") return /\[1m\]$/i.test(String(model ?? "").trim()) ? 1000000 : 200000;
+  return null;
 }
 
 /**
- * A chat's conversation so far, oldest first:
- * { id, kind: "user" | "text" | "step" | "item" | "note" | "sched" | "mail" | "worker" | "error" | "screen", text, at }.
+ * What a chat's context holds, from its newest usage-bearing reply (Orca deriveNativeChatContextUsage):
+ * { used, window, percent, rows: [[name, tokens]], model } or null (nothing measured yet, or compacted since).
+ * The composer draws it with transcript.js `renderContextRing`.
  */
-export async function transcript(b, chat = HOME) {
-  const session = chatOf(b, chat).session;
-  const driver = driverOf(b);
-  if (driver === "opencode") return opencodeTranscript(b, session);
-  if (driver === "claude") return claudeTranscript(session);
-  const t = term(b, chat); // any other agent: its chat is what its terminal shows
-  return t ? [{ id: `screen-${t.address}`, kind: "screen", text: (await screenAt(t.address, 200)).trimEnd(), at: Date.now() }] : [];
+export function contextUsage(b, chat = HOME) {
+  return usages.get(`${b.slug}/${chat}`) ?? null;
+}
+function measure(b, chat, items) {
+  let found = null;
+  for (let k = items.length - 1; k >= 0; k--) {
+    const i = items[k];
+    if (i.kind === "compact") break;
+    if (i.usage) { found = i; break; }
+  }
+  const used = found ? contextTokens(found.usage) : 0;
+  // Replies don't name a [1m] model; the bot's model setting may, and a context past 200k can only be the larger window.
+  const named = windowOf(/\[1m\]/i.test(String(b.model ?? "")) ? b.model : found?.model, readerOf(b));
+  const window = found ? found.window ?? (named && used > named ? 1000000 : named) : null;
+  const u = found && used > 0 && window ? {
+    used, window, percent: Math.round((used / window) * 100), model: found.model ?? null,
+    rows: [["Cached", found.usage.cacheRead], ["New this turn", found.usage.input + found.usage.cacheWrite], ["Last reply", found.usage.output]].filter((r) => r[1] > 0),
+  } : null;
+  usages.set(`${b.slug}/${chat}`, u);
+}
+
+// A screen agent's session file, once its agent has written one in the bot's folder (kept on the chat).
+async function screenFile(b, chat) {
+  const c = chatOf(b, chat);
+  if (c.file) return c.file;
+  if (!FINDABLE.has(agentOf(b)) || !c.launched) return null;
+  // What other chats found already: their files (one database holds every session of a SQLite agent: its ids).
+  const taken = allChats(b).filter((x) => x.id !== chat && x.file).map((x) => (inDatabase(agentOf(b)) ? x.session : x.file));
+  const hit = await findSession(agentOf(b), b.home, c.launched, taken);
+  if (!hit) return null;
+  if (hit.session) await saveSession(b, chat, hit.session);
+  await patchChat(b, chat, { file: hit.file }); // after: a new session id clears the old one's file
+  return hit.file;
+}
+
+/** The session file a chat is read from (Claude's, or a screen agent's), or null. */
+export async function chatFile(b, chat = HOME) {
+  const reader = readerOf(b);
+  if (reader === "claude" && agentOf(b) === "claude") return sessionFile(chatOf(b, chat).session);
+  if (reader && reader !== "opencode") return screenFile(b, chat);
+  return null; // OpenCode's sessions are read whole: no pages
+}
+
+/**
+ * A chat's conversation so far, oldest first. `opts.last`: how many lines of its session file to read
+ * (the chat view pages back by raising it). Items keep the kinds callers know, with more fields:
+ *   user      { text, tag?, marks, images: [{ path, file? }], files: [{ kind, file, name }], uuid }
+ *   text      { text, usage?, model?, uuid }       what the bot said
+ *   thinking  { text, took }                       its reasoning (empty when the agent hides it)
+ *   step      a tool call: { text, name, input, category, file, command, output, error, exit, done,
+ *             diff?: { file, lines, added, removed }, tasks?: [{ text, status }], images, sub?, callId, uuid }
+ *   item      the bot changed one of its items: { n, verb, text }
+ *   limit     a usage limit stopped the turn: { text, reset, window }
+ *   compact   the agent compacted its context
+ *   notice    { tone: "fork", text }
+ *   note | sched | mail | worker | owner-items | error | screen (an agent without a reader: its screen)
+ * Any item may carry `turnTook` (the agent's own measure of the turn that ended there).
+ */
+export async function transcript(b, chat = HOME, opts = {}) {
+  const session = chatOf(b, chat).session, reader = readerOf(b), last = opts.last;
+  let items;
+  if (reader === "opencode" && agentOf(b) === "opencode") items = await readOpencode(await resolve("opencode"), b.home, session);
+  else if (reader === "opencode") {
+    const file = await screenFile(b, chat), data = file ? await readDbSession(file, chatOf(b, chat).session) : null;
+    items = data ? await parseOpencode(data) : null;
+  }
+  else if (reader === "claude" && agentOf(b) === "claude") items = await readClaude(await sessionFile(session), last ?? 400);
+  else if (reader) {
+    const file = await screenFile(b, chat);
+    items = !file ? null : reader === "codex" ? await readCodex(file, last ?? 600) : reader === "grok" ? await readGrok(file, last ?? 600)
+      : reader === "omp" ? await readOmp(file, last ?? 600) : await readClaude(file, last ?? 400);
+  }
+  if (!items) {
+    const t = term(b, chat); // no session file to read: its chat is what its terminal shows
+    return t ? [{ id: `screen-${t.address}`, kind: "screen", text: (await screenAt(t.address, 200)).trimEnd(), at: Date.now() }] : [];
+  }
+  await resolveImages(items);
+  measure(b, chat, items);
+  return items;
+}
+
+/** How many lines a chat's session file has, so the view knows whether earlier messages are left (0: unknown). */
+export async function transcriptLines(b, chat = HOME) {
+  const file = await chatFile(b, chat);
+  if (!file) return 0;
+  return readerOf(b) === "claude" ? claudeLines(file) : Number((await exec("sh", ["-c", 'wc -l < "$1"', "sh", file])).stdout.trim()) || 0;
+}
+
+/** A Task/Agent step's own conversation (Claude only): its subagent's file next to the session. */
+export async function subagentTranscript(b, chat, callId) {
+  return readerOf(b) === "claude" ? resolveImages(await readClaudeSubagent(await chatFile(b, chat), callId)) : [];
 }
 
 // ---- items: the bot's task board, items/<n>.json, written by the bot ----

@@ -48,6 +48,8 @@ import { loadTools } from "./toolsui.js";
 import { readSkills, loadSkills } from "./skillsui.js";
 import { soulLoaded } from "./soul.js";
 import { addFactNow, saveFactEdit, saveMemoryDrafts } from "./memui.js";
+import { initTranscript, resetTranscript, chatOpts, readExtras, afterLoad } from "./transcript.js";
+import { parsePrompt } from "./prompts.js";
 
 const IDLE_STOP = 15 * 60000; // an idle agent is ended after this long; its next message resumes the chat
 const FILES = { soul: "SOUL.md", memory: "MEMORY.md" };
@@ -216,10 +218,13 @@ export default class Bots extends View {
     const all = shared("bots.limit") ?? {}, l = all[b.slug];
     if (!l) return;
     if (l.reset == null || Date.now() < l.reset) return;
-    if (!l.continued && !b.paused) {
+    // Auto-continue (on unless turned off) goes on by itself; else the chat's limit dock offers Continue.
+    if (!l.continued && !b.paused && b.autoContinue !== false) {
       setShared("bots.limit", { ...all, [b.slug]: { ...l, continued: true } });
       await S.send(b, "[Herdr limit]\nContinue where you left off.", l.chat);
-    } else if (Date.now() > l.reset + 600000) { const { [b.slug]: _gone, ...rest } = all; setShared("bots.limit", rest); }
+      const agent = S.agentName(S.agentOf(b));
+      if (b.notify?.done !== false) notify({ title: `${agent} is back`, body: `${agent} has usage again.`, level: "success", action: { name: `bots.open-${b.slug}` } });
+    } else if (l.continued && Date.now() > l.reset + 600000) { const { [b.slug]: _gone, ...rest } = all; setShared("bots.limit", rest); }
   }
 
   // Look around or a tidy-up: a run of its own, once at a time per bot, whichever copy asks.
@@ -292,11 +297,11 @@ export default class Bots extends View {
         return;
       }
       try {
-        const items = S.driverOf(b) === "screen" ? [] : await S.transcript(b, c.id);
+        const items = S.driverOf(b) === "screen" && !S.readerOf(b) ? [] : await S.transcript(b, c.id);
         try { await C.autoTitle(b, c, items); } catch {}
         // What it said after the last thing it was told: nothing means a quiet turn.
         let from = -1;
-        for (let i = items.length - 1; i >= 0; i--) if (!["text", "step", "item", "limit", "error"].includes(items[i].kind)) { from = i; break; }
+        for (let i = items.length - 1; i >= 0; i--) if (!["text", "step", "item", "limit", "error", "thinking"].includes(items[i].kind)) { from = i; break; }
         const tail = items.slice(from + 1);
         const limit = tail.find((i) => i.kind === "limit"), said = [...tail].reverse().find((i) => i.kind === "text");
         const limits = shared("bots.limit") ?? {};
@@ -632,10 +637,12 @@ export default class Bots extends View {
     this.turns = {}; // turn id -> its steps are shown
     this.autos = []; this.records = []; this.workers = []; this.sugg = { looked: null, list: [] }; this.tidy = null;
     this.asks = {}; this.perms = {}; this.firstSeen = {}; // what its agents ask in their terminals, by terminal
+    this.prompts = {}; // terminal -> its prompt as prompts.js reads it (approval, question, terminal)
     this.disk = ""; // the shown file as last read or saved
     this.items = []; // the conversation, from the agent's own session
     this.pending = []; // sent, not yet in the session: { text, base, at }
     this.scroll = ScrollHandle.new();
+    this.tx = initTranscript(this); // the chat view's own state (transcript.js)
     this.pickN = 0;
     this.agents = ["claude"]; // the agents installed here that a bot can run on
     this.models = {}; // agent -> [[key, label]], asked of the agent when first shown
@@ -814,9 +821,10 @@ export default class Bots extends View {
       const s = S.statusAt(t), a = t.address;
       live.add(a);
       if (s !== "starting") { delete this.firstSeen[a]; if (this.asks[a]) { delete this.asks[a]; cx.notify(); } }
-      if (s !== "blocked" && this.perms[a]) { delete this.perms[a]; cx.notify(); }
+      if (s !== "blocked" && (this.perms[a] || this.prompts[a])) { delete this.perms[a]; delete this.prompts[a]; cx.notify(); }
       if (s !== "starting" && s !== "blocked") continue;
-      if (S.driverOf(b) !== "claude" || this.reading) continue;
+      // Any agent's prompt is read off its screen; only Claude Code's first-run question is known before it starts.
+      if (this.reading || (s === "starting" && S.driverOf(b) !== "claude")) continue;
       this.firstSeen[a] ??= Date.now();
       if (s === "starting" && Date.now() - this.firstSeen[a] < 1200) continue;
       this.reading = true;
@@ -824,7 +832,10 @@ export default class Bots extends View {
       cx.spawn(async (cx) => {
         try {
           const screen = await S.screenAt(a);
-          if (s === "blocked") { const asked = S.promptOf(screen); if (asked !== this.perms[a]) { this.perms[a] = asked; this.toBottom = true; cx.notify(); } }
+          if (s === "blocked") {
+            const asked = S.promptOf(screen), parsed = parsePrompt(screen, S.agentOf(b));
+            if (asked !== this.perms[a] || JSON.stringify(parsed) !== JSON.stringify(this.prompts[a] ?? null)) { this.perms[a] = asked; this.prompts[a] = parsed; cx.notify(); }
+          }
           else {
             // An agent that stays "starting" is asking something before it begins:
             // "trust": Claude Code's first-run question; "other": anything else.
@@ -837,6 +848,7 @@ export default class Bots extends View {
     }
     for (const a of Object.keys(this.asks)) if (!live.has(a)) delete this.asks[a];
     for (const a of Object.keys(this.perms)) if (!live.has(a)) delete this.perms[a];
+    for (const a of Object.keys(this.prompts)) if (!live.has(a)) delete this.prompts[a];
     const n = Object.keys(this.asks).length, was = shared("bots.ask");
     // Only the shown bot's terminals are read, so a mark left for another bot can't be kept current: it goes.
     if (n && (was?.slug !== b.slug || was?.n !== n)) setShared("bots.ask", { slug: b.slug, n });
@@ -957,8 +969,8 @@ export default class Bots extends View {
     C.showing(slug, next); C.markSeen(slug, next);
     this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null; this.more = false;
     swapDraft(this, was, cx);
-    if (moved) { this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; }
-    if (!same) { this.item = null; this.side = "home"; this.asks = {}; this.perms = {}; this.firstSeen = {}; }
+    if (moved) { this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; resetTranscript(this); }
+    if (!same) { this.item = null; this.side = "home"; this.asks = {}; this.perms = {}; this.prompts = {}; this.firstSeen = {}; }
     if (side) { this.side = side; if (more.item == null) this.item = null; }
     if (shared("bots.shown") !== slug) setShared("bots.shown", slug);
     setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [slug]: Date.now() });
@@ -994,6 +1006,7 @@ export default class Bots extends View {
     if (this.sel) { C.markSeen(this.sel, this.chat); C.showing(this.sel, id); C.markSeen(this.sel, id); }
     this.chat = id; this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; this.note = null; this.toBottom = true;
     swapDraft(this, was, cx);
+    resetTranscript(this);
     this.loadChat(cx);
     this.msg.focus();
     cx.notify();
@@ -1088,14 +1101,18 @@ export default class Bots extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const items = await S.transcript(b, chat);
+        const items = await S.transcript(b, chat, chatOpts(this, b));
+        const extras = await readExtras(b);
         const now = this.bot;
         if (!now || `${now.slug}/${this.chat}/${S.chatsOf(now).find((c) => c.id === this.chat)?.session}` !== key) return;
         const users = items.filter((i) => i.kind === "user");
         this.pending = this.pending.filter((p) => !users.slice(p.base).some((u) => u.text === p.text));
         const tail = (list) => `${list[list.length - 1]?.id}/${list[list.length - 1]?.text?.length ?? 0}`;
+        this.tx.extras = extras;
         if (items.length !== this.items.length || tail(items) !== tail(this.items)) {
-          this.toBottom = true;
+          // Follows the end only when the owner is there (transcript.js); earlier messages keep the reading position.
+          afterLoad(this, this.items, items, cx);
+          this.tx.lines = await S.transcriptLines(b, chat);
           if (chat === S.HOME) {
             const said = [...items].reverse().find((i) => i.kind === "text");
             const last = shared("bots.last") ?? {};

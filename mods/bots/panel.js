@@ -17,11 +17,9 @@ import { renderRoom } from "./room.js";
 import { chatCommand } from "./chats.js";
 import { renderComposer } from "./composer.js";
 import { renderFirstScreen } from "./firstrun.js";
+import { renderConversation, chatKeys } from "./transcript.js";
 
 const closed = (i) => i.status === "done" || i.status === "canceled";
-// What the bot did to an item in a turn, as its note says it (Orca's wording); the last entry is what follows the item's name.
-const NOTE = { added: ["Added", ""], asked: ["Asked you about", ""], done: ["Marked", "done"], canceled: ["Canceled", ""], commented: ["Commented on", ""], linked: ["Linked something to", ""], updated: ["Updated", ""] };
-const RANK = ["done", "canceled", "asked", "added", "commented", "moved", "linked", "updated"];
 
 export function renderBot(v, t) {
   const b = v.bot;
@@ -112,189 +110,13 @@ function chat(v, b, t) {
   const ask = mine ? v.asks[mine.address] ?? null : null;
   const stuck = Boolean(ask);
   const busy = st === "working" || (st === "starting" && !stuck);
-  const rows = [div().h(8).flex_none()];
-  const bubble = (id, text, faint) => row(h_flex().w_full().justify_end().pt(14).pb(2)
-    .child(div().id(id).max_w(600).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised)
-      .text_size(13.5).opacity(faint ? 0.55 : 1).child(text)));
-  const md = (id, text) => TextView.markdown(id, text).selectable();
-  // A turn: what the bot did after one message. As in Orca, only its last message stays in view
-  // once it ends: its steps and what it said before them fold under "Worked for".
-  let turn = null;
-  const known = new Set(); // items this conversation has already named
-  const flush = (live) => {
-    if (!turn || (!turn.entries.length && !live)) { turn = null; return; }
-    const id = turn.id, open = live || v.turns[id];
-    const took = (turn.end || Date.now()) - (turn.start || Date.now());
-    // One note per item a turn touched, worded by the most telling thing it did to it.
-    const verbs = new Map();
-    for (const x of turn.entries) if (x.kind === "item") {
-      const verb = String(x.verb ?? "updated"), kind = verb.startsWith("moved:") ? "moved" : verb === "added-asked" ? "asked" : verb === "added" && known.has(x.n) ? "updated" : verb;
-      const had = verbs.get(x.n);
-      if (!had || RANK.indexOf(kind) < RANK.indexOf(had.kind)) verbs.set(x.n, { kind, to: verb.startsWith("moved:") ? verb.slice(6) : "" });
-    }
-    const seen = new Set();
-    const entries = turn.entries.filter((x) => {
-      if (x.kind !== "item") return true;
-      if (seen.has(x.n)) return false;
-      seen.add(x.n); known.add(x.n);
-      const w = verbs.get(x.n);
-      x.text = w.kind === "moved" ? "Moved" : NOTE[w.kind][0];
-      x.tail = w.kind === "moved" ? `to ${S.STATUS_NAMES[w.to] ?? w.to}` : NOTE[w.kind][1];
-      return true;
-    });
-    const texts = entries.filter((x) => x.kind === "text");
-    const final = live ? null : texts[texts.length - 1] ?? null;
-    const folded = entries.some((x) => x.kind === "step" || (x.kind === "text" && x !== final));
-    rows.push(row(h_flex().id(`turn-${id}`).h(30).gap(8).items_center().text_size(13).text_color(t.muted)
-      .when(folded && !live, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => { v.turns[id] = !v.turns[id]; cx.notify(); }))
-      .child(v.avatar(b, t, 20))
-      .when(live, (el) => el.child(spinner(12, t.working)))
-      .child(live ? `Working for ${span(took)}` : `Worked for ${span(took)}`)
-      .when(folded && !live, (el) => el.child(ic(open ? "chevron-down" : "chevron-right", 13, t.dim)))));
-    const steps = entries.filter((x) => x.kind === "step");
-    const shown = new Set(live ? steps.slice(-8) : steps);
-    for (const x of entries) {
-      if (x === final) continue;
-      if (x.kind === "step") { if (open && shown.has(x)) rows.push(row(h_flex().pl(28).py(2).gap(8).items_center().text_size(12).text_color(t.dim).child(div().truncate().child(x.text)))); }
-      else if (x.kind === "text") {
-        if (live) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${x.id}`, x.text))));
-        else if (open) rows.push(row(div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(md(`m-${x.id}`, x.text))));
-      }
-      else if (x.kind === "item") rows.push(row(h_flex().id(`note-${x.id}`).h(26).gap(6).items_center().cursor_pointer().text_size(13).text_color(t.muted)
-        .on_click((_e, cx) => { v.side = "home"; v.narrowPanel = true; v.openTheItem(x.n, cx); })
-        .child(ic("list-todo", 14, t.muted)).child(x.text)
-        .child(h_flex().h(20).max_w(420).px(6).items_center().rounded(6).bg(t.raised).text_size(12).text_color(t.foreground)
-          .child(div().truncate().child(`#${x.n} ${(v.itemsBy[b.slug] ?? []).find((i) => i.n === x.n)?.title ?? ""}`)))
-        .when(Boolean(x.tail), (el) => el.child(x.tail))));
-      else if (x.kind === "error") rows.push(row(div().py(5).text_size(12.5).text_color(t.ansi1).child(x.text)));
-    }
-    if (final) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${final.id}`, final.text))));
-    turn = null;
-  };
-  const head = (icon, text) => h_flex().gap(6).items_center().text_size(13).text_color(t.muted).child(ic(icon, 14, t.muted)).child(div().truncate().child(text));
-  const title = S.chatsOf(b).find((c) => c.id === v.chat)?.title ?? "Home Chat";
-  const extra = [
-    ...(v.chat === S.HOME ? (v.results ?? []).map((r) => ({ kind: "result", id: `res-${r.id}-${r.at}`, at: r.at, r })) : []),
-    ...(v.history ?? []).filter((r) => (r.by === "tidy" ? v.chat === S.HOME : ["chat", "forget", "kept"].includes(r.by) && r.source === title)).map((r) => ({ kind: "memory", id: `mem-${r.id}`, at: r.at, r })),
-  ];
-  let clockAt = 0;
-  const timed = v.items.map((i) => ({ ...i, _t: (clockAt = Math.max(clockAt, i.at || 0)) }));
-  const first = timed[0]?._t ?? 0;
-  const all = [...timed, ...extra.filter((x) => x.at >= first).map((x) => ({ ...x, _t: x.at }))].sort((x, y) => x._t - y._t);
-  const chip = (n) => h_flex().h(20).max_w(300).px(6).flex_none().items_center().rounded(6).bg(t.raised).text_size(12).text_color(t.foreground)
-    .child(div().truncate().child(`#${n} ${(v.itemsBy[b.slug] ?? []).find((i) => i.n === n)?.title ?? ""}`));
-  for (const i of all) {
-    if (i.kind === "step" || i.kind === "text" || i.kind === "error" || i.kind === "item") {
-      if (!turn) turn = { id: i.id, start: i.at, end: i.at, entries: [] };
-      // What follows a note (the bot was created, or stopped) starts when it starts, not when the note was made.
-      if (turn.loose && !turn.entries.length) turn.start = i.at;
-      turn.entries.push(i);
-      if (i.at) turn.end = i.at;
-      continue;
-    }
-    flush(false);
-    if (i.kind === "result") {
-      // An automation's result, as the owner sees it; the bot itself reads it with their next message.
-      const r = i.r, line = r.text.split("\n")[0];
-      rows.push(row(v_flex().pt(12).pb(2).gap(3)
-        .child(head("calendar-clock", `${r.name} ${r.outcome === "finished" ? "finished" : "couldn't finish"}${line && r.outcome === "finished" ? `: ${clip(line, 140)}` : ""} · ${clock(r.at)}`))
-        .when(r.outcome !== "finished" || r.text.includes("\n") || line.length > 140, (el) => el.child(div().pl(20).text_size(12.5).text_color(r.outcome === "finished" ? t.muted : t.ansi1).child(clip(r.text, 700))))
-        .when(!r.seen, (el) => el.child(div().pl(20).text_size(11.5).text_color(t.dim).child(`${b.name} hasn't read this yet. It goes with your next message.`)))));
-      turn = null; continue;
-    }
-    if (i.kind === "memory") {
-      const r = i.r, n = r.added.length + r.removed.length;
-      const text = r.by === "tidy" ? `Tidied memory · ${n} ${n === 1 ? "change" : "changes"}`
-        : r.by === "kept" ? `Kept ${(r.kept ?? []).length === 1 ? "a memory line" : `${(r.kept ?? []).length} memory lines`} it took out`
-        : `Memory updated · ${[r.added.length ? `${r.added.length} added` : "", r.removed.length ? `${r.removed.length} removed` : ""].filter(Boolean).join(", ")}`;
-      rows.push(row(h_flex().id(`memrow-${r.id}`).h(26).gap(6).items_center().cursor_pointer().text_size(12.5).text_color(t.muted).hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => { if (r.by === "tidy") reviewDialog(b.slug); else { v.memTab = "history"; v.narrowPanel = true; v.tab("memory", cx); } })
-        .child(ic(r.by === "tidy" ? "archive" : "book-open", 13, t.muted)).child(text).child(div().text_color(t.dim).child(r.by === "tidy" ? "· Review" : "· Open memory"))));
-      turn = null; continue;
-    }
-    if (i.kind === "owner-items") {
-      // What the owner did to items by hand, as a quiet line.
-      const text = i.verb === "done" ? "You marked" : i.verb === "canceled" ? "You canceled" : `You moved ${i.ns.length === 1 ? "" : `${i.ns.length} items`}`.trim();
-      rows.push(row(h_flex().pt(10).pb(2).gap(6).flex_wrap().items_center().text_size(12.5).text_color(t.muted)
-        .child(ic("list-todo", 13, t.muted)).child(text).children(i.ns.slice(0, 4).map(chip)).when(i.ns.length > 4, (el) => el.child(`+${i.ns.length - 4} more`))
-        .child(i.verb === "done" ? "done" : i.verb === "canceled" ? "" : `to ${S.STATUS_NAMES[i.verb] ?? i.verb}`)));
-      turn = { id: i.id, start: i.at, end: i.at, entries: [], loose: true }; continue;
-    }
-    if (i.kind === "limit") {
-      // Claude Code's own line when the plan's limit stopped the turn.
-      const when = i.reset ? dayTime(i.reset) : "";
-      rows.push(row(v_flex().my(8).p(12).gap(4).rounded(10).border_1().border_color("#d97706").bg(t.surface)
-        .child(div().text_size(13).font_semibold().child(`${S.agentName(S.agentOf(b))} hit its ${i.window ? `${i.window} ` : "usage "}limit.${when ? ` It resets at ${when}.` : ""}`))
-        .child(div().text_size(12).text_color(t.muted).child(when ? `${b.name} continues by itself then. Mail for it waits until it does.` : "Send a message to continue once your plan allows it."))));
-      turn = null; continue;
-    }
-    if (i.kind === "user") {
-      rows.push(bubble(`u-${i.id}`, i.tag ? `Re ${i.tag}: ${i.text}` : i.text, false));
-      // What rode along with the message, said in a caption under it.
-      const marks = i.marks ?? [], results = marks.find((m) => m.startsWith("results "));
-      const caption = [results ? `Sent with ${results.slice(8) === "1" ? "1 automation result" : `${results.slice(8)} automation results`}` : "", marks.includes("soul") ? "Updated soul applied" : "", marks.includes("memory") ? "Memory edited outside this chat" : ""].filter(Boolean).join(" · ");
-      if (caption) rows.push(row(h_flex().w_full().justify_end().text_size(11).text_color(t.dim).child(caption)));
-    }
-    else if (i.kind === "sched") rows.push(row(v_flex().pt(14).pb(2).gap(3)
-      .child(head("calendar-clock", `${i.result ? "Result" : "Scheduled"} · ${i.text}${i.at ? ` · ${clock(i.at)}` : ""}`))
-      .when(Boolean(i.result) && Boolean(i.body), (el) => el.child(div().pl(20).text_size(12.5).text_color(t.dim).child(clip(i.body.replace(/^Result of "[^"]*":\s*/, ""), 500))))));
-    else if (i.kind === "mail") rows.push(row(v_flex().pt(14).pb(2).gap(3)
-      .child(head("mail", `From ${i.from}${i.type ? ` · ${i.type}` : ""}`))
-      .child(div().pl(20).text_size(12.5).text_color(t.dim).child(clip(i.text, 400)))));
-    else if (i.kind === "worker") rows.push(row(v_flex().id(`wk-${i.id}`).pt(14).pb(2).gap(3).cursor_pointer()
-      .on_click(() => { const w = W.workerTerm(b, i.n); if (w) v.peek(w.address); })
-      .child(head("git-branch", `Worker #${i.n} ${i.type}`))
-      .child(div().pl(20).text_size(12.5).text_color(t.dim).child(clip(i.text, 500)))));
-    else if (i.kind === "screen") rows.push(row(div().my(8).p(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
-      .text_size(12).font_family(settings().font_family ?? "monospace").child(i.text || "(nothing on its screen yet)")));
-    else rows.push(row(h_flex().w_full().justify_center().py(8).text_size(11).text_color(t.dim).child(i.text)));
-    turn = { id: i.id, start: i.at, end: i.at, entries: [], loose: i.kind === "note" && i.text !== "Bot created" };
-  }
   const sent = v.pending.length > 0;
-  if (!sent) flush(busy);
-  else {
-    flush(false);
-    v.pending.forEach((p, n) => rows.push(bubble(`p-${n}`, p.text, true)));
-    if (st !== "blocked" && !stuck) { turn = { id: "pending", start: v.pending[0].at, end: 0, entries: [] }; flush(true); }
-  }
-  // What its agents ask in their terminals: this chat's, and its workers'. The owner answers here.
-  const card = (id, title, body, mono, buttons) => row(v_flex().id(id).my(8).p(12).gap(10).rounded(10).border_1().border_color(ORANGE).bg(t.surface)
-    .child(h_flex().gap(8).items_center().child(div().size(8).rounded(8).flex_none().bg(ORANGE)).child(div().text_size(13).font_semibold().child(title)))
-    .when(Boolean(body), (el) => el.child(mono
-      ? div().p(8).rounded(8).bg(t.background).text_size(12).text_color(t.muted).font_family(settings().font_family ?? "monospace").child(body)
-      : div().text_size(12).text_color(t.muted).child(body)))
-    .child(h_flex().gap(8).justify_end().children(buttons)));
-  let cards = 0;
-  for (const x of v.askers(b)) {
-    const a = x.address, who = x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? `${b.name}'s automation run` : b.name;
-    const open = button(`peek-${a}`, "Open terminal", t, () => v.peek(a));
-    if (v.asks[a] === "trust") { cards++; rows.push(card(`trust-${a}`, `Let ${who} work in its folder?`,
-      `Claude Code asks this once for a new folder. It will be able to read, edit and run files in ${String(x.cwd ?? b.home).replace(home(), "~")}.`, false,
-      [button(`trust-no-${a}`, "Not now", t, (cx) => v.answerTrust(a, false, cx)), button(`trust-yes-${a}`, "Trust and start", t, (cx) => v.answerTrust(a, true, cx), true)])); }
-    else if (v.asks[a] === "other") { cards++; rows.push(card(`other-${a}`, `${who} needs you`,
-      `${S.agentName(S.agentOf(b))} is asking something in its terminal before it starts. Answer it there.`, false, [open])); }
-    else if (S.statusAt(x) === "blocked") { cards++; rows.push(v.perms[a]
-      ? card(`perm-${a}`, `${who} asks for permission`, v.perms[a], true,
-        [open, button(`perm-no-${a}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(a, false))), button(`perm-yes-${a}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(a, true)), true)])
-      : card(`perm-${a}`, `${who} needs you`, "It is waiting for your answer in its terminal.", false, [open])); }
-  }
-  if (v.chat === S.HOME) for (const o of v.offers ?? []) {
-    cards++;
-    rows.push(row(v_flex().id(`offer-${o.id}`).my(8).p(12).gap(6).rounded(10).border_1().border_color(t.border).bg(t.surface)
-      .child(h_flex().gap(8).items_center().child(ic("sparkles", 14, t.muted)).child(div().flex_1().text_size(13).font_semibold().child(`New bot: ${o.name}`)).child(div().text_size(11.5).text_color(t.dim).child(`Proposed by ${b.name}`)))
-      .when(Boolean(o.purpose), (el) => el.child(div().text_size(12.5).child(o.purpose)))
-      .children([["Watches", o.watches], ["Does", o.does], ["Reports", o.reports]].filter((x) => x[1]).map(([k, text]) => h_flex().gap(8).items_start().child(div().w(60).flex_none().text_size(11.5).text_color(t.dim).child(k)).child(div().flex_1().text_size(12.5).text_color(t.muted).child(text))))
-      .child(h_flex().gap(8).justify_end()
-        .child(button(`offer-no-${o.id}`, "Not now", t, (cx) => v.takeOffer(b, o, false, cx)))
-        .child(button(`offer-yes-${o.id}`, "Create bot", t, (cx) => v.takeOffer(b, o, true, cx), true)))));
-  }
-  rows.push(div().h(12).flex_none());
-  if (v.toBottom) { v.toBottom = false; v.scroll.scroll_to_item(rows.length - 1); }
+  const read = v.loadedKey === `${b.slug}/${v.chat}/${S.chatsOf(b).find((c) => c.id === v.chat)?.session}`;
+  // The conversation itself, its docks and its viewport: transcript.js.
+  const conv = renderConversation(v, b, t, { st, busy, stuck, read }), cards = conv.cards;
 
   // A new bot whose first turn ended with nothing said can be greeted again.
   const silent = v.chat === S.HOME && !sent && !busy && !cards && v.items.length > 0 && v.items.every((i) => i.kind === "note") && st == null && S.driverOf(b) === "claude";
-  const read = v.loadedKey === `${b.slug}/${v.chat}/${S.chatsOf(b).find((c) => c.id === v.chat)?.session}`;
   const empty = read && (v.items.length === 0 || silent) && !sent && !busy && !cards;
   // A bot just made greets in a first screen of its own: its setup, step by step, and what it finds as it reads.
   const failure = (v.items.find((i) => i.kind === "error")?.text ?? "");
@@ -303,7 +125,7 @@ function chat(v, b, t) {
   // Shown from its creation until it says something (its steps in between are what the screen reads), or when its first message got no answer.
   const showFirst = v.chat === S.HOME && read && !sent && !cards && !replied && (silent || (recent && v.items.every((i) => ["note", "step", "item", "error"].includes(i.kind))));
   if (!showFirst) v.first = null;
-  return v_flex().flex_1().min_h(0)
+  return v_flex().id("chat").flex_1().min_h(0).on_key_down((e, cx) => chatKeys(v, e, cx))
     .child(showFirst
       ? renderFirstScreen(v, b, t, { st, silent, replied, agents: v.agents, failure })
       : empty
@@ -314,7 +136,7 @@ function chat(v, b, t) {
           .child(v.chat !== S.HOME ? `A side chat: a separate topic with ${b.name}. It knows the same soul and memory.`
             : v.purpose[b.slug] || `Ask ${b.name} anything. It remembers what matters across chats.`))
       // The conversation fades in once it has been read.
-      : v_flex().id("chat-rows").flex_1().min_h(0).track_scroll(v.scroll).overflow_y_scrollbar().opacity(read || sent ? 1 : 0).transition("opacity", FADE).children(rows))
+      : conv.el)
     .when(Boolean(v.note), (el) => el.child(row(div().pb(6).text_size(12).text_color(t.ansi1).child(v.note))))
     .child(renderComposer(v, b, t))
     .child(row(div().h(24).px(8).pt(4).text_size(10.5).text_color(t.dim).truncate()
