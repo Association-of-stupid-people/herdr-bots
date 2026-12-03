@@ -3,7 +3,7 @@
 // they are kept: store.js), the ones its agent gets from its owner's config (tools.js), a check that each starts, and the
 // editor in a dialog: paste a URL, a command or a whole MCP config, or enter the details.
 //
-// State, `v.tl` (made here): { loaded, own: [{name,mode,what,remote}], inherited: [{name,plugin?}], health: { name: { state, detail, busy } },
+// State, `v.tl` (made here): { loaded, own: [{name,mode,what,remote}], inherited: [{name,plugin?}], auth: { tool: toolauth.js state }, health: { name: { state, detail, busy } },
 // m: the open editor or null }; `v.tools` and `v.inherited` carry the lists to the Settings root for its count.
 
 import { div } from "gpui-kit";
@@ -14,6 +14,9 @@ import { parseServers, freeName, detailOf } from "./toolparse.js";
 import { inheritedTools, checkTool } from "./tools.js";
 import { ic, spinner, small, button } from "./ui.js";
 import { tint, group, row, modal } from "./controls.js";
+import * as T from "./toolauth.js";
+import { openApps } from "./apps.js";
+import { toolLogo } from "./appkit.js";
 
 const input = (placeholder, value = "") => { const s = InputState.new({ placeholder, value }); s.on("change", (_e, cx) => cx.notify()); return s; };
 export const tl = (v) => (v.tl ??= { loaded: false, own: [], inherited: [], health: {}, m: null });
@@ -28,6 +31,7 @@ export function loadTools(v, b, cx) {
   cx.spawn(async (cx) => {
     try { s.own = await S.listTools(b); v.tools = s.own; } catch { s.own = []; }
     try { s.inherited = await inheritedTools(b); v.inherited = s.inherited; } catch { s.inherited = []; }
+    try { s.auth = await T.states(b); } catch { s.auth = {}; }
     s.loaded = true;
     cx.notify();
     for (const x of s.own) if (!s.health[x.name]) await check(v, b, x.name, cx);
@@ -42,6 +46,13 @@ export async function check(v, b, name, cx) {
   cx.notify();
 }
 const reload = (v, b, cx) => { tl(v).loaded = false; loadTools(v, b, cx); };
+/** The Add apps dialog (a copy of this view) changed the bot's tools: read them again (called every quarter second by main.js). */
+export function toolsChanged(v, cx, change) {
+  if (!change || change.n === v.toolsN) return;
+  v.toolsN = change.n;
+  const b = v.bot;
+  if (b && b.slug === change.slug && v.setPage === "tools") { const s = tl(v); s.health = {}; reload(v, b, cx); }
+}
 
 // ---- the editor's state ----
 
@@ -114,10 +125,15 @@ function ownRow(v, b, t, x) {
     .when(Boolean(h?.detail), (el) => el.child(div().text_size(11.5).text_color(t.muted).child(h.detail)));
   const act = h_flex().gap(4).flex_none().when(Boolean(h && h.state !== "busy" && h.state !== undefined && h.state !== "ok"), (el) => el.child(small(`tool-check-${x.name}`, "Check again", t, (cx) => check(v, b, x.name, cx))))
     .child(small(`tool-edit-${x.name}`, "Edit", t, (cx) => openEditor(v, b, x.name, cx)))
-    .child(small(`tool-del-${x.name}`, "Remove", t, (cx) => v.act(cx, async () => { await S.removeTool(b, x.name); reload(v, b, cx); })));
+    .child(small(`tool-del-${x.name}`, "Remove", t, (cx) => v.act(cx, async () => { await S.removeTool(b, x.name); await T.forget(b, x.name); reload(v, b, cx); })));
+  // A remote tool with a sign-in kept (or one that asks for it) can be signed in again from its app's step.
+  const auth = tl(v).auth?.[x.name];
+  const signin = x.remote && (auth || h?.state === "signin") ? small(`tool-sign-${x.name}`, auth === "signed-in" || auth === "limited" ? "Sign in again" : "Sign in", t, () => openApps(b, { tool: x.name })) : null;
+  const line = auth === "lost" ? "Sign-in ended" : auth === "signed-out" ? "Signed out" : auth === "limited" ? "Signed in (ends soon)" : auth === "signed-in" ? "Signed in" : null;
   return v_flex().id(`tool-${x.name}`).px(12).py(8).gap(6)
-    .child(h_flex().gap(10).items_center().child(ic(x.remote ? "server" : "plug", 16, t.muted)).child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().child(x.name)))
-    .child(div().pl(26).text_size(12).text_color(t.muted).child(detail)).child(h_flex().pl(26).child(act));
+    .child(h_flex().gap(10).items_center().child(toolLogo(t, x.name, x.remote ? x.what : undefined, "sm")).child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().child(x.name))
+      .when(Boolean(line), (el) => el.child(div().flex_none().text_size(11.5).text_color(auth === "lost" || auth === "signed-out" ? "#f97316" : t.muted).child(line))))
+    .child(div().pl(30).text_size(12).text_color(t.muted).child(detail)).child(h_flex().pl(30).gap(4).child(act).when(Boolean(signin), (el) => el.child(signin)));
 }
 
 function inheritedRows(v, b, t) {
@@ -140,7 +156,7 @@ export function toolsPage(v, b, t) {
     .when(!s.loaded, (el) => el.child(div().px(4).text_size(12).text_color(t.muted).child("Reading its tools…")))
     .when(s.loaded && rows.length > 0, (el) => el.child(group(t, { id: "g-tools" }, rows)))
     .when(s.loaded && Boolean(inh), (el) => el.child(group(t, { id: "g-tools-inh" }, inh)))
-    .child(h_flex().child(button("tool-add", "Add a tool", t, (cx) => openEditor(v, b, null, cx))))
+    .child(h_flex().gap(6).child(button("tool-apps", "Add apps", t, () => openApps(b), true)).child(button("tool-add", "Add a tool", t, (cx) => openEditor(v, b, null, cx))))
     .child(div().px(4).text_size(11.5).text_color(t.muted).child("Only this bot gets them, in addition to your own tools. Passwords and keys are kept outside its folder."));
 }
 
