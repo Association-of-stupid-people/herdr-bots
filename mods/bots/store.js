@@ -397,6 +397,26 @@ export async function setTool(b, name, server) {
   await writeTools(b, servers, secrets);
 }
 export const removeTool = (b, name) => setTool(b, name, null);
+/**
+ * Sets one header of a URL tool (`value` null removes it) without ending the bot's chats: an app sign-in's token (toolauth.js) or a
+ * key the owner gave an app. Its value is kept with the other secrets. Returns false when there is no such URL tool.
+ */
+export async function setToolHeader(b, name, key, value) {
+  const { servers, secrets } = await readTools(b), s = servers[name];
+  if (!s?.url) return false;
+  const headers = { ...valuesOf(secrets, name, "headers") };
+  if (value == null) delete headers[key]; else headers[key] = value;
+  s.headerKeys = Object.keys(headers);
+  if (!s.headerKeys.length) delete s.headerKeys;
+  secrets[name] = { ...(secrets[name] ?? {}), headers };
+  await writeTools(b, servers, secrets, false);
+  return true;
+}
+/** One header's value of a URL tool, or null. */
+export async function toolHeader(b, name, key) { const { secrets } = await readTools(b); return valuesOf(secrets, name, "headers")[key] ?? null; }
+/** Functions run before a chat's launch files are written (brief): an app sign-in renews its token there. */
+const launchHooks = [];
+export const addLaunchHook = (fn) => { launchHooks.push(fn); };
 
 // ---- the bot's skills ----
 //
@@ -467,7 +487,8 @@ export async function brief(b) {
   const text = instructions(b.name, soul, memory, await linkedSkillsText(b));
   // The folders its tools name exist before it looks for them.
   await exec("mkdir", ["-p", `${b.home}/items`, `${b.home}/automations`, `${b.home}/outbox`, `${b.home}/workers`, `${b.home}/memory`, `${b.home}/requests`]);
-  // Its tools and skills, as each agent reads them.
+  // Its tools and skills, as each agent reads them (a sign-in's token renewed first).
+  for (const hook of launchHooks) { try { await hook(b); } catch {} }
   try { await writeLaunchTools(b); await linkOwnSkills(b); } catch {}
   await put(`${b.home}/CLAUDE.md`, text);
   await put(`${b.home}/AGENTS.md`, text);
@@ -618,7 +639,7 @@ export async function stop(b, chat = HOME) {
   if (t) await exec("hc", ["kill", t.address]);
 }
 // Ends every chat of the bot (its workers go on), so the next message starts with what changed.
-async function stopChats(b) {
+export async function stopChats(b) {
   for (const t of termsOf(b).filter((x) => !x.labels?.worker)) await exec("hc", ["kill", t.address]);
 }
 
