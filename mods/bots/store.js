@@ -57,8 +57,10 @@ const quoted = (v) => `"${String(v).replace(/[\\"]/g, "\\$&").replace(/\n/g, "\\
 export async function curlSecret(args, secret, options) {
   if (!secret.length) return exec("curl", args, options);
   const file = `${home()}/.herdr/bots-state/.curl-${Date.now()}-${hex(8)}`;
-  await putPrivate(file, secret.map(([k, v]) => `${k} = ${quoted(v)}\n`).join(""));
-  try { return await exec("curl", ["-K", file, ...args], options); } finally { await exec("rm", ["-f", file]); }
+  try {
+    await putPrivate(file, secret.map(([k, v]) => `${k} = ${quoted(v)}\n`).join(""));
+    return await exec("curl", ["-K", file, ...args], options);
+  } finally { await exec("rm", ["-f", file]); }
 }
 
 export const HOME = "home";
@@ -352,20 +354,29 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export async function toolArgs(b) {
   if (agentOf(b) !== "codex" || !b.tools) return { args: [], wrapper: null };
   const { servers, secrets } = await readTools(b), vars = {};
-  const hide = (value, name) => { if (IS_WINDOWS || !ENV_NAME.test(name)) return false; vars[name] = String(value); return true; };
+  // A command's env is forwarded by its bare name, so it is process-wide: a name two servers set, or one the agent itself reads, stays inline.
+  const seen = {};
+  for (const n of Object.keys(servers)) for (const k of Object.keys(valuesOf(secrets, n, "env"))) seen[k] = (seen[k] ?? 0) + 1;
+  const SHARED = /^(PATH|HOME|USER|SHELL|TMPDIR|TEMP|TMP|LANG|LC_\w+|NODE_\w+|PYTHON\w*|CODEX_\w+|OPENAI_\w+|LD_\w+|DYLD_\w+)$/;
+  let nth = 0;
+  const hide = (value, name, env) => {
+    if (IS_WINDOWS || !ENV_NAME.test(name) || name in vars) return false;
+    if (env && (seen[name] > 1 || SHARED.test(name))) return false;
+    vars[name] = String(value); return true;
+  };
   const args = Object.entries(servers).flatMap(([n, s]) => {
     const key = `mcp_servers.${n}`;
     if (s.url) {
       const inline = {}, byEnv = {};
-      Object.entries(valuesOf(secrets, n, "headers")).forEach(([k, v], i) => { const name = `HERDR_TOOL_${i}_${n}`.replace(/[^A-Za-z0-9_]/g, "_"); if (hide(v, name)) byEnv[k] = name; else inline[k] = v; });
+      Object.entries(valuesOf(secrets, n, "headers")).forEach(([k, v]) => { const name = `HERDR_TOOL_${nth++}_${n}`.replace(/[^A-Za-z0-9_]/g, "_"); if (hide(v, name, false)) byEnv[k] = name; else inline[k] = v; });
       return ["-c", `${key}.url=${toml(s.url)}`, ...(Object.keys(inline).length ? ["-c", `${key}.http_headers=${toml(inline)}`] : []), ...(Object.keys(byEnv).length ? ["-c", `${key}.env_http_headers=${toml(byEnv)}`] : [])];
     }
     const inline = {}, forwarded = [];
-    for (const [k, v] of Object.entries(valuesOf(secrets, n, "env"))) { if (hide(v, k)) forwarded.push(k); else inline[k] = v; }
+    for (const [k, v] of Object.entries(valuesOf(secrets, n, "env"))) { if (hide(v, k, true)) forwarded.push(k); else inline[k] = v; }
     return ["-c", `${key}.command=${toml(s.command)}`, "-c", `${key}.args=${toml(s.args ?? [])}`, ...(forwarded.length ? ["-c", `${key}.env_vars=${toml(forwarded)}`] : []), ...(Object.keys(inline).length ? ["-c", `${key}.env=${toml(inline)}`] : [])];
   });
-  if (!Object.keys(vars).length) return { args, wrapper: null };
   const wrapper = `${stateDir(b)}/codex-env.sh`;
+  if (!Object.keys(vars).length) { await exec("rm", ["-f", wrapper]).catch(() => {}); return { args, wrapper: null }; }
   await putPrivate(wrapper, `${Object.entries(vars).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n")}\nexec "$@"\n`);
   return { args, wrapper };
 }
