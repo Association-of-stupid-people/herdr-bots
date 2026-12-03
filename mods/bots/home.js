@@ -14,6 +14,7 @@ import { ORANGE, CLEAR, QUICK, clip, ago, ic, picture, button, iconButton, small
 import { whenLabel } from "./dialogs.js";
 import { soulTab, memoryTab, settingsTab } from "./files.js";
 import { reviewDialog } from "./nav.js";
+import { chatsTab } from "./chats.js";
 
 const SECTIONS = [["needs_you", "Needs you"], ["working", "In progress"], ["waiting", "Waiting"], ["planned", "Planned"],
   ["snoozed", "Snoozed"], ["stale", "Stale"], ["closed", "Closed"]];
@@ -359,7 +360,7 @@ export function side(v, b, t, wide) {
     .when(Boolean(badge), (el) => el.child(h_flex().h(15).px(5).items_center().rounded(15).bg(ORANGE).text_color("#ffffff").text_size(10).font_semibold().child(String(badge))));
   return v_flex().h_full().flex_none().bg(t.chrome).when(wide, (el) => el.w(340).border_l(1).border_color(t.border)).when(!wide, (el) => el.flex_1().min_w(0))
     .child(h_flex().h(42).px(8).gap(2).flex_none().items_center().border_b(1).border_color(t.border)
-      .child(tabPill("home", "Home", "house", n)).child(tabPill("soul", "Soul", "user-round")).child(tabPill("memory", "Memory", "book-open"))
+      .child(tabPill("home", "Home", "house", n)).child(tabPill("chats", "Chats", "message-square")).child(tabPill("soul", "Soul", "user-round")).child(tabPill("memory", "Memory", "book-open"))
       .child(div().flex_1()).child(tabPill("settings", "", "settings")))
     .child(h_flex().px(14).pt(12).pb(8).gap(10).flex_none().items_center()
       // Its picture opens the picker.
@@ -370,5 +371,5 @@ export function side(v, b, t, wide) {
       .child(iconButton("head-more", "ellipsis", t, () => v.headMenu(b))))
     .child(v_flex().id("side-body").relative().flex_1().min_h(0).left(v.swapped ? 0 : 10).opacity(v.swapped ? 1 : 0)
       .transition("opacity", v.swapped ? QUICK : 1).transition("left", v.swapped ? QUICK : 1)
-      .child(v.side === "settings" ? settingsTab(v, b, t) : v.side === "soul" ? soulTab(v, b, t) : v.side === "memory" ? memoryTab(v, b, t) : item ? itemTab(v, b, item, t) : homeTab(v, b, t)));
+      .child(v.side === "settings" ? settingsTab(v, b, t) : v.side === "chats" ? chatsTab(v, b, t) : v.side === "soul" ? soulTab(v, b, t) : v.side === "memory" ? memoryTab(v, b, t) : item ? itemTab(v, b, item, t) : homeTab(v, b, t)));
 }

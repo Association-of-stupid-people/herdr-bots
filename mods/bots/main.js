@@ -22,9 +22,12 @@ import * as W from "./work.js";
 import * as R from "./runs.js";
 import * as M from "./memory.js";
 import * as Mail from "./mail.js";
+import * as C from "./chats.js";
+import { syncPalette } from "./palette.js";
+import { maybeTip } from "./tips.js";
 import { sawNow } from "./context.js";
 import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton } from "./ui.js";
-import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog } from "./nav.js";
+import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog, historyDialog } from "./nav.js";
 import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, ROW, SUB } from "./side.js";
 import * as G from "./groups.js";
 import { DIALOGS, initDialog, renderDialog, snoozePresets, whenLabel } from "./dialogs.js";
@@ -55,6 +58,7 @@ export default class Bots extends View {
     this.root = root(home());
     this.bots = [];
     this.itemsBy = {}; // slug -> its items
+    this.chatAt = {}; // slug -> { chat id -> when it last changed } (chats.js lastActive)
     this.workersBy = {}; // slug -> its workers
     this.purpose = {}; // slug -> what it is for
     this.note = null;
@@ -72,6 +76,7 @@ export default class Bots extends View {
     if (this.role === "sidebar") {
       setShared("bots.sidebar", shared("layout"));
       cx.timer.every(500, (cx) => this.fit(cx)); // the section grows and shrinks with what it shows
+      cx.timer.every(300, (cx) => this.takeAnswer(cx));
       this.listen(cx);
     }
     cx.spawn(async (cx) => {
@@ -104,6 +109,12 @@ export default class Bots extends View {
         }
       }
       try { this.groups = await G.listGroups(); } catch {}
+      if (this.leads()) {
+        C.baseline();
+        if (Date.now() - (this.chatAtAt ?? 0) > 5000) { this.chatAtAt = Date.now(); for (const b of this.bots) { try { this.chatAt[b.slug] = await C.lastActive(b); } catch {} } }
+        try { await syncPalette(this.bots); } catch {}
+        maybeTip(this.bots, cx);
+      }
     } catch (e) { this.note = String(e?.message ?? e); }
     if (this.role === "sidebar") this.fit(cx);
     else await this.reloadPanel(cx);
@@ -140,13 +151,13 @@ export default class Bots extends View {
     for (const b of this.bots) {
       const open = { name: `bots.open-${b.slug}` };
       try {
-        for (const d of await W.processRequests(b)) if (d.kind === "offer") notify({ title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
+        for (const d of await W.processRequests(b)) if (d.kind === "offer") C.ping(b, { title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
       } catch {}
       if (awake) { try { for (const f of await R.runDue(b)) this.couldNot(b, f.text); } catch {} }
       try {
         for (const r of await R.tickRuns(b)) {
           if (r.outcome === "failed") this.couldNot(b, r.text);
-          else if (b.notify?.done !== false && !(viewOpen() && shared("bots.shown") === b.slug)) notify({ title: `${b.name}: ${r.name} finished`, body: clip(r.text, 140), level: "success", action: open });
+          else if (b.notify?.done !== false && !(viewOpen() && shared("bots.shown") === b.slug)) C.ping(b, { title: `${b.name}: ${r.name} finished`, body: clip(r.text, 140), level: "success", action: open });
           setShared("bots.last", { ...(shared("bots.last") ?? {}), [b.slug]: { text: clip(`${r.name} ${r.outcome === "failed" ? "couldn't finish" : "finished"}: ${r.text}`, 60), at: Date.now() } });
         }
       } catch {}
@@ -156,6 +167,7 @@ export default class Bots extends View {
       try { await W.tickWorkers(b, projects); } catch {}
       try { await W.journal(b, this.itemsBy[b.slug] ?? []); } catch {}
       try { await this.continueLimited(b); } catch {}
+      try { this.chatAt[b.slug] = await C.lastActive(b); } catch {}
       // The liveliest step of a working chat, for its row.
       try {
         const at = S.driverOf(b) === "claude" ? S.chatsOf(b).find((c) => S.statusOf(b, c.id) === "working") : null;
@@ -182,7 +194,7 @@ export default class Bots extends View {
 
   // Tells the owner that something a bot does on its own did not finish (its third notification switch).
   couldNot(b, text) {
-    if (b.notify?.failed !== false && !b.paused) notify({ title: `${b.name} couldn't finish`, body: text, level: "error", action: { name: `bots.open-${b.slug}` } });
+    if (b.notify?.failed !== false && !b.paused) C.ping(b, { title: `${b.name} couldn't finish`, body: text, level: "error", action: { name: `bots.open-${b.slug}` } });
   }
 
   // A chat that stopped at its usage limit goes on by itself once the limit has reset.
@@ -208,7 +220,7 @@ export default class Bots extends View {
         if ((await exec("mkdir", [lock])).code !== 0) return; // another copy is at it
         if (kind === "look") {
           const r = await W.lookAround(b);
-          if (r.added && b.notify?.needs !== false) notify({ title: `${b.name} has ${r.added === 1 ? "a suggestion" : `${r.added} suggestions`}`, action: { name: `bots.open-${b.slug}` } });
+          if (r.added && b.notify?.needs !== false) C.ping(b, { title: `${b.name} has ${r.added === 1 ? "a suggestion" : `${r.added} suggestions`}`, action: { name: `bots.open-${b.slug}` } });
           this.said = r.open ? null : "Looked around: nothing to suggest now.";
         } else {
           const did = await W.tidyUp(b);
@@ -247,7 +259,7 @@ export default class Bots extends View {
       if (!prev || n <= prev.n || b.paused || b.notify?.needs === false) continue;
       if (viewOpen() && shared("bots.shown") === b.slug) continue;
       const asked = (this.itemsBy[b.slug] ?? []).filter((i) => i.status === "needs_you" && !i.snoozed).sort((x, y) => y.mtime - x.mtime)[0];
-      notify(asked?.ask ? { title: `${b.name} asked you`, body: `#${asked.n} ${asked.title} · ${asked.ask.question}`, level: "warning", action: { name: `bots.open-${b.slug}` } }
+      C.ping(b, asked?.ask ? { title: `${b.name} asked you`, body: `#${asked.n} ${asked.title} · ${asked.ask.question}`, level: "warning", action: { name: `bots.open-${b.slug}` } }
         : { title: `${b.name} needs you`, level: "warning", action: { name: `bots.open-${b.slug}` } });
     }
   }
@@ -260,12 +272,13 @@ export default class Bots extends View {
       try { await sawNow(b, c.id); } catch {}
       if (c.room) { // its reply goes to the room, and whoever it mentions is asked next
         const g = (this.groups ?? []).find((x) => G.roomChat(x) === c.id);
-        try { if (g && (await G.tick(g, this.bots))) { this.groups = await G.listGroups(); if (!(viewOpen() && shared("bots.room") === g.id) && b.notify?.done !== false) notify({ title: `${b.name} replied in ${g.name}`, level: "success", action: { name: `bots.groupopen-${g.id}` } }); } } catch {}
+        try { if (g && (await G.tick(g, this.bots))) { this.groups = await G.listGroups(); if (!(viewOpen() && shared("bots.room") === g.id) && b.notify?.done !== false) C.ping(b, { title: `${b.name} replied in ${g.name}`, level: "success", action: { name: `bots.groupopen-${g.id}` } }); } } catch {}
         cx.notify();
         return;
       }
       try {
         const items = S.driverOf(b) === "screen" ? [] : await S.transcript(b, c.id);
+        try { await C.autoTitle(b, c, items); } catch {}
         // What it said after the last thing it was told: nothing means a quiet turn.
         let from = -1;
         for (let i = items.length - 1; i >= 0; i--) if (!["text", "step", "item", "limit", "error"].includes(items[i].kind)) { from = i; break; }
@@ -279,7 +292,7 @@ export default class Bots extends View {
           const last = shared("bots.last") ?? {};
           if (last[b.slug]?.text !== text) setShared("bots.last", { ...last, [b.slug]: { text, at: said.at || Date.now() } });
           const looking = viewOpen() && shared("bots.shown") === b.slug;
-          if (!looking && !b.paused && b.notify?.done !== false && !this.needs(b)) notify({ title: `${b.name} finished`, body: clip(said.text, 120), level: "success", action: { name: `bots.open-${b.slug}` } });
+          if (!looking && !b.paused && b.notify?.done !== false && !this.needs(b)) C.ping(b, { title: `${b.name} finished`, body: clip(said.text, 120), level: "success", action: { name: `bots.open-${b.slug}` } });
         }
       } catch {}
       cx.notify();
@@ -311,6 +324,12 @@ export default class Bots extends View {
     this.moreWorkers = {}; // slug -> its finished workers are all listed
   }
 
+  // What a dialog this copy opened was answered with (the panel's copy does the same in `quick`).
+  takeAnswer(cx) {
+    const a = shared("bots.answer");
+    if (a && this.asked && a.id === this.asked.id) { const then = this.asked.then; this.asked = null; setShared("bots.answer", null); then(a.value, cx); }
+  }
+
   // The owner's commands for this section: menus, notifications and keys come back here.
   listen(cx) {
     cx.spawn(async (cx) => {
@@ -330,6 +349,8 @@ export default class Bots extends View {
         else if (verb === "sort") setShared("bots.sort", arg);
         else if (c === "hidepaused") setShared("bots.hidePaused", !shared("bots.hidePaused"));
         else if (c === "hidesleeping") setShared("bots.hideSleeping", !shared("bots.hideSleeping"));
+        else if (c === "hidesleepingbots") setShared("bots.hideSleepingBots", !shared("bots.hideSleepingBots"));
+        else if ((verb === "mute" || verb === "unmute") && b) this.act(cx, () => S.saveMeta(b, { muted: verb === "mute" }));
         else if (verb === "open" && b) openPanel({ slug: b.slug }, b.name);
         else if (verb === "groupopen" && g) openRoom(g.id, g.name);
         else if (verb === "settings" && b) openPanel({ slug: b.slug, side: "settings" }, b.name);
@@ -341,8 +362,7 @@ export default class Bots extends View {
         else if (verb === "copy" && b) exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", b.home]).catch(() => {});
         else if ((verb === "read" || verb === "unread") && b) setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [b.slug]: verb === "read" ? Date.now() : 0 });
         else if ((verb === "up" || verb === "down") && b) this.move(b.slug, verb === "up" ? -1 : 1);
-        else if (verb === "chatopen" && b) openPanel({ slug: b.slug, chat }, b.name);
-        else if (verb === "chatdel" && b && chat !== S.HOME) this.act(cx, () => S.removeChat(b, chat));
+        else if (b && verb.startsWith("chat") && C.chatCommand(this, verb, b, chat, cx)) { /* a chat's menu */ }
         else if (verb === "grename" && g) this.startRename(`g:${g.id}`, g.name);
         else if (verb === "gmembers" && g) groupDialog(g.id);
         else if ((verb === "gread" || verb === "gunread") && g) setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${g.id}`]: verb === "gread" ? Date.now() : 0 });
@@ -399,7 +419,7 @@ export default class Bots extends View {
   entries() {
     const last = shared("bots.last") ?? {}, order = shared("bots.order") ?? [], sort = shared("bots.sort") ?? "manual";
     const list = [
-      ...this.bots.filter((b) => !(shared("bots.hidePaused") && b.paused)).map((b) => ({ kind: "bot", key: b.slug, b, name: b.name, at: Math.max(last[b.slug]?.at ?? 0, Date.parse(b.created ?? "") || 0) })),
+      ...this.bots.filter((b) => !(shared("bots.hidePaused") && b.paused) && !(shared("bots.hideSleepingBots") && this.sleeping(b))).map((b) => ({ kind: "bot", key: b.slug, b, name: b.name, at: Math.max(last[b.slug]?.at ?? 0, Date.parse(b.created ?? "") || 0) })),
       ...(this.groups ?? []).map((g) => ({ kind: "group", key: `g:${g.id}`, g, name: g.name, at: Math.max(g.latest?.at ?? 0, g.created ?? 0) })),
     ];
     const needs = (e) => (e.kind === "bot" && this.needs(e.b) ? 1 : 0);
@@ -511,28 +531,41 @@ export default class Bots extends View {
   }
 
   optionsMenu() {
-    const sort = shared("bots.sort") ?? "manual", on = (x) => (x ? "✓ " : "   ");
-    menu([[`${on(sort === "manual")}Manual`, "sort-manual", false, "Drag bots to arrange them. New bots go on top."],
-      [`${on(sort === "activity")}Agent activity`, "sort-activity", false, "Bots that need you, then most recent activity."],
-      [`${on(sort === "recent")}Recent`, "sort-recent"], [`${on(sort === "name")}Name`, "sort-name"],
-      [`${on(shared("bots.hidePaused"))}Hide paused bots`, "hidepaused"],
-      [`${on(shared("bots.hideSleeping"))}Hide sleeping workers`, "hidesleeping", false, "Hide a bot's workers that have nothing running."]]);
+    const sort = shared("bots.sort") ?? "manual", pick = (key, label, hint) => ({ label, command: `sort-${key}`, check: sort === key, hint });
+    menu([{ heading: "Sort by" },
+      pick("manual", "Manual", "Drag bots to arrange them. New bots go on top."), pick("activity", "Agent Activity", "Bots that need you, then most recent activity."),
+      pick("recent", "Recent"), pick("name", "Name"), "-", { heading: "Filters" },
+      { label: "Hide sleeping bots", command: "hidesleepingbots", icon: "moon", check: Boolean(shared("bots.hideSleepingBots")), hint: "Hide bots with nothing running, waiting on you, or unread." },
+      { label: "Hide paused bots", command: "hidepaused", icon: "pause", check: Boolean(shared("bots.hidePaused")) },
+      { label: "Hide sleeping workers", command: "hidesleeping", icon: "git-branch", check: Boolean(shared("bots.hideSleeping")), hint: "Hide a bot's workers that have nothing running." }]);
   }
   addMenu() {
-    menu([["New bot", "new"], ["New group", this.bots.length >= 2 ? "newgroup" : null], ["Browse templates", "templates"], ["Import a bot…", "import"]]);
+    menu([{ label: "New bot", command: "new", icon: "plus" }, { label: "New group", command: this.bots.length >= 2 ? "newgroup" : null, icon: "users", reason: "A group needs at least two bots." },
+      { label: "Browse templates", command: "templates", icon: "sparkles" }, { label: "Import a bot…", command: "import", icon: "upload" }]);
   }
+  // Orca's row menu: Rename, Settings and Pause, Copy Path, Mark Read/Unread, Mute Notifications, then Delete (set apart).
   botMenu(b) {
-    const unread = this.unread(b);
-    menu([["Rename", `rename-${b.slug}`], ["Bot settings…", `settings-${b.slug}`], [b.paused ? "Resume bot" : "Pause bot", `pause-${b.slug}`],
-      ["Hand a space to it…", `hand-${b.slug}`], ["Copy path", `copy-${b.slug}`], [unread ? "Mark read" : "Mark unread", `${unread ? "read" : "unread"}-${b.slug}`],
-      ["Move up", `up-${b.slug}`], ["Move down", `down-${b.slug}`], ["Delete bot…", `delete-${b.slug}`, true]]);
+    const unread = this.unread(b), id = b.slug;
+    menu([{ label: "Rename", command: `rename-${id}`, icon: "pencil" }, { label: "Bot settings…", command: `settings-${id}`, icon: "settings" },
+      { label: b.paused ? "Resume bot" : "Pause bot", command: `pause-${id}`, icon: b.paused ? "play" : "pause" }, "-",
+      { label: "Hand a space to it…", command: `hand-${id}`, icon: "git-branch" }, { label: "Copy Path", command: `copy-${id}`, icon: "copy" },
+      { label: unread ? "Mark Read" : "Mark Unread", command: `${unread ? "read" : "unread"}-${id}`, icon: unread ? "bell-off" : "bell" },
+      { label: C.muted(b) ? "Unmute Notifications" : "Mute Notifications", command: `${C.muted(b) ? "unmute" : "mute"}-${id}`, icon: C.muted(b) ? "bell-ring" : "bell-minus" },
+      { label: "Move up", command: `up-${id}`, icon: "arrow-up" }, { label: "Move down", command: `down-${id}`, icon: "arrow-down" }, "-",
+      { label: "Delete bot…", command: `delete-${id}`, danger: true, icon: "trash" }]);
   }
-  chatMenu(b, c) {
-    menu([["Open", `chatopen-${b.slug}~${c.id}`], ...(c.id === S.HOME ? [] : [["Delete chat", `chatdel-${b.slug}~${c.id}`, true]])]);
-  }
+  chatMenu(b, c) { menu(C.chatMenuItems(b, c)); }
   groupMenu(g) {
     const unread = (g.latest?.at ?? 0) > ((shared("bots.seen") ?? {})[`g:${g.id}`] ?? 0);
-    menu([["Rename", `grename-${g.id}`], ["Manage members…", `gmembers-${g.id}`], [unread ? "Mark read" : "Mark unread", `${unread ? "gread" : "gunread"}-${g.id}`], ["Delete group…", `gdelete-${g.id}`, true]]);
+    menu([{ label: "Rename", command: `grename-${g.id}`, icon: "pencil" }, { label: "Manage members…", command: `gmembers-${g.id}`, icon: "users" },
+      { label: unread ? "Mark Read" : "Mark Unread", command: `${unread ? "gread" : "gunread"}-${g.id}`, icon: unread ? "bell-off" : "bell" }, "-",
+      { label: "Delete group…", command: `gdelete-${g.id}`, danger: true, icon: "trash" }]);
+  }
+
+  // A bot with nothing running, nothing waiting on the owner and nothing unread (Orca's "sleeping").
+  sleeping(b) {
+    const front = viewOpen() && shared("bots.shown") === b.slug;
+    return !["working", "starting", "blocked"].includes(S.overall(b)) && !this.needs(b) && !this.unread(b) && !front && !(this.workersBy[b.slug] ?? []).some(W.workerLive);
   }
 
   unread(b) {
@@ -597,6 +630,8 @@ export default class Bots extends View {
     this.msg.set_auto_grow(1, 10);
     this.msg.on("submit", (e, cx) => { if (!e?.shift) this.sendMsg(cx); });
     this.msg.on("change", (_e, cx) => cx.notify());
+    this.chatQuery = InputState.new({ placeholder: "Search chats and workers", value: "" });
+    this.chatQuery.on("change", (_e, cx) => C.onQuery(this, cx));
     this.reply = TextareaState.new({ placeholder: "Reply, or add a comment…", value: "" });
     this.reply.set_auto_grow(1, 6);
     this.reply.on("submit", (e, cx) => { if (!e?.shift) this.answer(this.reply.value().trim(), cx); });
@@ -660,6 +695,16 @@ export default class Bots extends View {
           if (verb === "pause" && hb) this.act(cx, () => S.saveMeta(hb, { paused: !hb.paused }));
           else if (verb === "copy" && hb) exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", hb.home]).catch(() => {});
           else if (verb === "hand" && hb) handDialog({ bot: hb.slug });
+          else if ((verb === "mute" || verb === "unmute") && hb) this.act(cx, () => S.saveMeta(hb, { muted: verb === "mute" }));
+          else if (verb.startsWith("chat")) { const [slug, chat] = rest.join("-").split("~"), cb = this.bots.find((x) => x.slug === slug); if (cb) C.chatCommand(this, verb, cb, chat, cx); }
+        }
+        // The + menu of the chat strip: a new Home Chat, a side chat, Session History.
+        if (c.startsWith("plus-") && this.plusFor) {
+          const pb = this.bots.find((x) => x.slug === this.plusFor);
+          this.plusFor = null;
+          if (pb && c === "plus-newhome") this.newHome(pb, cx);
+          else if (pb && c === "plus-newchat") { this.narrowPanel = false; this.addChat(pb, cx); }
+          else if (pb && c === "plus-history") historyDialog(pb.slug);
         }
         cx.notify();
       }
@@ -670,6 +715,7 @@ export default class Bots extends View {
 
   // Four times a second: picks from the sidebar, and stepping aside when the person goes elsewhere.
   quick(cx) {
+    if (this.forkReq) { const r = this.forkReq; this.forkReq = null; C.forkNow(this, r.b, r.chatId, r.atUuid, cx); }
     const justOpened = this.inView && !this.wasOpen;
     if (this.inView) {
       const open = shared("bots.view") === true, f = focused();
@@ -731,6 +777,8 @@ export default class Bots extends View {
     if (this.room) { this.slowRoom(cx); return; }
     const b = this.bot;
     if (!b || this.loading) return;
+    if (this.shown() === b) C.keepSeen(this, b); // what the chat in front gets is seen
+    if (this.side === "chats") C.refresh(this, cx);
     const st = S.statusOf(b, this.chat);
     const live = new Set();
     for (const t of this.askers(b)) {
@@ -835,6 +883,8 @@ export default class Bots extends View {
     if (more.memory) this.memTab = more.memory;
     const next = chat ?? (same ? this.chat : S.HOME);
     const moved = !same || next !== this.chat;
+    if (this.sel && moved) C.markSeen(this.sel, this.chat); // what the chat just left said is not news
+    C.showing(slug, next); C.markSeen(slug, next);
     this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null; this.more = false;
     if (moved) { this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; }
     if (!same) { this.item = null; this.side = "home"; this.asks = {}; this.perms = {}; this.firstSeen = {}; }
@@ -843,7 +893,8 @@ export default class Bots extends View {
     setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [slug]: Date.now() });
     this.toBottom = true;
     cx.spawn(async (cx) => {
-      if (!this.bot) { try { this.bots = await S.listBots(); } catch {} } // one made a moment ago
+      // One made a moment ago, or a chat another copy has just made (a fork).
+      if (!this.bot || (chat && !S.chatsOf(this.bot).some((c) => c.id === chat))) { try { this.bots = await S.listBots(); } catch {} }
       const b = this.bot;
       if (!b) return;
       this.sName.set_value(b.name); this.sFocus.set_value(b.look?.focus ?? "");
@@ -866,6 +917,7 @@ export default class Bots extends View {
 
   selectChat(id, cx) {
     if (id === this.chat) return;
+    if (this.sel) { C.markSeen(this.sel, this.chat); C.showing(this.sel, id); C.markSeen(this.sel, id); }
     this.chat = id; this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; this.note = null; this.toBottom = true;
     this.loadChat(cx);
     this.msg.focus();
@@ -874,24 +926,51 @@ export default class Bots extends View {
 
   addChat(b, cx) {
     cx.spawn(async (cx) => {
-      try { const id = await S.addChat(b, `Chat ${(b.chats?.length ?? 0) + 1}`); this.selectChat(id, cx); }
+      try { const id = await S.addChat(b, "New chat", { agent: S.agentOf(b) }); this.selectChat(id, cx); C.refresh(this, cx, true); }
       catch (e) { this.note = String(e?.message ?? e); }
       cx.notify();
     });
   }
 
+  // A chat closed from its tab goes to Session History (Delete chat, in its menu, removes it for good).
   closeChat(b, id, cx) {
     cx.spawn(async (cx) => {
-      try { await S.removeChat(b, id); if (this.chat === id) this.selectChat(S.HOME, cx); }
+      try { await S.closeChat(b, id); if (this.chat === id) this.selectChat(S.HOME, cx); C.refresh(this, cx, true); }
       catch (e) { this.note = String(e?.message ?? e); }
       cx.notify();
     });
+  }
+
+  // Forks a chat into "Fork of {title}" and shows it; with `atUuid`, only up to that transcript entry (the contract
+  // for the transcript's "Fork from this response"). Without a `cx` it is done on the view's next tick.
+  forkChat(b, chatId, atUuid, cx) {
+    if (cx) C.forkNow(this, b, chatId, atUuid, cx); else this.forkReq = { b, chatId, atUuid };
+  }
+  // A new Home Chat: the Home Chat's conversation stays in the list as a past chat. Asks first, as the Start over button does.
+  newHome(b, cx) {
+    this.selectChat(S.HOME, cx);
+    if (shared("bots.askNewChat") !== false) this.confirm(b, "Start a new Home Chat?", `${b.name} keeps its soul and memory. This conversation stays in the list as a chat of its own. (Its settings can turn this question off.)`, "newchatyes");
+    else this.freshChat(b, cx);
+  }
+  // The + of the chat strip: a new Home Chat, a side chat with the bot's agent, Session History.
+  plusMenu(b) {
+    this.plusFor = b.slug;
+    menu([{ label: "New Home Chat", command: "plus-newhome", icon: "square-pen", hint: "starts fresh" }, "-", { heading: `Side chats with ${b.name}` },
+      { label: `New ${S.agentName(S.agentOf(b))} Chat`, command: "plus-newchat", icon: "message-square", hint: `New chat with ${b.name} · ${S.agentName(S.agentOf(b))}` },
+      ...(S.closedChatsOf(b).length ? ["-", { label: "Session History…", command: "plus-history", icon: "history" }] : [])]);
+  }
+  toggleChatFold(b, id, cx) {
+    const all = { ...(shared("bots.chatFolds") ?? {}) }, key = `${b.slug}/${id}`;
+    if (all[key]) delete all[key]; else all[key] = true;
+    this.foldedAt = { ...(this.foldedAt ?? {}), [b.slug]: Date.now() };
+    setShared("bots.chatFolds", all); if (cx) this.fit(cx);
   }
 
   tab(side, cx) {
     if (side !== this.side || this.item != null) this.swap(cx);
     this.side = side; this.item = null; this.note = null; this.said = null; this.more = false;
     const b = this.bot;
+    if (side === "chats") C.refresh(this, cx, true);
     if (side === "settings" && b) { this.sName.set_value(b.name); this.sFocus.set_value(b.look?.focus ?? ""); }
     cx.spawn(async (cx) => { await this.show(true); cx.notify(); });
     cx.notify();

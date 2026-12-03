@@ -14,6 +14,7 @@ import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, i
 import { closeView, newBotDialog, templatesDialog, reviewDialog } from "./nav.js";
 import { side } from "./home.js";
 import { renderRoom } from "./room.js";
+import { chatCommand } from "./chats.js";
 
 const closed = (i) => i.status === "done" || i.status === "canceled";
 // What the bot did to an item in a turn, as its note says it (Orca's wording); the last entry is what follows the item's name.
@@ -67,17 +68,20 @@ export function lightsOf() {
 function strip(v, b, t, wide) {
   const live = S.term(b, v.chat);
   const tab = (c) => {
-    const on = c.id === v.chat, st = S.statusOf(b, c.id);
+    const on = c.id === v.chat, st = S.statusOf(b, c.id), hover = v.hoverTab === c.id;
     return h_flex().id(`chat-tab-${c.id}`).h(29).px(10).gap(7).flex_none().items_center().rounded(7).cursor_pointer().text_size(12.8)
       .border(1).border_color(on ? t.border : t.chrome).bg(on ? t.raised : t.chrome).text_color(on ? t.foreground : t.muted)
       .hover((s) => s.bg(on ? t.raised : t.hover))
-      .on_click((_e, cx) => v.selectChat(c.id, cx))
+      .on_hover((inside, cx) => { if (inside) v.hoverTab = c.id; else if (v.hoverTab === c.id) v.hoverTab = null; cx.notify(); })
+      // A press opens it; a double-click names it ("Set Title…"), a right-click opens its menu.
+      .on_click((e, cx) => { if (e?.click_count === 2 && c.id !== S.HOME) chatCommand(v, "chattitle", b, c.id, cx); else v.selectChat(c.id, cx); })
+      .on_mouse_down("right", () => v.chatMenu(b, c))
       .child(c.id === S.HOME ? picture(lookOf(b), 16) : ic(c.past ? "history" : "message-square", 14, t.muted))
       .child(div().max_w(170).truncate().child(c.id === S.HOME ? b.name : c.title))
       .when(st === "working" || st === "starting", (el) => el.child(spinner(12, t.working)))
       .when(st === "blocked", (el) => el.child(div().size(6).rounded(3).flex_none().bg(ORANGE)))
-      // A chat other than Home closes from its own tab, as a tab of the app does.
-      .when(c.id !== S.HOME && on, (el) => el.child(div().id(`chat-close-${c.id}`).flex_none().text_color(t.dim).hover((s) => s.text_color(t.foreground))
+      // A chat other than Home closes from its own tab (into Session History), as a tab of the app does.
+      .when(c.id !== S.HOME && (on || hover), (el) => el.child(div().id(`chat-close-${c.id}`).flex_none().text_color(t.dim).hover((s) => s.text_color(t.foreground))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => v.closeChat(b, c.id, cx)).child(ic("x", 13, t.dim))));
   };
   const fresh = (cx) => (v.items.length && shared("bots.askNewChat") !== false
@@ -89,7 +93,7 @@ function strip(v, b, t, wide) {
     ...(v.inView ? [barButton("view-back", "", "arrow-left", t, (cx) => v.leave(cx)).tooltip("Back to your tabs")] : []),
     ...S.chatsOf(b).map(tab),
     h_flex().id("chat-add").size(26).flex_none().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip("New chat with this bot").on_click((_e, cx) => v.addChat(b, cx)).child("+"),
+      .tooltip("New chat with this bot").on_click(() => v.plusMenu(b)).child("+"),
   ], [
     barButton("new-chat", v.chat === S.HOME ? "New Home Chat" : "Start over", "square-pen", t, fresh),
     ...(live ? [barButton("terminal", "Terminal", "square-terminal", t, () => v.peek(live.address))] : []),
