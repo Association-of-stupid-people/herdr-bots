@@ -9,6 +9,7 @@ import * as S from "./store.js";
 import * as W from "./work.js";
 import { ORANGE, CLEAR, TILES, QUICK, clip, ago, ic, picture, button, iconButton, lookOf, spinner } from "./ui.js";
 import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
+import { roomChats } from "./groups.js";
 
 /** What a row and what one nested line take of the section's height. */
 export const ROW = 46, SUB = 25;
@@ -220,7 +221,8 @@ export function faces(members, size, t, ring) {
 function groupRow(v, g, t, ctx) {
   const members = g.members.map((slug) => v.bots.find((b) => b.slug === slug)).filter(Boolean);
   const on = ctx.room === g.id, renaming = v.renaming === `g:${g.id}`;
-  const needs = members.some((b) => S.statusOf(b, `g-${g.id}`) === "blocked"), working = members.some((b) => busy(S.statusOf(b, `g-${g.id}`)));
+  const chats = roomChats(g); // the room and its threads
+  const needs = members.some((b) => chats.some((c) => S.statusOf(b, c) === "blocked")), working = members.some((b) => chats.some((c) => busy(S.statusOf(b, c))));
   const unread = (g.latest?.at ?? 0) > ((shared("bots.seen") ?? {})[`g:${g.id}`] ?? 0) && !on;
   const second = g.latest?.text ? `${g.latest.author || "You"}: ${g.latest.text}` : members.map((b) => b.name).join(", ");
   const dragging = v.drag?.active && v.drag.key === `g:${g.id}`;

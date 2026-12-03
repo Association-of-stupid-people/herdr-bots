@@ -342,9 +342,10 @@ function renderGroup(v, t) {
     cx.spawn(async (cx) => {
       try {
         if (edit) { await G.setMembers(v.group, name, picked, v.all); close(); return; }
-        const g = await G.createGroup(name, picked);
-        close(); openRoom(g.id, g.name);
-        return;
+        // A group that was made but could not be opened is kept: Retry opens it, it does not make another.
+        const g = v.created ?? (v.created = await G.createGroup(name, picked));
+        try { if (!(await G.readGroup(g))) throw new Error("gone"); close(); openRoom(g.id, g.name); return; }
+        catch { v.note = `Created “${g.name}”, but couldn’t open it.`; }
       } catch (e) { v.note = String(e?.message ?? e); }
       v.busy = false; cx.notify();
     });
@@ -376,7 +377,7 @@ function renderGroup(v, t) {
         .on_click(() => { close(); run(`bots.gdelete-${v.group.id}`); }).child("Delete group")))
       .child(div().flex_1().text_size(12).text_color(t.dim).child(hint))
       .child(button("group-no", "Cancel", t, () => close()))
-      .child(button("group-yes", v.busy ? "Saving…" : edit ? "Save" : "Create", t, save, true).when(Boolean(hint) || !changed, (el) => el.opacity(0.45))));
+      .child(button("group-yes", v.busy ? "Saving…" : v.created ? "Retry" : edit ? "Save" : "Create", t, save, true).when(Boolean(hint) || !changed, (el) => el.opacity(0.45))));
 }
 
 // ---- the last tidy-up, reviewed ----

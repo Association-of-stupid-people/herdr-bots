@@ -35,8 +35,8 @@ export function openPanel(pick, name) {
   run("tab.select", { id: p.tab });
   if (name) run("tab.rename", { id: p.tab, name });
 }
-/** Shows a group's room, where the bot view is. */
-export const openRoom = (id, name) => openPanel({ room: id }, name);
+/** Shows a group's room (or one of its threads), where the bot view is. */
+export const openRoom = (id, name, thread) => openPanel({ room: id, thread: thread ?? "" }, name);
 
 export const newBotDialog = (template, offer) => openOverlay({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", width: 520 });
 export const templatesDialog = () => openOverlay({ mod: "bots", props: { role: "templates" }, kind: "dialog", width: 920, height: 620 });
