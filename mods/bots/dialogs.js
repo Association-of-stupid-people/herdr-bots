@@ -17,9 +17,10 @@ import { createBot, importExport, EXPORT_PROMPT, nameFromExport } from "./create
 import { CLEAR, MASCOTS, TILES, QUICK, ic, picture, button, iconButton, small, pills, label, lookOf, isDark, dayTime } from "./ui.js";
 import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
 import { faces } from "./side.js";
+import { initPage, renderPage, initEdit, renderEdit, initAuto, renderAuto } from "./autos.js";
 import { picker } from "./pictures.js";
 
-export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp"];
+export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "autos", "autoedit", "autodelete"];
 const close = () => closeOverlay(props()?.overlay);
 /** Hands a dialog's answer back to the copy that asked (main.js `ask`). */
 const answer = (value) => { setShared("bots.answer", { id: props()?.id, value, n: Date.now() }); close(); };
@@ -57,6 +58,9 @@ export function initDialog(v, cx) {
   v.arrived = checking();
   if (!checking()) cx.timer.after(20, (cx) => { v.arrived = true; cx.notify(); });
   if (role === "new") initNew(v, cx);
+  else if (role === "autos") initPage(v, cx);
+  else if (role === "autoedit") initEdit(v, cx);
+  else if (role === "autodelete") initAuto(v, cx);
   else if (role === "templates") {
     v.list = []; v.category = "all"; v.at = null;
     v.search = InputState.new({ placeholder: "Search templates", value: "" });
@@ -116,7 +120,7 @@ export function initDialog(v, cx) {
 }
 
 export function renderDialog(v, t) {
-  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport }[v.role](v, t);
+  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport, autos: renderPage, autoedit: renderEdit, autodelete: renderAuto }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
 }
 
