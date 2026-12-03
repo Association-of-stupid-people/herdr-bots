@@ -26,7 +26,8 @@ const md = (id, text) => TextView.markdown(id, text).selectable();
 
 // A turn's session as rows: through the chat's renderer when it exists, else its steps and words.
 function detail(v, b, key, items, t, live) {
-  if (Tx) { try { const el = Tx.renderTranscriptItems(v, b, items, { room: true, live, key }); if (el) return el; } catch {} }
+  // The chat's renderer gives rows (an array); nested = inside this turn's card: no centring, no "Worked for" header of its own.
+  if (Tx) { try { const rows = Tx.renderTranscriptItems(v, b, items, { t, nested: true, live, key: `${key}-` }); if (rows.length) return v_flex().gap(4).children(rows); } catch {} }
   const rows = items.slice(-80);
   if (!rows.length) return div().text_size(12).text_color(t.dim).child(live ? "Nothing yet." : "Nothing to show for this turn.");
   return v_flex().gap(5).children(rows.map((i, n) => (i.kind === "text" ? div().text_size(12.5).child(md(`rd-${key}-${n}`, i.text))

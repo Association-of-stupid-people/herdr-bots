@@ -10,7 +10,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { checking, knownAgents, readTextFile, openOverlay, props, run } from "herdr";
+import { checking, knownAgents, openOverlay, props, run } from "herdr";
 import * as S from "./store.js";
 import { ic, button, clip } from "./ui.js";
 
@@ -53,8 +53,7 @@ export function buildPrompt(source, mode) {
 }
 
 async function addCard(b, card) {
-  const file = `${S.stateDir(b)}/chat-cards.jsonl`, had = (await readTextFile(file)) ?? "";
-  await S.put(file, `${had}${had && !had.endsWith("\n") ? "\n" : ""}${JSON.stringify(card)}\n`);
+  await S.appendLine(`${S.stateDir(b)}/chat-cards.jsonl`, JSON.stringify(card));
 }
 
 export function initHandoff(v, cx0, p) {
@@ -110,5 +109,5 @@ export function renderHandoff(v, t, kit) {
       .when(Boolean(v.hErr), (el) => el.child(div().pt(8).text_size(12).text_color(t.ansi1).child(v.hErr))))
     .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
       .child(button("ho-cancel", "Cancel", t, () => kit.close()))
-      .child(button("ho-go", v.hBusy ? "Starting…" : "Start session", t, (cx) => { if (v.hAgent && !v.hBusy) start(v, kit.close, cx); }, true)));
+      .child(button("ho-go", v.hBusy ? "Starting…" : "Start session", t, (cx) => { if (v.hAgent && !v.hBusy) cx.spawn((cx) => start(v, kit.close, cx)); }, true)));
 }

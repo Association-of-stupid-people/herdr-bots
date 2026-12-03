@@ -15,7 +15,8 @@ import { ic, spinner } from "./ui.js";
 import { tint } from "./controls.js";
 import { pill, stepButton, stepHeader, heading, outcome, inputBox, caption, withBadge, toolLogo, letterTile, link, iconTile } from "./appkit.js";
 
-const open = (url) => { exec("open", [url]).catch(() => {}); };
+// Only https pages open: an address that came from a server is not trusted to be a web page.
+const open = (url) => { if (/^https:\/\//i.test(String(url))) exec("open", [url]).catch(() => {}); };
 const words = (e) => String(e?.message ?? e);
 /** A Composio app's tile: its brand mark when one is bundled, else its first letter (Composio's own logos are web images, which a mod can't draw). */
 const logoOf = (t, slug, name, size = "catalog") => (markOf(slug) ? toolLogo(t, slug, undefined, size) : markOf(name) ? toolLogo(t, name, undefined, size) : letterTile(t, name, size));
@@ -177,7 +178,7 @@ export function waitStep(v, t, ctx) {
     return v_flex().size_full().child(header).child(outcome(t, { mark, badge: "failed", title: w.err ? `Couldn’t connect ${w.app.name}` : `Couldn’t sign in to ${w.app.name}`,
       line: w.err ?? "The sign-in was turned down, failed, or took too long.",
       actions: [stepButton(t, "cw-close", "Close", close), ...(key ? [stepButton(t, "cw-key", "Change key", (cx) => { a.ck = null; a.step = { kind: "composio-key", app: w.app }; cx.notify(); }, { outline: true })] : []),
-        stepButton(t, "cw-retry", "Try again", (cx) => connect(v, ctx, w.app, cx, w.attempt + 1), { solid: true })] }));
+        stepButton(t, "cw-retry", "Try again", (cx) => { cx.spawn((cx) => connect(v, ctx, w.app, cx, w.attempt + 1)); }, { solid: true })] }));
   }
   return v_flex().size_full().child(header).child(outcome(t, { mark, title: "Finish in your browser",
     line: h_flex().gap(6).items_center().justify_center().child(spinner(14, t.muted)).child(`Sign in to ${w.app.name} on Composio’s page.`),

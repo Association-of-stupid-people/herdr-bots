@@ -422,6 +422,13 @@ async function deliver(b, chat, entry, interrupt) {
  * works it is queued or steered into the turn (Cmd/Ctrl+Enter does the other of the two): Claude Code takes
  * a message typed mid-turn into that turn; an agent that can't ("steerInterrupts") is interrupted first.
  */
+/** Is the text a slash command the agent knows (its own, ours, or a skill)? Only those are sent as they are; "/tmp is full" is a message. */
+function isCommand(v, b, text) {
+  const word = /^\/([\w:-]+)(\s|$)/.exec(text)?.[1];
+  if (!word) return false;
+  const agent = S.agentOf(b);
+  return [...ownCommands(agent), ...D.commandsFor(agent)].some((c) => c[0] === word) || (v.cmp.skills[b.slug]?.list ?? []).some((x) => x.name === word);
+}
 export function submit(v, cx, alternate = false) {
   const b = v.bot;
   if (!b) return;
@@ -436,7 +443,7 @@ export function submit(v, cx, alternate = false) {
   const text = goal ? goalMessage(typed) : typed;
   if (goal && text === "/goal") return;
   const chat = v.chat, m = v.cmp, st = S.statusOf(b, chat);
-  const entry = { id: newId(), at: Date.now(), text, shown: goal ? text : D.shownText(content), images: D.imageCount(content), mentions: mentionsOf(content), ...(/^\/[\w:-]+(\s|$)/.test(text) ? { raw: true } : {}) };
+  const entry = { id: newId(), at: Date.now(), text, shown: goal ? text : D.shownText(content), images: D.imageCount(content), mentions: mentionsOf(content), ...(isCommand(v, b, text) ? { raw: true } : {}) };
   if (goal) setGoalMode(v, false, cx);
   m.notices = []; v.note = null;
   const restore = v.msg.content();

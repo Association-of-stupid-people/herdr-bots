@@ -23,7 +23,8 @@ import { ic, spinner, small } from "./ui.js";
 import { tint } from "./controls.js";
 import { logo, iconTile, toolLogo, withBadge, pill, stepButton, stepHeader, heading, outcome, inputBox, caption, link } from "./appkit.js";
 
-const open = (url) => { exec("open", [url]).catch(() => {}); };
+// Only https pages open: an address that came from a server is not trusted to be a web page.
+const open = (url) => { if (/^https:\/\//i.test(String(url))) exec("open", [url]).catch(() => {}); };
 const words = (e) => String(e?.message ?? e);
 const input = (placeholder, value = "") => { const s = InputState.new({ placeholder, value }); s.on("change", (_e, cx) => cx.notify()); return s; };
 export const LINEAR = "https://mcp.linear.app/mcp";
@@ -108,7 +109,7 @@ async function addMcp(v, cx, app, url) {
 async function beginSignIn(v, cx, st) {
   const a = v.ap;
   st.phase = "signing"; st.err = null; st.paste = input("http://127.0.0.1:53682/callback?…"); st.attempt = null;
-  st.paste.on("submit", (_e, cx) => finishSignIn(v, cx, st));
+  st.paste.on("submit", (_e, cx) => finishBg(v, cx, st));
   cx.notify();
   try {
     st.attempt = await T.begin(a.b, st.name, st.url);
@@ -135,6 +136,11 @@ async function removeMcp(v, cx, name) {
   a.step = null;
   await reload(v, cx);
 }
+
+// Handlers run these in their own spawn: the work awaits, and a click's cx must not live across an await.
+const bg = (work) => (v, cx, ...rest) => { cx.spawn((cx) => work(v, cx, ...rest)); };
+async function signOut(v, cx, name) { await T.signOut(v.ap.b, name); await reload(v, cx); }
+const addBg = bg(addMcp), beginBg = bg(beginSignIn), finishBg = bg(finishSignIn), removeBg = bg(removeMcp), signOutBg = bg(signOut);
 
 // ---- the rows ----
 
@@ -260,11 +266,11 @@ function appStep(v, t) {
         .when(!app.variable, (el) => el.child(div().text_size(13).text_color(t.muted).child(app.signIn === "none" ? `${app.name} needs no sign-in. ${b.name} gets it at ${app.url}.` : `${b.name} gets ${app.name} at ${app.url}. You sign in on ${app.name}’s page next.`)))
         .when(Boolean(st.err), (el) => el.child(div().pt(8).text_size(12.5).text_color(t.ansi1).child(st.err)))
         .child(h_flex().pt(18).gap(8).justify_end().child(stepButton(t, "app-cancel", "Cancel", back(v)))
-          .child(stepButton(t, "app-add", "Add", (cx) => { const url = formUrl(st); if (url) addMcp(v, cx, app, url); else cx.notify(); }, { solid: true }))));
+          .child(stepButton(t, "app-add", "Add", (cx) => { const url = formUrl(st); if (url) addBg(v, cx, app, url); else cx.notify(); }, { solid: true }))));
   }
   if (st.phase === "adding") return v_flex().size_full().child(stepHeader(t, { close })).child(outcome(t, { mark: mark(), badge: "waiting", title: `Adding ${app.name}…`, line: `To ${b.name}’s tools.` }));
   if (st.phase === "signing") {
-    const go = (cx) => finishSignIn(v, cx, st);
+    const go = (cx) => finishBg(v, cx, st);
     return v_flex().size_full().child(stepHeader(t, { back: back(v), backLabel: "Later", close }))
       .child(v_flex().id("app-sign").flex_1().min_h(0).overflow_y_scrollbar().px(24).pb(24)
         .child(heading(t, withBadge(mark(), st.attempt ? null : "waiting", t), `Sign in to ${app.name}`, "Your browser opens its sign-in page."))
@@ -282,7 +288,7 @@ function appStep(v, t) {
   if (st.phase === "elsewhere") return v_flex().size_full().child(stepHeader(t, { close })).child(outcome(t, { mark: mark(), badge: "done", title: `${app.name} is added`,
     line: `Its sign-in isn’t one Herdr can do. Sign in in ${S.agentName(S.agentOf(b))} or ask ${app.name} for a key, then add it as a header under Edit on the Tools page.`, actions: [stepButton(t, "app-done", "Done", close, { solid: true })] }));
   if (st.phase === "failed") return v_flex().size_full().child(stepHeader(t, { back: back(v), close })).child(outcome(t, { mark: mark(), badge: "failed", title: `Couldn’t finish ${app.name}`, line: st.err ?? "Something went wrong.",
-    actions: [stepButton(t, "app-close", "Close", close), stepButton(t, "app-retry", "Try again", (cx) => { if (st.name && a.tools.some((x) => x.name === st.name)) beginSignIn(v, cx, st); else addMcp(v, cx, app, st.url ?? app.url); }, { solid: true })] }));
+    actions: [stepButton(t, "app-close", "Close", close), stepButton(t, "app-retry", "Try again", (cx) => { if (st.name && a.tools.some((x) => x.name === st.name)) beginBg(v, cx, st); else addBg(v, cx, app, st.url ?? app.url); }, { solid: true })] }));
   // manage
   const s = a.auth[st.name], tool = a.tools.find((x) => x.name === st.name), browser = app.signIn !== "none" && tool?.remote;
   const stateLine = !browser ? "Needs no sign-in" : s === "signed-in" ? "Signed in" : s === "limited" ? "Signed in. Herdr can’t renew it, so it ends soon." : s === "lost" ? "The sign-in ended. Sign in again." : s === "signed-out" ? "Signed out" : "Not signed in";
@@ -292,9 +298,9 @@ function appStep(v, t) {
       .child(div().pb(14).text_size(13).text_color(t.muted).child(stateLine))
       .when(Boolean(a.note), (el) => el.child(div().pb(8).text_size(12.5).text_color(t.ansi1).child(a.note)))
       .child(h_flex().gap(8).items_center().flex_wrap()
-        .when(browser, (el) => el.child(stepButton(t, "mg-in", s === "signed-in" || s === "limited" ? "Sign in again" : "Sign in", (cx) => beginSignIn(v, cx, st), { solid: true, icon: "log-in" })))
-        .when(browser && (s === "signed-in" || s === "limited"), (el) => el.child(stepButton(t, "mg-out", "Sign out", (cx) => { T.signOut(b, st.name).then(() => reload(v, cx)).then(() => cx.notify()); }, { outline: true })))
-        .child(stepButton(t, "mg-rm", `Remove from ${b.name}`, (cx) => removeMcp(v, cx, st.name), { outline: true }))));
+        .when(browser, (el) => el.child(stepButton(t, "mg-in", s === "signed-in" || s === "limited" ? "Sign in again" : "Sign in", (cx) => beginBg(v, cx, st), { solid: true, icon: "log-in" })))
+        .when(browser && (s === "signed-in" || s === "limited"), (el) => el.child(stepButton(t, "mg-out", "Sign out", (cx) => { signOutBg(v, cx, st.name); }, { outline: true })))
+        .child(stepButton(t, "mg-rm", `Remove from ${b.name}`, (cx) => removeBg(v, cx, st.name), { outline: true }))));
 }
 
 function urlStep(v, t) {
@@ -306,7 +312,7 @@ function urlStep(v, t) {
     try { list = parseServers(st.text.value().trim(), IS_WINDOWS); } catch (e) { st.err = words(e); return cx.notify(); }
     const srv = list.find((x) => x.url);
     if (!srv) { st.err = "Only a server URL works here. To run a command, use Add a tool on the Tools page."; return cx.notify(); }
-    addMcp(v, cx, { id: srv.name, name: srv.name, route: "mcp", signIn: "browser", line: srv.url, url: srv.url }, srv.url);
+    addBg(v, cx, { id: srv.name, name: srv.name, route: "mcp", signIn: "browser", line: srv.url, url: srv.url }, srv.url);
   };
   st.text.on("submit", (_e, cx) => go(cx));
   return v_flex().size_full().child(stepHeader(t, { back: back(v), close }))
@@ -343,7 +349,7 @@ function linearStep(v, t) {
       .child(h_flex().gap(8).items_center().child(div().flex_1().min_w(0).child(inputBox(t, st.key, null, true))).child(stepButton(t, "lin-get", "Get a key", () => open(KEYS_PAGE), { outline: true, icon: "external-link" })))
       .child(div().pt(8).text_size(12).text_color(st.err ? t.ansi1 : t.muted).child(st.err ?? `Kept on this computer outside ${b.name}’s folder, and sent only to ${LINEAR}.`))
       .child(h_flex().pt(18).gap(8).justify_end()
-        .when(Boolean(have), (el) => el.child(stepButton(t, "lin-rm", `Remove from ${b.name}`, (cx) => removeMcp(v, cx, "linear").then(() => cx.notify()), { outline: true })))
+        .when(Boolean(have), (el) => el.child(stepButton(t, "lin-rm", `Remove from ${b.name}`, (cx) => removeBg(v, cx, "linear"), { outline: true })))
         .child(stepButton(t, "lin-cancel", "Cancel", back(v)))
         .child(stepButton(t, "lin-add", st.busy ? "Adding…" : have ? "Replace key" : "Add", go, { solid: true, disabled: st.busy || !st.key.value().trim() }))));
 }

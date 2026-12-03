@@ -4,6 +4,7 @@
 # Needs only sh, curl, sed, awk and base64. The owner's sign-in is kept outside this folder; a token is renewed here when it ends.
 #
 #   sh google.sh [--account EMAIL] <service> <command> ...      sh google.sh help
+umask 077
 STORE="@STORE@"
 ALLOWED="@ALLOWED@"
 DEFAULT="@DEFAULT@"
@@ -15,6 +16,9 @@ fname() { printf %s "$1" | sed 's/[^A-Za-z0-9._+-]/_/g'; }
 jstr() { printf %s "$1" | awk 'BEGIN{ORS=""} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); gsub(/\t/,"\\t"); gsub(/\r/,""); if (NR>1) printf "\\n"; print}'; }
 b64d() { d=$(printf %s "$1" | tr '_-' '/+'); case $((${#d} % 4)) in 2) d="$d==";; 3) d="$d=";; esac; printf %s "$d" | base64 -d 2>/dev/null || printf %s "$d" | base64 -D 2>/dev/null; }
 b64u() { base64 | tr -d '\n=' | tr '+/' '-_'; }
+# Secrets go to curl as a config on stdin (-K -), never on its command line where ps shows them.
+cq() { printf %s "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+bearer() { printf 'header = "Authorization: Bearer %s"\n' "$(cq "$1")"; }
 
 ACCOUNT=""
 if [ "$1" = "--account" ]; then ACCOUNT="$2"; shift 2; fi
@@ -31,8 +35,8 @@ token() {
   if [ -n "$acc" ] && [ "${exp:-0}" -gt $((now + 120)) ]; then printf %s "$acc"; return 0; fi
   ref=$(field "$FILE" refresh)
   [ -n "$ref" ] || die "Google access for $ACCOUNT ended. Ask your owner to reconnect it in Herdr."
-  out=$(curl -sS -m 30 https://oauth2.googleapis.com/token -d grant_type=refresh_token --data-urlencode "refresh_token=$ref" \
-    --data-urlencode "client_id=$(field "$FILE" client_id)" --data-urlencode "client_secret=$(field "$FILE" client_secret)")
+  out=$(printf 'data-urlencode = "refresh_token=%s"\ndata-urlencode = "client_id=%s"\ndata-urlencode = "client_secret=%s"\n' "$(cq "$ref")" "$(cq "$(field "$FILE" client_id)")" "$(cq "$(field "$FILE" client_secret)")" \
+    | curl -sS -m 30 -K - https://oauth2.googleapis.com/token -d grant_type=refresh_token)
   acc=$(printf %s "$out" | sed -n 's/.*"access_token": *"\([^"]*\)".*/\1/p' | head -n 1)
   if [ -z "$acc" ]; then
     e=$(printf %s "$out" | sed -n 's/.*"error": *"\([^"]*\)".*/\1/p' | head -n 1)
@@ -44,8 +48,8 @@ token() {
   printf %s "$acc"
 }
 # get URL [--data-urlencode k=v ...]    send METHOD URL [JSON]
-get() { t=$(token) || exit 1; u=$1; shift; curl -sS -m 60 -G "$u" -H "Authorization: Bearer $t" "$@"; echo; }
-send() { t=$(token) || exit 1; if [ -n "$3" ]; then curl -sS -m 60 -X "$1" "$2" -H "Authorization: Bearer $t" -H "Content-Type: application/json" -d "$3"; else curl -sS -m 60 -X "$1" "$2" -H "Authorization: Bearer $t" -H "Content-Length: 0"; fi; echo; }
+get() { t=$(token) || exit 1; u=$1; shift; bearer "$t" | curl -sS -m 60 -K - -G "$u" "$@"; echo; }
+send() { t=$(token) || exit 1; if [ -n "$3" ]; then bearer "$t" | curl -sS -m 60 -K - -X "$1" "$2" -H "Content-Type: application/json" -d "$3"; else bearer "$t" | curl -sS -m 60 -K - -X "$1" "$2" -H "Content-Length: 0"; fi; echo; }
 # opt NAME DEFAULT args...: the value after --NAME in the remaining words
 opt() { n=$1; d=$2; shift 2; while [ $# -gt 0 ]; do if [ "$1" = "--$n" ]; then printf %s "$2"; return; fi; shift; done; printf %s "$d"; }
 

@@ -15,7 +15,8 @@ import { ic, spinner, small, pills, dayTime } from "./ui.js";
 import { tint, toggle, group, row } from "./controls.js";
 import { logo, stepHeader, stepButton, heading, outcome, inputBox, link, pill } from "./appkit.js";
 
-const open = (url) => { exec("open", [url]).catch(() => {}); };
+// Only https pages open: an address that came from a server is not trusted to be a web page.
+const open = (url) => { if (/^https:\/\//i.test(String(url))) exec("open", [url]).catch(() => {}); };
 const copy = (text) => { exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", text]).catch(() => {}); };
 const words = (e) => String(e?.message ?? e);
 const input = (placeholder, value = "") => { const s = InputState.new({ placeholder, value }); s.on("change", (_e, cx) => cx.notify()); return s; };

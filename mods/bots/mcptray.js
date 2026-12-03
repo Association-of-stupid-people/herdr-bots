@@ -63,7 +63,7 @@ export function mcpTray(v, b, t) {
   const c = counts(rows), parts = [c.ok ? `${c.ok} connected` : "", c.signin ? `${c.signin} ${c.signin === 1 ? "needs" : "need"} sign-in` : "", c.failed ? `${c.failed} failed` : ""].filter(Boolean);
   const manage = (cx) => { s.open = false; v.narrowPanel = true; v.tab("settings", cx); v.openPage("tools", cx); };
   const row = (r) => {
-    const h = r.health, act = h?.state === "signin" ? ["Sign in", manage] : h?.state === "failed" ? ["Reconnect", (cx) => recheck(v, b, r.name, cx)] : null;
+    const h = r.health, act = h?.state === "signin" ? ["Sign in", manage] : h?.state === "failed" ? ["Reconnect", (cx) => { cx.spawn((cx) => recheck(v, b, r.name, cx)); }] : null;
     return h_flex().id(`mcp-${r.group}-${r.name}`).h(32).px(12).gap(8).items_center().text_size(12.5)
       .child(h?.state === "busy" ? spinner(10, t.muted) : div().size(8).rounded(4).flex_none().bg(dotColor(h, t)))
       .child(div().max_w(180).truncate().child(r.name))
