@@ -15,7 +15,7 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { exec } from "./win.js";
-import { home, appHome, theme, panes, spaces, focused, run, readTextFile, watchFolder, checking, nextCommand, props, shared, setShared, knownAgents, layout, terminals, openOverlay, closeOverlay, notify, pickFolder } from "herdr";
+import { home, appHome, theme, panes, spaces, focused, run, readTextFile, watchFolder, checking, nextCommand, props, shared, setShared, knownAgents, layout, terminals, openOverlay, closeOverlay, notify, pickFolder, pickFiles } from "herdr";
 import { root, slugify, soulStarter, MEMORY_STARTER, kickoff, templateSoul } from "./bot.js";
 import * as S from "./store.js";
 import * as W from "./work.js";
@@ -32,6 +32,7 @@ import { importPackage, chooseZip, clipboardImage } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
 const SECTION_ORDER = ["needs_you", "working", "waiting", "planned", "snoozed", "stale", "closed"];
 import { renderBot } from "./panel.js";
+import { next as cronNext } from "./cron.js";
 
 const IDLE_STOP = 15 * 60000; // an idle agent is ended after this long; its next message resumes the chat
 const FILES = { soul: "SOUL.md", memory: "MEMORY.md" };
@@ -259,7 +260,7 @@ export default class Bots extends View {
       try { await M.guard(b, c.title); } catch {}
       try { await sawNow(b, c.id); } catch {}
       if (c.room) { // its reply goes to the room, and whoever it mentions is asked next
-        const g = (this.groups ?? []).find((x) => G.roomChat(x) === c.id);
+        const g = G.groupOfChat(this.groups ?? [], c.id)?.g;
         try { if (g && (await G.tick(g, this.bots))) { this.groups = await G.listGroups(); if (!(viewOpen() && shared("bots.room") === g.id) && b.notify?.done !== false) notify({ title: `${b.name} replied in ${g.name}`, level: "success", action: { name: `bots.groupopen-${g.id}` } }); } } catch {}
         cx.notify();
         return;
@@ -468,7 +469,7 @@ export default class Bots extends View {
     if (b && name !== b.name) {
       if (this.bots.some((x) => x !== b && x.name.toLowerCase() === name.toLowerCase())) notify({ title: "Another bot already has that name.", level: "warning" });
       else this.act(cx, async () => { await S.saveMeta(b, { name }); await S.brief(b); });
-    } else if (g && name !== g.name) this.act(cx, () => G.saveGroup({ ...g, name }));
+    } else if (g && name !== g.name) this.act(cx, () => G.renameGroup(g, name, this.bots));
     cx.notify();
   }
 
@@ -578,6 +579,8 @@ export default class Bots extends View {
     this.picked = new Set(); // the numbers of the items picked on Home
     this.more = {}; this.held = {}; this.multi = {}; this.seenWas = {}; // more rows per section; answers not sent yet; what was seen before this visit
     this.memTab = "knows"; this.pic = {}; this.room = null; this.roomItems = []; this.roomTurns = [];
+    this.thread = ""; this.roomSessions = {}; this.roomPerms = {}; this.roomFiles = []; this.roomOpen = new Set(); this.roomDrafts = {}; this.stopChecks = []; // a group room's own state (see "a group's room")
+    this.gFilter = { bots: [], needs: false }; this.gOpen = {}; this.gMore = {};
     this.runs = []; this.results = []; this.history = []; this.topics = []; this.offers = []; this.tools = []; this.skills = [];
     this.turns = {}; // turn id -> its steps are shown
     this.autos = []; this.workers = []; this.sugg = { looked: null, list: [] }; this.tidy = null;
@@ -605,6 +608,7 @@ export default class Bots extends View {
     this.roomMsg.set_auto_grow(1, 8);
     this.roomMsg.on("submit", (e, cx) => { if (!e?.shift) this.postRoom(cx); });
     this.roomMsg.on("change", (_e, cx) => cx.notify());
+    this.roomMsg.on("paste_other", (_e, cx) => this.pasteRoomImage(cx));
     this.memAdd = InputState.new({ placeholder: "Remember something new…", value: "" });
     this.memAdd.on("change", (_e, cx) => cx.notify());
     this.memAdd.on("submit", (_e, cx) => { const b = this.bot, text = this.memAdd.value().trim(); if (b && text) { this.memAdd.set_value(""); this.act(cx, () => M.addFact(b, text)); } });
@@ -654,6 +658,7 @@ export default class Bots extends View {
         else if (c === "unsnooze" && picked.length) { this.clearPicks(); this.act(cx, () => S.snoozeItem(mb, picked.filter((i) => i.snoozed), null)); }
         // Its group's reply mode, from the Replies menu.
         if (c.startsWith("reply-") && this.group) { const key = c.slice(6); this.act(cx, () => G.setReply(this.group, key === "all" ? { kind: "all" } : key === "mentions" ? { kind: "mentions" } : { kind: "bot", bot: key })); }
+        if (this.roomCommand(c, cx)) { cx.notify(); continue; }
         // Where no sidebar section is shown, the header menu's commands come here.
         if (!this.leadsElsewhere()) {
           const [verb, ...rest] = c.split("-"), hb = this.bots.find((x) => x.slug === rest.join("-"));
@@ -695,7 +700,7 @@ export default class Bots extends View {
     if (!fresh || !(this.inView || !hasView())) return;
     // The same bot, already in view: only what its panel shows changes. Else the view comes in afresh.
     const same = !justOpened && this.anim === 1 && !pick.room && !this.room && pick.slug === this.sel;
-    if (pick.room) this.openGroup(pick.room, cx);
+    if (pick.room) this.openGroup(pick.room, cx, pick.thread);
     else if (pick.slug) this.pick(pick.slug, cx, pick.chat, pick.side, pick);
     if (same) this.swap(cx); else this.enter(cx);
   }
@@ -777,13 +782,19 @@ export default class Bots extends View {
     if (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt) this.loadChat(cx);
   }
 
-  // A room is looked at more often than the upkeep tick comes: a turn that ended shows at once.
+  // A room is looked at more often than the upkeep tick comes: a turn that ended shows at once, a member's session
+  // is read while it works, what a blocked member asks is read for the dock, and a Stop is checked a few seconds after.
   slowRoom(cx) {
     const g = this.group;
     if (!g || this.roomBusy) return;
     this.roomBusy = true;
     cx.spawn(async (cx) => {
-      try { await G.tick(g, this.bots); await this.loadRoom(); } catch {}
+      try {
+        await G.tick(g, this.bots);
+        await this.loadRoom();
+        await this.readRoomSessions();
+        this.checkStops();
+      } catch {}
       this.roomBusy = false;
       cx.notify();
     });
@@ -807,7 +818,7 @@ export default class Bots extends View {
       try { this.sugg = await W.suggestions(b); } catch {}
       try { this.tidy = await W.tidyState(b); } catch {}
     }
-    if (this.room) await this.loadRoom();
+    if (this.room) { await this.loadRoom(); await this.loadRoomMeta(); }
     await this.show(false);
     if (!this.loading) this.loadChat(cx);
   }
@@ -1086,41 +1097,195 @@ export default class Bots extends View {
 
   // ---- a group's room ----
 
-  openGroup(id, cx) {
-    this.room = id; this.note = null; this.roomItems = []; this.toBottom = true;
+  openGroup(id, cx, thread = "") {
+    this.room = id; this.thread = thread ?? ""; this.note = null; this.roomItems = []; this.roomLoaded = false; this.roomLimit = 100; this.toBottom = true;
+    this.roomSessions = {}; this.roomPerms = {}; this.roomFiles = []; this.roomOpen = new Set(); this.item = null; this.narrowPanel = false;
+    this.gFilter = { bots: [], needs: false }; this.gOpen = {}; this.gMore = {};
     setShared("bots.room", id);
     setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${id}`]: Date.now() });
+    // Items that changed since the owner last looked at this group's panel are marked new.
+    const seen = shared("bots.itemsSeen") ?? {};
+    this.gSeenWas = seen[`g:${id}`] ?? Date.now();
+    setShared("bots.itemsSeen", { ...seen, [`g:${id}`]: Date.now() });
+    this.roomMsg.set_value(this.roomDrafts[`${id}/${this.thread}`] ?? "");
     cx.spawn(async (cx) => { await this.reload(cx); this.roomMsg.focus(); cx.notify(); });
     cx.notify();
   }
+  // The room as it is now: the group (as on disk), the thread's newest messages, its turns.
   async loadRoom() {
-    this.group = (this.groups ?? []).find((g) => g.id === this.room) ?? null;
+    const known = (this.groups ?? []).find((g) => g.id === this.room) ?? null;
+    const fresh = known ? await G.readGroup(known) : null;
+    if (fresh) this.groups = this.groups.map((g) => (g.id === fresh.id ? fresh : g));
+    this.group = fresh ?? known;
     if (!this.group) { this.room = null; return; }
-    const had = this.roomItems.length;
-    this.roomItems = await G.messages(this.group, 400);
-    this.roomTurns = await G.turns(this.group);
-    if (this.roomItems.length !== had) { this.toBottom = true; setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${this.room}`]: Date.now() }); }
+    if (this.thread && !G.threadsOf(this.group).some((x) => x.id === this.thread)) this.thread = "";
+    const thread = this.thread, last = this.roomItems.at(-1)?.id;
+    const count = await G.messageCount(this.group, thread);
+    this.roomItems = await G.messages(this.group, this.roomLimit ?? 100, thread);
+    this.roomMore = count > this.roomItems.length;
+    this.roomTurns = await G.turns(this.group, thread);
+    this.roomLoaded = true;
+    // New messages follow only while the owner is at the end of the room.
+    if (this.roomItems.at(-1)?.id !== last) {
+      if (last === undefined || this.roomAtEnd !== false) this.toBottom = true;
+      setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${this.room}`]: Date.now() });
+    }
+  }
+  // What the group's panel says when nothing waits or works: the members' soonest scheduled run.
+  async loadRoomMeta() {
+    const g = this.group;
+    if (!g) return;
+    let soon = null;
+    for (const b of g.members.map((s) => this.bots.find((x) => x.slug === s)).filter(Boolean)) {
+      try { for (const a of (await R.listAutomations(b)).filter((x) => x.enabled && x.valid)) { const at = a.at ?? cronNext(a.cron, Date.now()); if (at && (!soon || at < soon.at)) soon = { at, name: b.name }; } } catch {}
+    }
+    this.roomNext = soon;
+  }
+  // The members' sessions that are looked at: one at work or opened, and the questions of the ones blocked.
+  async readRoomSessions() {
+    const g = this.group;
+    if (!g) return;
+    const thread = this.thread ?? "", chat = G.roomChat(g, thread), want = new Set();
+    for (const slug of g.members) {
+      const b = this.bots.find((x) => x.slug === slug);
+      if (!b) continue;
+      const st = S.statusOf(b, chat);
+      const opened = [...this.roomOpen].some((k) => k === `live-${slug}` || this.roomItems.some((m) => m.id === k && m.author?.bot === slug));
+      if (st === "working" || st === "blocked" || st === "starting" || opened) want.add(slug);
+      if (st === "blocked") { const a = await G.asking(b, chat); this.roomPerms[slug] = a ? { address: a.address, text: S.promptOf(a.screen) } : undefined; } else delete this.roomPerms[slug];
+    }
+    if (want.size) Object.assign(this.roomSessions, await G.sessions(g, this.bots, thread, [...want]));
   }
   postRoom(cx) {
-    const g = this.group, text = this.roomMsg.value().trim();
-    if (!g || !text) return;
+    const g = this.group, text = this.roomMsg.value().trim(), files = this.roomFiles ?? [], thread = this.thread ?? "";
+    if (!g || (!text && !files.length)) return;
     const to = G.addressed(g, text, this.bots);
     if (to.error) { this.note = to.error; cx.notify(); return; }
-    this.roomMsg.set_value(""); this.note = null; this.toBottom = true;
+    this.roomMsg.set_value(""); this.roomFiles = []; this.note = null; this.toBottom = true;
     cx.spawn(async (cx) => {
-      try { await G.post(g, text, this.bots); } catch (e) { this.roomMsg.set_value(text); this.note = String(e?.message ?? e); }
+      try { await G.post(g, text, this.bots, { thread, files }); } catch (e) { this.roomMsg.set_value(text); this.roomFiles = files; this.note = String(e?.message ?? e); }
       await this.loadRoom();
       cx.notify();
     });
     cx.notify();
   }
-  stopRoom(slug, cx) { const g = this.group; if (g) this.act(cx, () => G.stop(g, this.bots, slug)); }
+  // Stop: the members are asked to stop, and a few seconds later it is looked at whether they did.
+  stopRoom(slug, cx) {
+    const g = this.group, thread = this.thread ?? "";
+    if (!g) return;
+    cx.spawn(async (cx) => {
+      try {
+        const asked = await G.stop(g, this.bots, slug, thread);
+        for (const a of asked) {
+          if (a.ok) this.stopChecks.push({ ...a, at: Date.now() });
+          else notify({ title: "Stop could not be confirmed.", level: "error" });
+        }
+      } catch { notify({ title: "Stop could not be confirmed.", level: "error" }); }
+      await this.reload(cx);
+    });
+  }
+  checkStops() {
+    const due = this.stopChecks.filter((x) => Date.now() - x.at > 4000);
+    this.stopChecks = this.stopChecks.filter((x) => !due.includes(x));
+    for (const x of due) {
+      const b = this.bots.find((y) => y.slug === x.slug);
+      if (b && S.statusOf(b, x.chat) === "working") notify({ title: "Stop could not be confirmed.", body: `${b.name} is still working.`, level: "error" });
+    }
+  }
   repliesMenu() {
     const g = this.group;
     if (!g) return;
     const on = (x) => (x ? "✓ " : "   "), members = g.members.map((s) => this.bots.find((b) => b.slug === s)).filter(Boolean);
     menu([["Who answers your messages", null], ...members.map((b) => [`${on(g.reply?.kind === "bot" && g.reply.bot === b.slug)}${b.name}`, `reply-${b.slug}`]),
       [`${on(g.reply?.kind === "all")}All bots`, "reply-all"], [`${on(g.reply?.kind === "mentions")}Only when mentioned`, "reply-mentions"]]);
+  }
+  // Threads: a room with the same members that starts fresh, each with its own messages and member chats.
+  switchThread(thread) {
+    if (this.group) this.roomDrafts[`${this.group.id}/${this.thread ?? ""}`] = this.roomMsg.value();
+    this.thread = thread; this.roomItems = []; this.roomLoaded = false; this.roomLimit = 100; this.roomMore = false; this.toBottom = true; this.roomSessions = {}; this.roomPerms = {};
+    this.roomOpen = new Set(); this.roomFiles = []; this.note = null; this.stopChecks = [];
+    this.roomMsg.set_value(this.roomDrafts[`${this.group?.id}/${thread}`] ?? "");
+  }
+  selectThread(thread, cx) {
+    if (thread === (this.thread ?? "")) return;
+    this.switchThread(thread);
+    cx.spawn(async (cx) => { await this.loadRoom(); this.roomMsg.focus(); cx.notify(); });
+    cx.notify();
+  }
+  newThread(cx) {
+    const g = this.group;
+    if (!g) return;
+    cx.spawn(async (cx) => {
+      try { const id = await G.newThread(g, this.bots); await this.loadRoom(); this.switchThread(id); await this.loadRoom(); this.roomMsg.focus(); }
+      catch (e) { this.note = String(e?.message ?? e); }
+      cx.notify();
+    });
+  }
+  renameThreadAsk(thread) {
+    const g = this.group;
+    if (!g || !thread) return;
+    this.ask({ title: "Rename thread", label: "Name", value: G.threadsOf(g).find((x) => x.id === thread)?.title ?? "", placeholder: "New thread", ok: "Rename", max: 64 },
+      (name, cx) => this.act(cx, async () => { await G.renameThread(g, thread, name, this.bots); await this.loadRoom(); }));
+  }
+  loadEarlierRoom(cx) {
+    this.keepId = this.roomItems[0]?.id; this.roomLimit = (this.roomLimit ?? 100) + 100;
+    cx.spawn(async (cx) => { await this.loadRoom(); cx.notify(); });
+  }
+  // A turn's detail opens to what that member did in it.
+  toggleTurn(key, slug, cx) {
+    if (this.roomOpen.has(key)) this.roomOpen.delete(key); else this.roomOpen.add(key);
+    cx.spawn(async (cx) => { if (this.group) Object.assign(this.roomSessions, await G.sessions(this.group, this.bots, this.thread ?? "", [slug])); cx.notify(); });
+    cx.notify();
+  }
+  replyTo(name, cx) { this.roomMsg.set_value(G.replyDraft(name, this.roomMsg.value())); this.roomMsg.focus(); cx.notify(); }
+  answerRoom(b, yes, cx) { const p = this.roomPerms?.[b.slug]; if (p?.address) this.act(cx, () => S.answerAt(p.address, yes)); }
+  // An item of a member, opened in the group's panel (its Back returns to the merged list).
+  openGroupItem(slug, n, cx) { this.sel = slug; this.side = "home"; this.openTheItem(n, cx); }
+  groupFilter(key, cx) {
+    const f = this.gFilter ?? { bots: [], needs: false };
+    if (key === "clear") this.gFilter = { bots: [], needs: false };
+    else if (key === "needs") this.gFilter = { ...f, needs: !f.needs };
+    else if (key.startsWith("bot-")) { const s = key.slice(4); this.gFilter = { ...f, bots: f.bots.includes(s) ? f.bots.filter((x) => x !== s) : [...f.bots, s] }; }
+    this.item = null; cx.notify();
+  }
+  // Attachments to the next post: files picked, dropped or pasted. An image shows as a thumbnail.
+  addRoomFiles(paths, cx) {
+    const have = new Set((this.roomFiles ?? []).map((f) => f.path));
+    for (const path of paths) if (path && !have.has(path)) this.roomFiles.push({ path, name: path.split(/[\\/]/).pop(), image: /\.(png|jpe?g|gif|webp|bmp|heic)$/i.test(path) });
+    cx.notify();
+  }
+  roomAttach(cx) { cx.spawn(async (cx) => { try { this.addRoomFiles((await pickFiles({ prompt: "Attach to this message", multiple: true })) ?? [], cx); } catch (e) { this.note = String(e?.message ?? e); } cx.notify(); }); }
+  roomDrop(paths, cx) { this.addRoomFiles((paths ?? []).slice(0, 10), cx); }
+  pasteRoomImage(cx) {
+    const g = this.group;
+    if (!g) return;
+    cx.spawn(async (cx) => {
+      try {
+        const file = await clipboardImage();
+        if (!file) return;
+        const dir = `${G.groupsRoot()}/${g.id}/uploads`;
+        await exec("mkdir", ["-p", dir]);
+        const to = `${dir}/image-${Date.now()}.png`;
+        await exec("mv", [file, to]);
+        this.addRoomFiles([to], cx);
+      } catch (e) { this.note = `Couldn't paste the image: ${e?.message ?? e}`; }
+      cx.notify();
+    });
+  }
+  // What the room's own menus and dialogs chose (they come back to the copy that opened them).
+  roomCommand(c, cx) {
+    const g = this.group;
+    if (!this.room || !g) return false;
+    if (c.startsWith("gf-")) this.groupFilter(c.slice(3), cx);
+    else if (c === "gnewthread") this.newThread(cx);
+    else if (c.startsWith("gtrename-")) this.renameThreadAsk(c.slice(9));
+    else if (c.startsWith("gdock-")) this.dockSlug = c.slice(6);
+    else if (c.startsWith("gmember-")) { const b = this.bots.find((x) => x.slug === c.slice(8)); if (b) openPanel({ slug: b.slug }, b.name); }
+    else if (c === `gmembers-${g.id}`) groupDialog(g.id);
+    else if (c === `gdelete-${g.id}`) openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title: `Delete ${g.name}?`, detail: "Its bots are not deleted.", command: { name: "bots.gdeleteyes", args: {} } } });
+    else if (c === "gdeleteyes") this.act(cx, async () => { await G.removeGroup(g, this.bots); setShared("bots.room", null); this.room = null; this.group = null; if (viewOpen()) closeView(); });
+    else return false;
+    return true;
   }
 
   // The composer's agent, model and effort, and the settings' permission.
