@@ -32,6 +32,11 @@ import { importPackage, chooseZip, clipboardImage } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
 const SECTION_ORDER = ["needs_you", "working", "waiting", "planned", "snoozed", "stale", "closed"];
 import { renderBot } from "./panel.js";
+import { commitSettings, NAME_MAX } from "./settings.js";
+import { loadTools } from "./toolsui.js";
+import { readSkills, loadSkills } from "./skillsui.js";
+import { soulLoaded } from "./soul.js";
+import { addFactNow, saveFactEdit, saveMemoryDrafts } from "./memui.js";
 
 const IDLE_STOP = 15 * 60000; // an idle agent is ended after this long; its next message resumes the chat
 const FILES = { soul: "SOUL.md", memory: "MEMORY.md" };
@@ -88,7 +93,7 @@ export default class Bots extends View {
     cx.timer.every(2000, (cx) => { if (this.leads()) this.watchBots(cx); });
   }
 
-  leads() { return this.role === "sidebar" || (this.role === "panel" && shared("bots.sidebar") !== shared("layout")); }
+  leads() { return shared("bots.enabled") !== false && (this.role === "sidebar" || (this.role === "panel" && shared("bots.sidebar") !== shared("layout"))); }
 
   async reload(cx) {
     try {
@@ -256,7 +261,7 @@ export default class Bots extends View {
   // noticed, the bot's row says what it said, and the owner is told (not for a quiet turn, not for a paused bot).
   turnEnded(b, c, cx) {
     cx.spawn(async (cx) => {
-      try { await M.guard(b, c.title); } catch {}
+      try { await M.guard(b, c.title, { chat: c.id }); } catch {}
       try { await sawNow(b, c.id); } catch {}
       if (c.room) { // its reply goes to the room, and whoever it mentions is asked next
         const g = (this.groups ?? []).find((x) => G.roomChat(x) === c.id);
@@ -578,7 +583,7 @@ export default class Bots extends View {
     this.picked = new Set(); // the numbers of the items picked on Home
     this.more = {}; this.held = {}; this.multi = {}; this.seenWas = {}; // more rows per section; answers not sent yet; what was seen before this visit
     this.memTab = "knows"; this.pic = {}; this.room = null; this.roomItems = []; this.roomTurns = [];
-    this.runs = []; this.results = []; this.history = []; this.topics = []; this.offers = []; this.tools = []; this.skills = [];
+    this.runs = []; this.results = []; this.history = []; this.topics = []; this.offers = []; this.tools = []; this.inherited = [];
     this.turns = {}; // turn id -> its steps are shown
     this.autos = []; this.workers = []; this.sugg = { looked: null, list: [] }; this.tidy = null;
     this.asks = {}; this.perms = {}; this.firstSeen = {}; // what its agents ask in their terminals, by terminal
@@ -605,19 +610,25 @@ export default class Bots extends View {
     this.roomMsg.set_auto_grow(1, 8);
     this.roomMsg.on("submit", (e, cx) => { if (!e?.shift) this.postRoom(cx); });
     this.roomMsg.on("change", (_e, cx) => cx.notify());
+    this.setPage = null; this.selOpen = null; // Settings: the page shown; the open select
+    this.editor.on("blur", (_e, cx) => { if (this.side === "soul" && this.dirty && this.theirs == null) this.save(cx); }); // Soul saves as the field loses focus
     this.memAdd = InputState.new({ placeholder: "Remember something new…", value: "" });
     this.memAdd.on("change", (_e, cx) => cx.notify());
-    this.memAdd.on("submit", (_e, cx) => { const b = this.bot, text = this.memAdd.value().trim(); if (b && text) { this.memAdd.set_value(""); this.act(cx, () => M.addFact(b, text)); } });
-    this.factInput = InputState.new({ placeholder: "", value: "" });
-    this.factInput.on("submit", (_e, cx) => { const b = this.bot, f = M.parseFacts(this.disk ?? "").find((x) => x.key === this.factEdit); const text = this.factInput.value(); this.factEdit = null; if (b && f) this.act(cx, () => M.editFact(b, f, text)); });
-    this.toolIn = InputState.new({ placeholder: "https://… or npx …", value: "" });
-    this.toolIn.on("change", (_e, cx) => cx.notify());
+    this.memAdd.on("submit", (_e, cx) => { const b = this.bot; if (b) addFactNow(this, b, cx); });
+    this.factInput = TextareaState.new({ placeholder: "", value: "" }); // a fact's own editor: two rows, Enter saves
+    this.factInput.set_auto_grow(2, 8);
+    this.factInput.on("change", (_e, cx) => cx.notify());
+    this.factInput.on("submit", (e, cx) => { const b = this.bot; if (b && !e?.shift) saveFactEdit(this, b, cx); });
     this.pic.hex = InputState.new({ placeholder: "#rrggbb", value: "" });
     this.pic.hex.on("change", (_e, cx) => cx.notify());
     this.sName = InputState.new({ placeholder: "Name", value: "" });
-    this.sName.on("change", (_e, cx) => cx.notify());
-    this.sFocus = InputState.new({ placeholder: "What to look for (optional)", value: "" });
+    this.sName.on("change", (_e, cx) => { if (this.sName.value().length > NAME_MAX) this.sName.set_value(this.sName.value().slice(0, NAME_MAX)); cx.notify(); });
+    this.sName.on("submit", (_e, cx) => { const b = this.bot; if (b) commitSettings(this, b, cx); });
+    this.sName.on("blur", (_e, cx) => { const b = this.bot; if (b && this.side === "settings") commitSettings(this, b, cx); });
+    this.sFocus = InputState.new({ placeholder: "PRs waiting on me, questions in #eng, issues due this week", value: "" });
     this.sFocus.on("change", (_e, cx) => cx.notify());
+    this.sFocus.on("submit", (_e, cx) => { const b = this.bot; if (b) commitSettings(this, b, cx); });
+    this.sFocus.on("blur", (_e, cx) => { const b = this.bot; if (b && this.side === "settings") commitSettings(this, b, cx); });
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
@@ -802,7 +813,7 @@ export default class Bots extends View {
       try { this.runs = await R.runHistory(b); this.results = await R.results(b); } catch { this.runs = []; this.results = []; }
       try { this.history = await M.history(b); this.topics = await M.topicFiles(b); } catch { this.history = []; this.topics = []; }
       try { this.offers = await W.offers(b); } catch { this.offers = []; }
-      try { this.tools = await S.listTools(b); this.skills = await S.listSkills(b); } catch { this.tools = []; this.skills = []; }
+      try { this.tools = await S.listTools(b); await readSkills(this, b); } catch { this.tools = []; }
       try { this.workers = await W.listWorkers(b); } catch { this.workers = []; }
       try { this.sugg = await W.suggestions(b); } catch {}
       try { this.tidy = await W.tidyState(b); } catch {}
@@ -823,6 +834,7 @@ export default class Bots extends View {
     this.shown = key; this.theirs = null;
     this.disk = text;
     this.editor.set_value(text);
+    if (this.side === "soul") soulLoaded(this, text);
   }
 
   pick(slug, cx, chat, side, more = {}) {
@@ -888,7 +900,37 @@ export default class Bots extends View {
     });
   }
 
+  // Settings pages: the one shown, with what it needs read first. What was typed is saved on the way.
+  openPage(page, cx) {
+    const b = this.bot;
+    if (b) commitSettings(this, b, cx);
+    this.setPage = page; this.selOpen = null; this.note = null; this.said = null; this.copied = null;
+    if (b && page === "agent") this.loadModels(b, cx);
+    if (b && page === "tools") loadTools(this, b, cx);
+    if (b && page === "skills") { this.sk && (this.sk.pop = false); loadSkills(this, b, cx); }
+    cx.notify();
+  }
+  loadModels(b, cx) {
+    const agent = S.agentOf(b);
+    if (this.models[agent]) return;
+    cx.spawn(async (cx) => {
+      try { this.models[agent] = await S.modelsOf(agent); }
+      catch (e) { this.note = `Couldn't list ${S.agentName(agent)}'s models: ${e?.message ?? e}`; }
+      cx.notify();
+    });
+  }
+
   tab(side, cx) {
+    // SOUL.md changed on disk under an unsaved edit: the owner picks which to keep before leaving.
+    if (this.side === "soul" && side !== "soul" && this.dirty && this.theirs != null) { this.soulLeave = { then: (cx) => { this.theirs = null; this.tab(side, cx); } }; cx.notify(); return; }
+    const had = this.bot;
+    // Leaving Soul, Memory or Settings saves what was typed there.
+    if (had && side !== this.side) {
+      if (this.dirty && this.theirs == null) this.save(cx);
+      if (this.side === "memory") saveMemoryDrafts(this, had, cx);
+      if (this.side === "settings") commitSettings(this, had, cx);
+    }
+    if (side === "settings" && this.side !== "settings") this.setPage = null;
     if (side !== this.side || this.item != null) this.swap(cx);
     this.side = side; this.item = null; this.note = null; this.said = null; this.more = false;
     const b = this.bot;
