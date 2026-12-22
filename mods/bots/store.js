@@ -865,7 +865,7 @@ export async function claudeTranscript(session, last = 400) {
     let d;
     try { d = JSON.parse(line); } catch { continue; }
     const m = d.message, a = d.attachment, at = Date.parse(d.timestamp) || 0;
-    if (d.isSidechain || d.isMeta) continue;
+    if (d.isSidechain || d.isMeta || d.isCompactSummary) continue; // a compaction's summary is nobody's message
     if (a?.type === "queued_command" && a.commandMode === "prompt" && !a.isMeta) owner([d.uuid, a.source_uuid, a.delivery_id], textOf(a.prompt), at, true);
     if (!m) continue;
     if (d.type === "user") {

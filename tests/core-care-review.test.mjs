@@ -188,6 +188,20 @@ test("7: a turn that said nothing doesn't take the next turn's reply", async () 
   assert.doesNotMatch(mails().join(), /about the next thing/);
 });
 
+test("7: a compaction between a question and its reply doesn't end the turn", async () => {
+  const [S, a, b] = await bots("asker", "doer");
+  const M = await mod("bots/mail.js");
+  const row = (type, content, i, more) => JSON.stringify({ type, uuid: `c${i}`, timestamp: new Date(days(0.01) + i).toISOString(), message: { content }, ...more });
+  await S.saveMeta(b, { session: "s-c" });
+  await put(join(fake.home, ".claude", "projects", "p", "s-c.jsonl"), [row("user", `[Herdr from ${a.name} · question] one`, 1),
+    row("user", "This session is being continued from a previous conversation.", 2, { isCompactSummary: true }),
+    row("assistant", [{ type: "text", text: "the late answer" }], 3)].join("\n"));
+  await put(join(stateRoot(b.slug), "requests.json"), [{ from: a.slug, fromName: a.name, type: "question", subject: "one", chat: "home", at: days(0.02) }]);
+  await M.settleRequests(b, [a, b]);
+  assert.match(mails().join(), /the late answer/);
+  assert.doesNotMatch(mails().join(), /without answering/);
+});
+
 test("7: a handed item stays one, and its number is not used again", async () => {
   const [S, a, b] = await bots("asker", "doer");
   await item(a, 1);
