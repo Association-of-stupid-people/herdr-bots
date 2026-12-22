@@ -25,6 +25,7 @@ import * as Mail from "./mail.js";
 import { sawNow } from "./context.js";
 import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton, copyWorked, setupProblems } from "./ui.js";
 import * as Env from "./env.js";
+import { trustFor } from "./trust.js";
 import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog } from "./nav.js";
 import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
 import * as G from "./groups.js";
@@ -94,7 +95,8 @@ export default class Bots extends View {
     cx.timer.every(60000, (cx) => cx.spawn((cx) => this.reload(cx))); // in case a change went unseen
     // One copy keeps the bots going: the sidebar's where a layout has one, else the bot's own.
     cx.timer.every(30000, (cx) => this.upkeep(cx));
-    cx.timer.every(2000, (cx) => { if (this.leads()) this.watchBots(cx); });
+    this.trustTries = {}; this.trustNext = {}; this.bypassSaid = {}; // by terminal
+    cx.timer.every(2000, (cx) => { if (this.leads()) { this.watchBots(cx); this.autoTrust(cx); } });
   }
 
   // An error line: the panel and the dialogs draw it; the sidebar has no place for one, so there it is a notification.
@@ -895,6 +897,41 @@ export default class Bots extends View {
     cx.timer.after(24, (cx) => { this.swapped = 1; cx.notify(); });
   }
 
+  // Claude Code's first-run questions, for every bot and with its view closed. The trust question is
+  // answered for the folders the mod made (trust.js), twice at most; then it is the card's.
+  autoTrust(cx) {
+    let open = null; // the owner's spaces, read once and only for a worker
+    const projects = () => (open ??= this.projects());
+    for (const b of this.bots) {
+      if (S.driverOf(b) !== "claude") continue;
+      for (const t of S.termsOf(b)) {
+        const s = S.statusAt(t), a = t.address;
+        if ((s !== "starting" && s !== "blocked") || (this.trustTries[a] ?? 0) >= 2 || Date.now() < (this.trustNext[a] ?? 0)) continue;
+        const turn = this.take(`autotrust-${a}`, HANG.act);
+        if (!turn) continue;
+        cx.spawn(async (cx) => {
+          try {
+            const screen = await S.screenAt(a);
+            if (S.asksBypass(screen)) {
+              this.trustNext[a] = Date.now() + 60000;
+              if (!this.bypassSaid[a]) { this.bypassSaid[a] = true; notify({ title: `${b.name} needs you: Claude Code warns about Bypass Permissions mode`, level: "warning", action: { name: `bots.open-${b.slug}` } }); }
+            } else if (!S.asksTrust(screen)) this.trustNext[a] = Date.now() + 4000;
+            else {
+              this.trustNext[a] = Date.now() + 15000; // not allowed: a space may be opened later
+              const did = await trustFor(b, t, projects);
+              if (did === true) { delete this.asks[a]; delete this.trustNext[a]; cx.notify(); }
+              else if (did === false) { this.trustTries[a] = (this.trustTries[a] ?? 0) + 1; this.trustNext[a] = Date.now() + 4000; }
+            }
+          } catch (e) {
+            this.trustTries[a] = (this.trustTries[a] ?? 0) + 1;
+            if (this.trustTries[a] >= 2) this.note = `Couldn't answer ${b.name}'s trust question: ${e?.message ?? e}`;
+          }
+          finally { turn.done(); }
+        });
+      }
+    }
+  }
+
   // The terminals whose questions the shown bot's view answers: the shown chat's, and its workers'.
   askers(b) {
     const t = S.term(b, this.chat);
@@ -913,7 +950,7 @@ export default class Bots extends View {
       const s = S.statusAt(t), a = t.address;
       live.add(a);
       if (s === "starting") this.startingAt[a] ??= Date.now(); else delete this.startingAt[a];
-      if (s !== "starting") { delete this.firstSeen[a]; if (this.asks[a]) { delete this.asks[a]; cx.notify(); } }
+      if (s !== "starting" && s !== "blocked") { delete this.firstSeen[a]; if (this.asks[a]) { delete this.asks[a]; cx.notify(); } }
       if (s !== "blocked" && this.perms[a]) { delete this.perms[a]; cx.notify(); }
       if (s !== "starting" && s !== "blocked") continue;
       if (S.driverOf(b) !== "claude") continue;
@@ -927,20 +964,22 @@ export default class Bots extends View {
         try {
           const screen = await S.screenAt(a);
           if (!turn.mine() || this.sel !== b.slug) return;
-          if (s === "blocked") { const asked = S.promptOf(screen); if (asked !== this.perms[a]) { this.perms[a] = asked; this.toBottom = true; cx.notify(); } }
-          else {
-            // An agent that stays "starting" is asking something before it begins:
-            // "trust": Claude Code's first-run question; "other": anything else.
-            const ask = S.asksTrust(screen) ? "trust" : Date.now() - since > 6000 ? "other" : null;
-            if (ask !== (this.asks[a] ?? null)) { if (ask) this.asks[a] = ask; else delete this.asks[a]; this.toBottom = true; cx.notify(); }
-          }
+          // "trust", "bypass": Claude Code's first-run questions, which it asks as "starting" or
+          // "blocked". "other": anything else an agent that stays "starting" is asking.
+          const ask = S.asksTrust(screen) ? "trust" : S.asksBypass(screen) ? "bypass" : s === "starting" && Date.now() - since > 6000 ? "other" : null;
+          if (ask !== (this.asks[a] ?? null)) { if (ask) this.asks[a] = ask; else delete this.asks[a]; this.toBottom = true; cx.notify(); }
+          const asked = s === "blocked" && !ask ? S.promptOf(screen) : undefined;
+          if (asked === undefined) delete this.perms[a];
+          else if (asked !== this.perms[a]) { this.perms[a] = asked; this.toBottom = true; cx.notify(); }
         } catch {} // the card then only offers its terminal
         finally { turn.done(); }
       });
     }
     for (const a of Object.keys(this.asks)) if (!live.has(a)) delete this.asks[a];
     for (const a of Object.keys(this.perms)) if (!live.has(a)) delete this.perms[a];
-    const n = Object.keys(this.asks).length, was = shared("bots.ask");
+    // Blocked terminals are counted by their status already (needs()).
+    const quiet = this.askers(b).filter((t) => S.statusAt(t) === "blocked").map((t) => t.address);
+    const n = Object.keys(this.asks).filter((a) => !quiet.includes(a)).length, was = shared("bots.ask");
     // Only the shown bot's terminals are read, so a mark left for another bot can't be kept current: it goes.
     // Its own mark stays while a terminal is still being read, and a view out of sight leaves others' alone.
     if (n && (was?.slug !== b.slug || was?.n !== n)) setShared("bots.ask", { slug: b.slug, n });
@@ -1478,8 +1517,9 @@ export default class Bots extends View {
     if (!turn) return;
     cx.spawn(async (cx) => {
       try {
-        if (yes) await S.trustAt(address);
-        else {
+        if (yes) {
+          if (!(await S.trustAt(address)) && S.asksTrust(await S.screenAt(address))) throw new Error("It is still asking. Open its terminal and answer there.");
+        } else {
           const r = await exec("hc", ["kill", address]);
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc kill failed");
           if (this.pending.length) this.giveBack(`${this.sel}/${this.chat}`, this.pending.map((p) => p.text).join("\n"));

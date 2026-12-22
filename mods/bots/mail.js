@@ -10,7 +10,7 @@
 // State, outside the bot's home: mail-queue.jsonl (held mail), requests.json (questions it has not answered yet).
 
 import { exec } from "./win.js";
-import { readTextFile, writeTextFile, shared } from "herdr";
+import { readTextFile, writeTextFile, shared, notify } from "herdr";
 import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, driverOf, HOME, setMailer } from "./store.js";
 
 const queuePath = (b) => `${stateDir(b)}/mail-queue.jsonl`;
@@ -27,12 +27,15 @@ async function hold(b, text, chat) {
 export async function mail(b, text, chat = HOME, opts = {}) {
   if (b.paused || limitedAt(b, chat)) { await hold(b, text, chat); return "held"; }
   try { await send(b, text, chat); return "sent"; } catch (e) {
+    if (e?.unsure) { if (opts.loud) throw e; unsure(b); return "unsure"; }
     await hold(b, text, chat);
     // The owner just pressed something: a missing program is told now, not left to a queue nobody sees.
     if (opts.loud && e?.name === "NotReady") throw new Error(`Saved, and ${b.name} will be told once this is fixed. ${e.message}`);
     return "held";
   }
 }
+// Given up on, maybe delivered: never sent again by itself.
+const unsure = (b) => notify({ title: `A message to ${b.name} may not have arrived. Check its chat.`, level: "warning", action: { name: `bots.open-${b.slug}` } });
 setMailer((b, text, chat) => mail(b, text, chat, { loud: true }));
 
 /** How many messages wait for the bot. */
@@ -55,7 +58,8 @@ export async function flush(b) {
     const [row] = rows.splice(at, 1);
     try { await writeTextFile(path, text(rows), raw); } catch { return; }
     try { await send(b, row.text, row.chat); }
-    catch {
+    catch (e) {
+      if (e?.unsure) { unsure(b); return; }
       const now = await readTextFile(path);
       try { await writeTextFile(path, text([row, ...parse(now)]), now); } catch { await hold(b, row.text, row.chat); }
       return; // still can't: they wait
@@ -134,5 +138,11 @@ export async function settleRequests(b, bots) {
     mine = over.filter(([r]) => now.some((x) => same(x, r)));
     return mine.length ? now.filter((x) => !mine.some(([r]) => same(x, r))) : undefined;
   });
-  for (const [, asker, text] of mine) if (asker) await mail(asker, text);
+  let failed = null; // one that can't be told doesn't lose the rest
+  for (const [r, asker, text] of mine) {
+    if (!asker) continue;
+    try { await mail(asker, text); }
+    catch (e) { failed = e; await update(requestsPath(b), (now) => [...now, r]); } // answered next time
+  }
+  if (failed) throw failed;
 }

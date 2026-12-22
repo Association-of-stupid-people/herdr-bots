@@ -19,7 +19,7 @@ export const isAbsolute = (p) => /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(String(p ?? ""
 const UNIX = new Set(["sh", "mkdir", "cp", "mv", "rm", "rmdir", "test", "sleep", "unzip", "stat", "tail", "cat", "ls", "find", "uname", "touch"]);
 const MAC_ONLY = new Set(["osascript", "sips", "pbcopy", "caffeinate"]);
 /** How long a program may take when its caller doesn't say. */
-const TIMEOUT = 30000;
+const TIMEOUT = 30000, GRACE = 5000;
 
 // ---- running ----
 
@@ -28,7 +28,13 @@ const waiting = new Set(); // { due, end } of every program still running
 // that are long overdue. The mod runs something several times a second or minute, so a child the
 // runtime failed to stop is given up on at the next call.
 export function sweep(now = Date.now()) {
-  for (const w of waiting) if (now > w.due) { waiting.delete(w); w.end({ code: 124, stdout: "", stderr: "It took too long." }); }
+  for (const w of waiting) {
+    if (now <= w.due) continue;
+    // Overdue once may be the computer waking from sleep: a live program gets a moment to finish. A long
+    // silence since that first look is another sleep.
+    if (w.late == null || now - w.late > 60000) w.late = now;
+    else if (now - w.late >= GRACE) { waiting.delete(w); w.end({ code: 124, stdout: "", stderr: "It took too long." }); }
+  }
 }
 
 const failure = (command, e) => {
@@ -38,6 +44,9 @@ const failure = (command, e) => {
 
 function settle(command, args, options) {
   sweep();
+  // A script an npm shim runs (claude's cli.js) is started by node, never through cmd.exe.
+  if (runAs.has(command)) { args = [...runAs.get(command).slice(1), ...args]; command = runAs.get(command)[0]; }
+  if (IS_WINDOWS && throughCmd(command, args)) return Promise.resolve({ code: 126, stdout: "", stderr: CMD_REFUSED });
   const timeout = options?.timeout ?? TIMEOUT;
   return new Promise((done) => {
     const w = { due: Date.now() + timeout + 5000, end: done };
@@ -53,10 +62,20 @@ function settle(command, args, options) {
 
 // ---- where programs are ----
 
+// cmd.exe reads a new line as a new command, and a message holds text others wrote.
+const throughCmd = (command, args) => /\.(cmd|bat)$/i.test(command) && args.some((a) => /[\r\n]/.test(String(a)));
+export const CMD_REFUSED = "Herdr won't send a message through a .cmd file. Install the native program from Setup.";
+const runAs = new Map(); // a script's path -> [what runs it, the script]
+/** What to start for a path `find` gave: [path], or [node, script] for one that is a Node script. */
+export const argvOf = (path) => runAs.get(path) ?? [path];
+const shimmed = new Map(); // name -> the .cmd found for it that leads to nothing Herdr can start
+/** The .cmd shim that is all there is of an agent on Windows, or null. */
+export const shimOf = (name) => shimmed.get(keyFor(name)) ?? null;
+
 const found = new Map(), looking = new Map(); // only what was found is kept: a tool installed later is noticed
 const keyFor = (name) => `${home()}\n${name}`;
 /** Forgets where programs were, so they are looked for again. */
-export const forget = () => { found.clear(); looking.clear(); full.clear(); };
+export const forget = () => { found.clear(); looking.clear(); full.clear(); runAs.clear(); shimmed.clear(); };
 
 /** The full path of an installed program, or null. */
 export async function find(name) {
@@ -93,32 +112,72 @@ function gitRoots() {
   return ["C:/Program Files/Git", `${h}/AppData/Local/Programs/Git`, `${h}/AppData/Local/herdr-bots/git`, "C:/Program Files (x86)/Git", `${h}/scoop/apps/git/current`];
 }
 function windowsPlaces(name) {
-  const h = home().replace(/\\/g, "/"), local = `${h}/AppData/Local`;
+  const h = home().replace(/\\/g, "/"), local = `${h}/AppData/Local`, npm = `${h}/AppData/Roaming/npm/${name}.cmd`;
   if (name === "sh") return gitRoots().map((r) => `${r}/usr/bin/sh.exe`);
   if (name === "git") return gitRoots().map((r) => `${r}/cmd/git.exe`);
   if (name === "hc") return [`${local}/Programs/herdr-core/hc.exe`, `${h}/.local/bin/hc.exe`];
   if (name === "gh") return ["C:/Program Files/GitHub CLI/gh.exe", `${local}/Programs/GitHub CLI/gh.exe`];
-  return [`${h}/.local/bin/${name}.exe`, `${h}/AppData/Roaming/npm/${name}.cmd`, `${h}/.opencode/bin/${name}.exe`];
+  if (name === "node") return ["C:/Program Files/nodejs/node.exe", `${local}/Programs/nodejs/node.exe`];
+  // the native installers' places first, npm's shim last
+  return [`${h}/.local/bin/${name}.exe`, `${h}/.claude/local/${name}.exe`, `${h}/.opencode/bin/${name}.exe`,
+    `${local}/Microsoft/WinGet/Links/${name}.exe`, `${h}/scoop/shims/${name}.exe`, npm];
 }
+
+// Where npm's packages keep the program their `.cmd` runs, under the shim's folder. The platform
+// package comes first: the wrapper's own bin is a text stub when npm skipped its install script.
+const CLAUDE_PKG = "@anthropic-ai/claude-code";
+const PACKAGES = {
+  claude: [...["x64", "arm64"].flatMap((a) => [`${CLAUDE_PKG}/node_modules/${CLAUDE_PKG}-win32-${a}/claude.exe`, `${CLAUDE_PKG}-win32-${a}/claude.exe`]),
+    `${CLAUDE_PKG}/bin/claude.exe`, `${CLAUDE_PKG}/cli.js`],
+  opencode: ["opencode-ai/bin/opencode.exe", ...["x64", "x64-baseline", "arm64"].flatMap((a) => [`opencode-ai/node_modules/opencode-windows-${a}/bin/opencode.exe`, `opencode-windows-${a}/bin/opencode.exe`]),
+    "opencode-ai/bin/opencode"],
+};
+const works = async (path) => (await settle(path, ["--version"], { timeout: 10000 })).code === 0;
+
+// The real program behind a shim, or null. Also reads the shim, for layouts other than npm's (pnpm).
+async function unshim(name, shim) {
+  const dir = shim.replace(/\/[^/]*$/, "");
+  let text = "";
+  try { text = (await readTextFile(shim)) ?? ""; } catch {}
+  const named = [...text.matchAll(/"%(?:~dp0|dp0%)\\?([^"%]+)"/gi)].map((m) => `${dir}/${m[1].replace(/\\/g, "/")}`).filter((p) => !/\/node\.exe$/i.test(p));
+  for (const path of [...PACKAGES[name].map((p) => `${dir}/node_modules/${p}`), ...named]) {
+    if (/\.(cmd|bat)$/i.test(path)) continue;
+    if (/\.exe$/i.test(path)) { if (await works(path)) return path; continue; }
+    const node = await find("node");
+    if (!node) continue;
+    runAs.set(path, [node, path]);
+    if (await works(path)) return path;
+    runAs.delete(path);
+  }
+  return null;
+}
+
+const where = async (name) => {
+  const r = await settle("where.exe", [name]);
+  return r.code === 0 ? r.stdout.split("\n").map((l) => l.trim().replace(/\\/g, "/")).filter(isAbsolute) : [];
+};
 // No sh here: this is also how sh itself is looked for.
 async function findWindows(name) {
-  const works = async (path) => (await settle(path, ["--version"], { timeout: 10000 })).code === 0;
   if (name === "sh") {
     // Next to the git on PATH, e.g. C:/Program Files/Git/mingw64/libexec/git-core
     const r = await settle("git", ["--exec-path"]);
     const m = /^(.*?)\/(mingw64|mingw32|clangarm64)\/libexec\/git-core$/i.exec(r.stdout.trim().replace(/\\/g, "/"));
     if (r.code === 0 && m && (await works(`${m[1]}/usr/bin/sh.exe`))) return `${m[1]}/usr/bin/sh.exe`;
-  } else {
-    const r = await settle("where.exe", [name]);
-    const lines = r.code === 0 ? r.stdout.split("\n").map((l) => l.trim().replace(/\\/g, "/")).filter(isAbsolute) : [];
-    const hit = lines.find((l) => /\.exe$/i.test(l)) ?? lines.find((l) => /\.(cmd|bat)$/i.test(l));
-    if (hit) return hit;
+    for (const path of windowsPlaces(name)) if (await works(path)) return path;
+    return (await where("sh")).find((l) => /\/sh\.exe$/i.test(l)) ?? null;
   }
-  for (const path of windowsPlaces(name)) if (await works(path)) return path;
-  if (name === "sh") {
-    const r = await settle("where.exe", ["sh"]);
-    const hit = r.code === 0 ? r.stdout.split("\n").map((l) => l.trim().replace(/\\/g, "/")).find((l) => /\/sh\.exe$/i.test(l)) : null;
-    if (hit) return hit;
+  const hits = await where(name), places = windowsPlaces(name);
+  // Any .exe, wherever it is, before a .cmd. A where.exe hit is only taken once it runs.
+  for (const path of [...hits, ...places]) if (/\.exe$/i.test(path) && (await works(path))) return path;
+  const shims = [...new Set([...hits, ...places])].filter((l) => /\.(cmd|bat)$/i.test(l));
+  for (const shim of shims) {
+    if (!PACKAGES[name]) { if (hits.includes(shim) || (await works(shim))) return shim; continue; }
+    // An agent gets its message as an argument: only the real program behind the shim will do.
+    const real = await unshim(name, shim);
+    if (real) return real;
+    let there = hits.includes(shim);
+    try { there ||= (await readTextFile(shim)) != null; } catch {}
+    if (there) shimmed.set(keyFor(name), shim);
   }
   return null;
 }

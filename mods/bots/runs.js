@@ -103,6 +103,7 @@ export async function runAutomation(b, a) {
     await start([`bot=${b.slug}`, `run=${id}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name), "--session-id", session,
       "--", `[Herdr time: ${isoNow().replace("T", " ").slice(0, 16)}]\n${ownRun(a)}`]);
   } catch (e) {
+    if (e?.unsure) throw e; // it may be running: it stays on the list, and tickRuns sees how it ends
     await update(runsPath(b), (list) => (list.some((r) => r.id === id) ? list.filter((r) => r.id !== id) : undefined));
     await finish(b, { id, name: a.name, session, at: Date.now() }, "failed", `"${a.name}" couldn't start. ${e?.message ?? e}`);
     throw e;

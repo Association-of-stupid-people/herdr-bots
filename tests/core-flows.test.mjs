@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
@@ -26,7 +26,7 @@ test("a worker takes a Windows path, %USERPROFILE% and $HOME", async () => {
   const [S, b] = await bots("scout");
   const W = await mod("bots/work.js");
   const file = join(b.home, "workers", "1.json");
-  for (const [project, said] of [["C:\\nowhere", /no folder C:\\nowhere/], ["%USERPROFILE%/nowhere", new RegExp(`no folder ${fake.home}/nowhere`)], ["$HOME/nowhere", new RegExp(`no folder ${fake.home}/nowhere`)]]) {
+  for (const [project, said] of [["C:\\nowhere", /no folder C:[\\/]nowhere/], ["%USERPROFILE%/nowhere", new RegExp(`no folder ${fake.home}/nowhere`)], ["$HOME/nowhere", new RegExp(`no folder ${fake.home}/nowhere`)]]) {
     await put(file, { n: 1, project, spec: "x", status: "requested" });
     await W.tickWorkers(b, []);
     assert.match((await json(file)).error, said);
@@ -44,9 +44,9 @@ test("a failed hc send, kill or interrupt is told", async () => {
 
 test("a message isn't dropped silently when no terminal appears", async () => {
   const [S, b] = await bots("scout");
-  S.registerAgents([{ key: "sleep", installed: true, run: ["sleep"] }]);
-  fake.commands.sleep = () => ({ code: 0, stdout: "", stderr: "" });
-  b.agent = "sleep";
+  // A made-up agent, named by a full path so nothing has to be on PATH; hc is faked, so nothing runs.
+  S.registerAgents([{ key: "nobody", installed: true, run: [join(fake.bin, "nobody")] }]);
+  b.agent = "nobody";
   await assert.rejects(S.send(b, "hi"), /not sent/);
 });
 
@@ -162,4 +162,86 @@ test("saving a bot doesn't undo what another copy wrote", async () => {
   await S.saveMeta(b, { paused: true });
   const d = await json(join(b.home, "bot.json"));
   assert.deepEqual([d.color, d.chats.length, d.paused], ["#000000", 1, true]);
+});
+
+test("a jump of the clock doesn't end a running program", async () => {
+  reset();
+  const { exec, sweep } = await mod("bots/win.js");
+  let finish, done;
+  fake.commands.slow = () => new Promise((r) => { finish = r; });
+  const slow = exec("slow", [], { timeout: 1000 }).then((r) => (done = r));
+  sweep(Date.now() + 3600000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(done, undefined);
+  finish({ code: 0, stdout: "made it", stderr: "" });
+  assert.equal((await slow).stdout, "made it");
+});
+
+const gaveUp = () => ({ code: 124, stdout: "", stderr: "" });
+
+test("a worktree add that was given up on is not run again, and each step renews the mark", async () => {
+  const [, b] = await bots("scout");
+  const W = await mod("bots/work.js");
+  const file = join(b.home, "workers", "1.json"), adds = [];
+  await put(file, { n: 1, project: fake.home, spec: "x", status: "requested" });
+  let code = 1;
+  fake.commands.git = async (args) => {
+    if (args.includes("--show-toplevel")) return { code: 0, stdout: `${fake.home}\n`, stderr: "" };
+    if (args.includes("add")) {
+      adds.push((await json(file)).starting);
+      await new Promise((r) => setTimeout(r, 5));
+      return adds.length === 1 ? { code, stdout: "", stderr: "branch exists" } : gaveUp();
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await W.tickWorkers(b, []);
+  assert.equal(adds.length, 2);
+  assert.ok(adds[1] > adds[0], "renewed between the two");
+  assert.match((await json(file)).error, /may still finish/);
+  adds.length = 0; code = 124;
+  await put(file, { n: 1, project: fake.home, spec: "x", status: "requested" });
+  await W.tickWorkers(b, []);
+  assert.equal(adds.length, 1);
+});
+
+test("a send that was given up on is not sent again", async () => {
+  const [, a, b] = await bots("asker", "doer");
+  const W = await mod("bots/work.js"), M = await mod("bots/mail.js");
+  let sends = 0;
+  fake.commands.hc = (args) => (args[0] === "send" ? (sends++, gaveUp()) : hcOk());
+  const file = join(b.home, "workers", "1.json");
+  await put(file, { n: 1, status: "asked", session: "s", folder: fake.home, message: "yes" });
+  fake.terminals = [{ ...live(b, { worker: "1" }), status: "idle" }];
+  await W.tickWorkers(b, []);
+  assert.equal((await json(file)).message, null);
+  fake.terminals = [live(a)];
+  sends = 0;
+  assert.equal(await M.mail(a, "report"), "unsure");
+  assert.equal(await M.held(a), 0);
+  assert.equal(sends, 1);
+});
+
+test("recovering keeps the older message beside a newer one of the same name", async () => {
+  const [S, a] = await bots("asker");
+  const dir = join(a.home, "outbox");
+  await put(join(dir, ".sending-1.json"), { to: "x", body: "older" });
+  old(join(dir, ".sending-1.json"));
+  await put(join(dir, "1.json"), { to: "x", body: "newer" });
+  await S.recover(dir, "sending");
+  assert.deepEqual(readdirSync(dir).sort(), ["1.json", "1.r1.json"]);
+  assert.equal((await json(join(dir, "1.r1.json"))).body, "older");
+  assert.equal((await json(join(dir, "1.json"))).body, "newer");
+});
+
+test("one answer that can't be given doesn't lose the others", async () => {
+  const [, a, c, b] = await bots("asker", "other", "doer");
+  const M = await mod("bots/mail.js");
+  const path = join(state(b), "requests.json");
+  const request = (from) => ({ from: from.slug, fromName: from.name, type: "question", subject: from.slug, chat: "home", at: Date.now() - 600000 });
+  await put(path, [request(a), request(c)]);
+  a.paused = c.paused = true;
+  mkdirSync(join(state(a), "mail-queue.jsonl"), { recursive: true });
+  await assert.rejects(M.settleRequests(b, [a, b, c]));
+  assert.deepEqual((await json(path)).map((r) => r.from), ["asker"]);
+  assert.equal(await M.held(c), 1);
 });

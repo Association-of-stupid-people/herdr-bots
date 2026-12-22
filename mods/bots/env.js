@@ -4,7 +4,7 @@
 // agent is installed; git, opencode and gh only switch features on. Nothing here calls sh on Windows.
 
 import { home, terminals } from "herdr";
-import { exec, find, forget, platform, IS_WINDOWS } from "./win.js";
+import { exec, find, forget, platform, shimOf, IS_WINDOWS } from "./win.js";
 
 /** Thrown before anything is started, when a program it needs is missing. `tool`: its key. */
 export class NotReady extends Error {
@@ -12,11 +12,23 @@ export class NotReady extends Error {
 }
 
 const KEYS = ["hc", "sh", "claude", "git", "opencode", "gh"];
+// The PortableGit install.ps1 pins (a test holds them equal): downloaded, checked, then run.
+const GIT_TAG = "v2.56.1.windows.2";
+const GIT_BUILDS = {
+  x64: ["PortableGit-2.56.1.2-64-bit.7z.exe", "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"],
+  arm64: ["PortableGit-2.56.1.2-arm64.7z.exe", "6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e"],
+};
 const PORTABLE_GIT = `if (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id Git.Git -e --source winget }
-else { $r = Invoke-RestMethod https://api.github.com/repos/git-for-windows/git/releases/latest
-  $a = $r.assets | Where-Object { $_.name -like 'PortableGit-*-64-bit.7z.exe' } | Select-Object -First 1
-  $f = Join-Path $env:TEMP $a.name; Invoke-WebRequest $a.browser_download_url -OutFile $f
-  & $f -y ('-o' + (Join-Path $env:LOCALAPPDATA 'herdr-bots\\git')) | Out-Null }`;
+else { $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+  $b = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { '${GIT_BUILDS.arm64.join("', '")}' } else { '${GIT_BUILDS.x64.join("', '")}' }
+  $f = Join-Path $env:TEMP $b[0]
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  Invoke-WebRequest -UseBasicParsing -Uri ('https://github.com/git-for-windows/git/releases/download/${GIT_TAG}/' + $b[0]) -OutFile $f
+  if ((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant() -ne $b[1]) { Remove-Item -LiteralPath $f; throw 'The download does not match the pinned SHA-256, so it was not run.' }
+  $to = Join-Path $env:LOCALAPPDATA 'herdr-bots\\git'
+  $p = Start-Process -FilePath $f -ArgumentList ('-o"' + $to + '"'), '-y' -Wait -PassThru
+  Remove-Item -LiteralPath $f
+  if ($p.ExitCode -ne 0) { throw 'Unpacking Git failed.' } }`;
 const LINUX_GIT = "if command -v apt-get >/dev/null; then sudo apt-get install -y git; elif command -v dnf >/dev/null; then sudo dnf install -y git; elif command -v pacman >/dev/null; then sudo pacman -S --noconfirm git; elif command -v zypper >/dev/null; then sudo zypper install -y git; else echo 'Install git with your package manager.'; fi";
 
 // The official way to get each tool here: { name, why, fix: { label, url, command } }.
@@ -102,13 +114,17 @@ const SAY = {
   claude: "Claude Code isn't installed. Install it from Setup, then send again.",
   opencode: "OpenCode isn't installed. Install it from Setup, or give this bot another agent.",
 };
+// An npm shim with nothing behind it that can be started safely is not "not installed".
+const missing = (agent, program) => (shimOf(program)
+  ? `${SAY[agent]?.split(" isn't")[0] ?? program} here is only an npm .cmd file (${shimOf(program)}), which Herdr can't safely send a message through. Install the native ${SAY[agent]?.split(" isn't")[0] ?? program} from Setup.`
+  : SAY[agent] ?? `${program} isn't installed. Install it, or give this bot another agent.`);
 /**
  * Throws NotReady unless hc (and, on Windows, sh) and `agent`'s program are there.
  * `agent`: null when nothing new starts. `program`: what that agent runs, when not its key.
  */
 export async function need(agent, program = agent) {
   for (const key of ["hc", ...(IS_WINDOWS ? ["sh"] : [])]) if (!(await find(key))) throw new NotReady(key, SAY[key]);
-  if (agent && !(await find(program))) throw new NotReady(agent, SAY[agent] ?? `${program} isn't installed. Install it, or give this bot another agent.`);
+  if (agent && !(await find(program))) throw new NotReady(agent, missing(agent, program));
 }
 
 // What the terminal runs for a tool, or an error saying what to do by hand.

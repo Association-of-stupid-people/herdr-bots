@@ -16,7 +16,7 @@
 // A bot has one Home Chat (bot.json `session`) and any number of side chats
 // (`chats`: [{ id, title, session }]); every function here takes the chat's id.
 
-import { exec, find } from "./win.js";
+import { exec, find, argvOf, CMD_REFUSED, IS_WINDOWS } from "./win.js";
 import { need, noteAgents } from "./env.js";
 import { home, readTextFile, writeTextFile, terminals } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
@@ -100,6 +100,14 @@ export async function modelsOf(agent) {
 // ---- bots ----
 
 const why = (r, otherwise) => (r.stderr || r.stdout).trim() || otherwise;
+/**
+ * The error for a program that failed. `unsure`: it was given up on and may still finish, so
+ * what it did must never be sent or run again by itself.
+ */
+export function failed(r, otherwise) {
+  if (r.code !== 124) return new Error(why(r, otherwise));
+  return Object.assign(new Error("It took too long to answer, and may still go through. Check its terminal before trying again."), { unsure: true });
+}
 
 let lastBots = [];
 /**
@@ -199,8 +207,11 @@ function sessionOf(b, chat) {
 
 /** Starts a program in a core terminal that has no pane, with these labels. */
 export async function start(labels, cwd, argv) {
+  argv = [...argvOf(argv[0]), ...argv.slice(1)];
+  // A bare agent name would be found as its .cmd on Windows, and cmd.exe would read the message.
+  if (IS_WINDOWS && /(^(claude|opencode)$)|\.(cmd|bat)$/i.test(argv[0]) && argv.some((a) => /[\r\n]/.test(a))) throw new Error(CMD_REFUSED);
   const r = await exec("hc", ["run", "--bg", "--json", "--no-parent", ...labels.flatMap((l) => ["--label", l]), "--cwd", cwd, "--", ...argv], { timeout: 60000 });
-  if (r.code !== 0) throw new Error(why(r, "hc run failed"));
+  if (r.code !== 0) throw failed(r, "hc run failed");
 }
 
 const files = new Map(); // Claude session id -> its file, once it exists
@@ -329,7 +340,7 @@ async function launchScreen(b, chat, text) {
 
 async function type(t, text) {
   const r = await exec("hc", ["send", "--", t.address, text]);
-  if (r.code !== 0) throw new Error(why(r, "hc send failed"));
+  if (r.code !== 0) throw failed(r, "hc send failed");
 }
 // Ends or interrupts a terminal. A failure matters only while the terminal is still live.
 async function signal(t, how = "kill") {
@@ -378,19 +389,75 @@ export async function screenAt(address, lines = 40) {
   return r.code === 0 ? r.stdout : "";
 }
 
-/** True when a screen shows Claude Code's first-run question: "Is this a project you trust?" */
-export const asksTrust = (screen) => /trust this folder/i.test(screen) && /Enter to confirm/i.test(screen);
+// The lines of the dialog at the bottom of a screen: what follows its last rule, without box borders.
+function dialogOf(screen) {
+  const lines = String(screen ?? "").split("\n").map((l) => l.trim());
+  let from = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (/^[╭┌]?[─━]{10,}/.test(lines[i])) { from = i; break; }
+  return lines.slice(from + 1).map((l) => l.replace(/^[│|]/, "").replace(/[│|]$/, "").trim());
+}
+// A question with "No, exit" and a yes under the marker ❯, waiting for enter: { lines, yes, chosen, below }.
+function choiceOf(screen, yes) {
+  const lines = dialogOf(screen);
+  const at = (re) => lines.findIndex((l) => re.test(l.replace(/^❯\s*/, "").replace(/^\d\.\s*/, "")));
+  const y = at(yes), n = at(/^No, (exit|quit)/i);
+  if (y < 0 || n < 0 || !/enter to confirm/i.test(lines.slice(Math.max(y, n) + 1).join(" "))) return null;
+  return { lines, yes: lines[y].startsWith("❯"), below: y > n };
+}
 
 /**
- * Answers that question with "Yes, I trust this folder", for the owner who just
- * said so with a button. The marker ❯ sits on the chosen answer; "No, exit" comes first.
+ * Claude Code's question before it works in a new folder ("Trust this folder?", "Is this a project
+ * you trust?"), or null. `folder`: the lines that name it (a long path wraps). `yes`: the marker is
+ * on the yes answer; `below`: that answer is under "No, exit".
  */
-export async function trustAt(address) {
-  const screen = await screenAt(address);
-  if (!asksTrust(screen)) return;
-  const onYes = screen.split("\n").some((l) => l.includes("❯") && /Yes, I trust/i.test(l));
-  const r = await exec("hc", ["keys", address, ...(onYes ? [] : ["down"]), "enter"]);
-  if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc keys failed");
+export function trustPrompt(screen) {
+  const q = choiceOf(screen, /^Yes, (I trust|proceed)/i);
+  if (!q || !q.lines.some((l) => /trust this folder|trust the files|project you (created|trust)/i.test(l))) return null;
+  const from = q.lines.findIndex((l) => /^([\/~]|[A-Za-z]:[\\/]|\\\\)/.test(l));
+  const folder = [];
+  for (let i = from; from >= 0 && i < q.lines.length && q.lines[i]; i++) folder.push(q.lines[i]);
+  return { folder, yes: q.yes, below: q.below };
+}
+export const asksTrust = (screen) => Boolean(trustPrompt(screen));
+/** The warning Claude Code shows once before it first runs in Bypass Permissions mode (Full access). */
+export const asksBypass = (screen) => Boolean(choiceOf(screen, /^Yes, I accept/i)) && /Bypass Permissions mode/i.test(screen);
+
+const slashes = (p) => String(p ?? "").replace(/\\/g, "/");
+/** True when two paths name the same folder, as written (~, slashes and, on Windows, case aside). */
+export function samePath(a, b) {
+  const norm = (p) => { const s = slashes(p).replace(/^~(?=$|\/)/, () => slashes(home())).replace(/(?<=.)\/+$/, ""); return IS_WINDOWS ? s.toLowerCase() : s; };
+  return Boolean(a) && Boolean(b) && norm(a) === norm(b);
+}
+// Whether the dialog's folder lines are `folder`: a wrapped path may or may not have had a space at the break.
+function shows(lines, folder) {
+  let tries = [""];
+  for (const [i, l] of lines.slice(0, 6).entries()) tries = tries.flatMap((t) => (i ? [t + l, `${t} ${l}`] : [l]));
+  return tries.some((t) => samePath(t, folder));
+}
+
+/**
+ * Answers that question with "Yes, I trust this folder". `folder`: answered only when the screen
+ * names exactly this one. The screen is read right before the keys and looked at after. Returns
+ * true when the question is gone, false when it wasn't answered or is still there.
+ */
+export async function trustAt(address, folder) {
+  const read = async () => { const q = trustPrompt(await screenAt(address)); return q && (!folder || shows(q.folder, folder)) ? q : null; };
+  const press = async (key) => {
+    const r = await exec("hc", ["keys", address, key]);
+    if (r.code !== 0) throw failed(r, "hc keys failed");
+    await exec("sleep", ["0.3"]);
+  };
+  let q = await read();
+  if (!q) return false;
+  // "No, exit" is the chosen one at first.
+  if (!q.yes) { await press(q.below ? "down" : "up"); q = await read(); }
+  if (!q?.yes) return false;
+  await press("enter");
+  for (let i = 0; i < 10; i++) {
+    if (!trustPrompt(await screenAt(address))) return true;
+    await exec("sleep", ["0.3"]);
+  }
+  return false;
 }
 
 /**
@@ -867,10 +934,16 @@ export async function purposeOf(b) {
 /** Whoever renames a file first owns it: how several copies of the mod do a thing once. */
 export async function claim(path, claimed) {
   // The touch marks when it was claimed, for `recover`.
-  const r = await exec("sh", ["-c", '[ -f "$1" ] && mv "$1" "$2" && { touch "$2"; true; }', "sh", path, claimed]);
+  // Touched first (-c: never created), so it is never seen claimed and old. A claim still there is not
+  // written over: it waits for `recover`.
+  const r = await exec("sh", ["-c", '[ -f "$1" ] && [ ! -e "$2" ] && touch -c "$1" && mv "$1" "$2"', "sh", path, claimed]);
   return r.code === 0;
 }
-/** Puts back the files claimed as `.<mark>-<name>` over ten minutes ago: whoever had them never finished (the app closed). */
+/**
+ * Puts back the files claimed as `.<mark>-<name>.json` over ten minutes ago: whoever had them never
+ * finished (the app closed). When a newer file has the name, the older one comes back as
+ * `<name>.r<n>.json`: both are kept.
+ */
 export async function recover(dir, mark) {
-  await exec("sh", ["-c", 'for f in "$1/.$2-"*; do [ -f "$f" ] && [ -n "$(find "$f" -mmin +10)" ] || continue; to="$1/${f##*/.$2-}"; if [ -e "$to" ]; then rm -f "$f"; else mv "$f" "$to"; fi; done; true', "sh", dir, mark]);
+  await exec("sh", ["-c", 'for f in "$1/.$2-"*.json; do [ -f "$f" ] && [ -n "$(find "$f" -mmin +10)" ] || continue; name=${f##*/.$2-}; to="$1/$name"; n=1; while [ -e "$to" ]; do to="$1/${name%.json}.r$n.json"; n=$((n+1)); done; mv "$f" "$to"; done; true', "sh", dir, mark]);
 }
