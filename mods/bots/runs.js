@@ -17,11 +17,12 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile, terminals } from "herdr";
-import { put, send, start, stateDir, readJsonDir, claim, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, limitOf, isoNow, HOME } from "./store.js";
+import { put, send, start, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, limitOf, isoNow, HOME } from "./store.js";
 import { uuid, identity, quiet } from "./bot.js";
 import { parse, latestDue } from "./cron.js";
 import { mail } from "./mail.js";
 import { guard } from "./memory.js";
+import { need } from "./env.js";
 
 /** How late a scheduled run may start (Orca's missed-run grace), and how long one may take. */
 const GRACE_MIN = 722, RUN_LIMIT = 30 * 60000;
@@ -61,7 +62,9 @@ export async function removeAutomation(b, a) {
 
 const append = async (b, file, row) => {
   await exec("mkdir", ["-p", stateDir(b)]);
-  await exec("sh", ["-c", 'printf "%s\\n" "$1" >> "$2"; tail -n 400 "$2" > "$2.tmp" && mv "$2.tmp" "$2"', "sh", JSON.stringify(row), `${stateDir(b)}/${file}`]);
+  // Trimmed only when well over, so a row another copy appends meanwhile is rarely in the way.
+  const r = await exec("sh", ["-c", 'printf "%s\\n" "$1" >> "$2" || exit 1; if [ "$(wc -l < "$2")" -gt 500 ]; then tail -n 400 "$2" > "$2.$$" && mv "$2.$$" "$2"; fi', "sh", JSON.stringify(row), `${stateDir(b)}/${file}`]);
+  if (r.code !== 0) throw new Error(r.stderr.trim() || `Couldn't write ${file}.`);
 };
 const rowsOf = async (b, file) => ((await readTextFile(`${stateDir(b)}/${file}`)) ?? "").split("\n").filter(Boolean)
   .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
@@ -91,16 +94,16 @@ export async function runAutomation(b, a) {
     await append(b, "run-history.jsonl", { at: Date.now(), name: a.name, outcome: "started", note: "In the Home Chat." });
     return "home";
   }
-  await brief(b);
   const id = uuid().slice(0, 8), session = uuid();
-  const list = await running(b);
-  await exec("mkdir", ["-p", stateDir(b)]);
-  await put(runsPath(b), JSON.stringify([...list, { id, name: a.name, session, at: Date.now(), react: a.react }]));
   try {
-    await start([`bot=${b.slug}`, `run=${id}`], b.home, ["claude", ...claudeFlags(b), "--append-system-prompt", identity(b.name), "--session-id", session,
+    await need("claude");
+    await brief(b);
+    await exec("mkdir", ["-p", stateDir(b)]);
+    await update(runsPath(b), (list) => [...list, { id, name: a.name, session, at: Date.now(), react: a.react }]);
+    await start([`bot=${b.slug}`, `run=${id}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name), "--session-id", session,
       "--", `[Herdr time: ${isoNow().replace("T", " ").slice(0, 16)}]\n${ownRun(a)}`]);
   } catch (e) {
-    await put(runsPath(b), JSON.stringify((await running(b)).filter((r) => r.id !== id)));
+    await update(runsPath(b), (list) => (list.some((r) => r.id === id) ? list.filter((r) => r.id !== id) : undefined));
     await finish(b, { id, name: a.name, session, at: Date.now() }, "failed", `"${a.name}" couldn't start. ${e?.message ?? e}`);
     throw e;
   }
@@ -142,13 +145,19 @@ export async function tickRuns(b) {
   try { await writeTextFile(path, JSON.stringify(left), raw); } catch { return []; } // another copy has them
   const arrived = [];
   for (const { r, t } of over) {
-    const said = (await sessionFile(r.session)) ? [...(await claudeTranscript(r.session, 80))].reverse().find((i) => i.kind === "text" || i.kind === "limit") : null;
-    if (t) { try { await exec("hc", ["kill", t.address]); } catch {} }
-    try { await guard(b, `Automation ${r.name}`); } catch {}
-    const late = Date.now() - r.at >= RUN_LIMIT;
-    const row = said?.kind === "text" && !late ? await finish(b, r, "finished", said.text)
-      : await finish(b, r, "failed", said?.kind === "limit" ? `"${r.name}" stopped at the usage limit.` : late ? `"${r.name}" ran too long and was stopped.` : `"${r.name}" ended before it finished.`);
-    if (row) arrived.push(row);
+    try {
+      if (t) {
+        const k = await exec("hc", ["kill", t.address]);
+        // Still running: it stays on the list and is ended next time.
+        if (k.code !== 0 && runTerm(b, r.id)) { await update(path, (now) => [...now, r]); continue; }
+      }
+      const said = (await sessionFile(r.session)) ? [...(await claudeTranscript(r.session, 80))].reverse().find((i) => i.kind === "text" || i.kind === "limit") : null;
+      try { await guard(b, `Automation ${r.name}`); } catch {}
+      const late = Date.now() - r.at >= RUN_LIMIT;
+      const row = said?.kind === "text" && !late ? await finish(b, r, "finished", said.text)
+        : await finish(b, r, "failed", said?.kind === "limit" ? `"${r.name}" stopped at the usage limit.` : late ? `"${r.name}" ran too long and was stopped.` : `"${r.name}" ended before it finished.`);
+      if (row) arrived.push(row);
+    } catch (e) { arrived.push({ name: r.name, outcome: "failed", text: `"${r.name}": its result couldn't be recorded. ${e?.message ?? e}` }); }
   }
   return arrived;
 }
@@ -165,13 +174,19 @@ const schedulePath = (b) => `${stateDir(b)}/schedule.json`;
  * recorded as missed. One-time runs wait for a paused bot and then run, however late.
  */
 export async function runDue(b) {
+  const failed = [];
+  await recover(`${b.home}/automations`, "ran");
   const all = (await listAutomations(b)).filter((a) => a.enabled && a.valid && a.prompt.trim());
   if (!b.paused) {
     for (const a of all.filter((x) => x.at != null && x.at <= Date.now())) {
-      const claimed = `${b.home}/automations/.ran-${a.file}`;
-      if (!(await claim(`${b.home}/automations/${a.file}`, claimed))) continue;
-      try { await runAutomation(b, a); } catch {}
-      await exec("rm", ["-f", claimed]);
+      const file = `${b.home}/automations/${a.file}`, claimed = `${b.home}/automations/.ran-${a.file}`;
+      if (!(await claim(file, claimed))) continue;
+      try { await runAutomation(b, a); await exec("rm", ["-f", claimed]); }
+      catch (e) {
+        // It didn't run: the reminder stays, and is tried again.
+        await exec("mv", [claimed, file]);
+        failed.push({ name: a.name, outcome: "failed", text: `"${a.name}" couldn't start. ${e?.message ?? e}` });
+      }
     }
   }
   const autos = all.filter((a) => a.at == null);
@@ -182,7 +197,7 @@ export async function runDue(b) {
     const old = await readTextFile(`${b.home}/automations/.state.json`);
     if (old != null) { await put(path, old); raw = old; await exec("rm", ["-f", `${b.home}/automations/.state.json`]); }
   }
-  if (!autos.length && raw == null) return [];
+  if (!autos.length && raw == null) return failed;
   let state = {};
   try { state = JSON.parse(raw ?? "{}"); } catch {}
   const now = Date.now(), due = [], skipped = [], nextState = {};
@@ -197,10 +212,9 @@ export async function runDue(b) {
     else due.push(a);
   }
   const text = JSON.stringify(nextState);
-  if (text === (raw ?? "{}")) return [];
-  try { await writeTextFile(path, text, raw); } catch { return []; } // another copy got there first
+  if (text === (raw ?? "{}")) return failed;
+  try { await writeTextFile(path, text, raw); } catch { return failed; } // another copy got there first
   for (const [a, why] of skipped) await append(b, "run-history.jsonl", { at: now, name: a.name, outcome: "skipped", note: why });
-  const failed = [];
   for (const a of due) {
     try { await runAutomation(b, a); } catch (e) { failed.push({ name: a.name, outcome: "failed", text: `"${a.name}" couldn't start. ${e?.message ?? e}` }); }
   }

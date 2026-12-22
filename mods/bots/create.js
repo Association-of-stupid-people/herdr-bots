@@ -1,7 +1,7 @@
 // Making bots: from the New bot dialog, a template, another bot's proposal, a package another
 // Herdr made, or what a bot in another app wrote out for the move. Also a bot's own picture.
 
-import { exec } from "./win.js";
+import { exec, find, platform, powershell, IS_WINDOWS } from "./win.js";
 import { home, appHome, readTextFile } from "herdr";
 import { put, saveMeta, isoNow } from "./store.js";
 import { root, slugify, soulStarter, MEMORY_STARTER } from "./bot.js";
@@ -50,10 +50,28 @@ export async function createBot(spec, bots) {
       JSON.stringify({ name: `${tp.name}: ${s.what}`, cron: s.rrule, prompt: s.prompt, enabled: false }, null, 2) + "\n");
   }
   for (const f of spec.files ?? []) { await exec("mkdir", ["-p", `${dir}/${f.path}`.replace(/\/[^/]+$/, "")]); await put(`${dir}/${f.path}`, f.text); }
-  if (spec.copy) { await exec("mkdir", ["-p", `${dir}/${spec.copy.to}`]); await exec("cp", ["-R", `${spec.copy.from}/.`, `${dir}/${spec.copy.to}/`]); }
+  if (spec.copy) {
+    await exec("mkdir", ["-p", `${dir}/${spec.copy.to}`]);
+    const r = await exec("cp", ["-R", `${spec.copy.from}/.`, `${dir}/${spec.copy.to}/`], { timeout: 5 * 60000 });
+    if (r.code !== 0) throw new Error(`Couldn't copy the old bot's files: ${r.stderr.trim() || "cp failed"}`);
+  }
   if (spec.picture) await exec("cp", [`${appHome()}/${spec.picture}`, `${dir}/avatar.png`]);
   await put(`${dir}/bot.json`, JSON.stringify(meta, null, 2) + "\n");
   return slug;
+}
+
+// Git for Windows may lack unzip, and so may a small Linux.
+async function unpack(zip, dir) {
+  const slow = { timeout: 5 * 60000 };
+  let r = await exec("unzip", ["-qo", zip, "-d", dir], slow);
+  if (r.code === 127) {
+    r = IS_WINDOWS ? await powershell("unzip", "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force", [zip, dir], slow)
+      : await exec("sh", ["-c", 'command -v python3 >/dev/null 2>&1 || { echo "Install unzip to import a zip." >&2; exit 2; }; python3 -I -m zipfile -e "$1" "$2"', "sh", zip, dir], slow);
+  }
+  if (r.code !== 0) {
+    await exec("rm", ["-rf", dir]);
+    throw new Error(r.code === 2 && r.stderr.includes("Install unzip") ? "Install unzip to import a zip." : "That zip couldn't be opened.");
+  }
 }
 
 /**
@@ -65,8 +83,7 @@ export async function importPackage(path, bots) {
   if (/\.zip$/i.test(path)) {
     dir = `${home()}/.herdr/bots-state/.import-${Date.now()}`;
     await exec("mkdir", ["-p", dir]);
-    const r = await exec("unzip", ["-qo", path, "-d", dir]);
-    if (r.code !== 0) throw new Error("That zip couldn't be opened.");
+    await unpack(path, dir);
   }
   let manifest = null;
   try { manifest = JSON.parse((await readTextFile(`${dir}/manifest.json`)) ?? "null"); } catch {}
@@ -79,9 +96,10 @@ export async function importPackage(path, bots) {
   for (let n = 2; bots.some((b) => b.name.toLowerCase() === name.toLowerCase()); n++) name = `${String(from.name ?? "Imported bot").trim()} ${n}`;
   const slug = freeSlug(name, bots), home_ = `${root(home())}/${slug}`;
   await exec("mkdir", ["-p", `${home_}/memory`, `${home_}/items`, `${home_}/automations`, `${home_}/outbox`, `${home_}/workers`, `${home_}/requests`, `${home_}/.claude/skills`]);
-  await exec("sh", ["-c", `cd "$1"; cp SOUL.md "$2/" 2>/dev/null; cp avatar.png "$2/" 2>/dev/null
+  const copied = await exec("sh", ["-c", `cd "$1" || exit 1; cp SOUL.md "$2/" 2>/dev/null; cp avatar.png "$2/" 2>/dev/null
 [ -d skills ] && cp -R skills/. "$2/.claude/skills/"; [ -d .claude/skills ] && cp -R .claude/skills/. "$2/.claude/skills/"
-for f in memory/*.md; do [ -f "$f" ] && cp "$f" "$2/memory/"; done; [ -f MEMORY.md ] && cp MEMORY.md "$2/"; true`, "sh", dir, home_]);
+for f in memory/*.md; do [ -f "$f" ] && cp "$f" "$2/memory/"; done; [ -f MEMORY.md ] && cp MEMORY.md "$2/"; true`, "sh", dir, home_], { timeout: 5 * 60000 });
+  if (copied.code !== 0) throw new Error(`Couldn't copy the package: ${copied.stderr.trim() || "cp failed"}`);
   if ((await readTextFile(`${home_}/SOUL.md`)) == null) await put(`${home_}/SOUL.md`, soulStarter(name, from.purpose ?? ""));
   if ((await readTextFile(`${home_}/MEMORY.md`)) == null) await put(`${home_}/MEMORY.md`, MEMORY_STARTER);
   for (const s of manifest?.schedules ?? []) if (s?.name && s?.cron) await put(`${home_}/automations/${slugify(s.name)}.json`,
@@ -119,36 +137,104 @@ export async function importExport(folder, reply, name, bots) {
 export async function makePicture(file, key) {
   const ext = String(file).toLowerCase().split(".").pop();
   if (!["png", "jpg", "jpeg", "webp", "gif", "avif", "icns"].includes(ext)) throw new Error("Herdr can't read that image. Try PNG or JPEG.");
-  const size = Number((await exec("sh", ["-c", 'stat -f %z "$1" 2>/dev/null || stat -c %s "$1"', "sh", file])).stdout.trim());
+  const size = Number((await exec("sh", ["-c", 'stat -c %s "$1" 2>/dev/null || stat -f %z "$1"', "sh", file])).stdout.trim());
   if (size > 10 * 1024 * 1024) throw new Error("That image is over 10 MB.");
-  const dims = (await exec("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file])).stdout;
-  const w = Number(/pixelWidth: (\d+)/.exec(dims)?.[1]), h = Number(/pixelHeight: (\d+)/.exec(dims)?.[1]);
-  if (!w || !h) throw new Error("Herdr can't read that image. Try PNG or JPEG.");
-  if (Math.min(w, h) < 128) throw new Error("Too small. Use an image at least 128 px.");
-  const dir = `${appHome()}/bot-avatars`, name = `${slugify(key)}-${Date.now()}.png`, side = Math.min(w, h);
+  const dir = `${appHome()}/bot-avatars`, name = `${slugify(key)}-${Date.now()}.png`, out = `${dir}/${name}`;
   await exec("mkdir", ["-p", dir]);
-  let r = await exec("sips", ["-s", "format", "png", "-c", String(side), String(side), file, "--out", `${dir}/${name}`]);
-  if (r.code === 0) r = await exec("sips", ["-Z", "512", `${dir}/${name}`]);
-  if (r.code !== 0) throw new Error("Herdr can't read that image. Try PNG or JPEG.");
+  const os = await platform();
+  await (os === "windows" ? squareWindows : os === "macos" ? squareMac : squareLinux)(file, out);
   return `bot-avatars/${name}`;
 }
 
+const UNREADABLE = "Herdr can't read that image. Try PNG or JPEG.";
+const sized = (w, h) => {
+  if (!w || !h) throw new Error(UNREADABLE);
+  if (Math.min(w, h) < 128) throw new Error("Too small. Use an image at least 128 px.");
+  return Math.min(w, h);
+};
+async function squareMac(file, out) {
+  const dims = (await exec("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file])).stdout;
+  const side = sized(Number(/pixelWidth: (\d+)/.exec(dims)?.[1]), Number(/pixelHeight: (\d+)/.exec(dims)?.[1]));
+  let r = await exec("sips", ["-s", "format", "png", "-c", String(side), String(side), file, "--out", out]);
+  if (r.code === 0) r = await exec("sips", ["-Z", "512", out]);
+  if (r.code !== 0) throw new Error(UNREADABLE);
+}
+// ImageMagick: 7 is `magick`, 6 is `convert` and `identify`. [0]: the first frame of a GIF.
+async function squareLinux(file, out) {
+  const magick = await find("magick"), convert = magick ?? (await find("convert")), identify = magick ?? (await find("identify"));
+  if (!convert || !identify) throw new Error("Install ImageMagick to use your own picture.");
+  const dims = await exec(identify, [...(magick ? ["identify"] : []), "-format", "%w %h", `${file}[0]`]);
+  const [w, h] = dims.code === 0 ? dims.stdout.trim().split(/\s+/).map(Number) : [];
+  const side = sized(w, h);
+  const r = await exec(convert, [`${file}[0]`, "-gravity", "center", "-crop", `${side}x${side}+0+0`, "+repage", "-resize", "512x512", out]);
+  if (r.code !== 0) throw new Error(UNREADABLE);
+}
+// System.Drawing reads PNG, JPEG and GIF.
+async function squareWindows(file, out) {
+  const r = await powershell("square", `Add-Type -AssemblyName System.Drawing
+$i = [System.Drawing.Image]::FromFile($args[0])
+$s = [Math]::Min($i.Width, $i.Height)
+if ($s -lt 128) { 'small'; exit 0 }
+$b = New-Object System.Drawing.Bitmap 512, 512
+$g = [System.Drawing.Graphics]::FromImage($b)
+$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+$g.DrawImage($i, (New-Object System.Drawing.Rectangle 0, 0, 512, 512), [int](($i.Width - $s) / 2), [int](($i.Height - $s) / 2), $s, $s, [System.Drawing.GraphicsUnit]::Pixel)
+$b.Save($args[1], [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $b.Dispose(); $i.Dispose()
+'ok'`, [file, out]);
+  if (r.stdout.trim() === "small") throw new Error("Too small. Use an image at least 128 px.");
+  if (r.code !== 0 || r.stdout.trim() !== "ok") throw new Error(UNREADABLE);
+}
+
+// The person takes their time in a file window.
+const CHOOSING = { timeout: 60 * 60000 };
+// The system's own "choose a file" window. Returns the path, or null when cancelled.
+async function choose(title, patterns, macType) {
+  const os = await platform();
+  let r;
+  if (os === "macos") r = await exec("osascript", ["-e", `POSIX path of (choose file with prompt "${title}" of type {"${macType}"})`], CHOOSING);
+  else if (os === "windows") {
+    r = await powershell("choose", `Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = $args[0]; $d.Filter = $args[1]
+if ($d.ShowDialog() -ne 'OK') { exit 1 }
+$d.FileName`, [title, `${title}|${patterns.join(";")}`], CHOOSING);
+  } else {
+    r = await exec("sh", ["-c", `if command -v zenity >/dev/null 2>&1; then zenity --file-selection --title="$1" --file-filter="$2"
+elif command -v kdialog >/dev/null 2>&1; then kdialog --title "$1" --getopenfilename "$HOME" "$2"
+else exit 127; fi`, "sh", title, patterns.join(" ")], CHOOSING);
+    if (r.code === 127) throw new Error("Install zenity or kdialog to choose files, or drop the file here.");
+  }
+  // 1: closed or cancelled (macOS says "User canceled").
+  if (r.code !== 0 && r.code !== 1) throw new Error(r.stderr.trim() || "Couldn't open the file window.");
+  const path = r.code === 0 ? r.stdout.trim() : "";
+  return (os === "windows" ? path.replace(/\\/g, "/") : path) || null;
+}
 /** The system's own "choose a file" window, for a picture. Returns its path, or null when cancelled. */
-export async function chooseImage() {
-  const r = await exec("osascript", ["-e", 'POSIX path of (choose file with prompt "Choose a picture" of type {"public.image"})']);
-  return r.code === 0 ? r.stdout.trim() || null : null;
-}
+export const chooseImage = () => choose("Choose a picture", ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"], "public.image");
 /** The same, for a bot package. */
-export async function chooseZip() {
-  const r = await exec("osascript", ["-e", 'POSIX path of (choose file with prompt "Choose a bot package" of type {"public.zip-archive"})']);
-  return r.code === 0 ? r.stdout.trim() || null : null;
-}
+export const chooseZip = () => choose("Choose a bot package", ["*.zip"], "public.zip-archive");
+
 /** An image on the clipboard, saved as a PNG and returned as a path (null when there is none). */
 export async function clipboardImage() {
   const out = `${home()}/.herdr/bots-state/.paste-${Date.now()}.png`;
   await exec("mkdir", ["-p", `${home()}/.herdr/bots-state`]);
-  const r = await exec("osascript", ["-e", `set f to (open for access POSIX file "${out}" with write permission)`, "-e", "try", "-e", "write (the clipboard as «class PNGf») to f", "-e", "close access f",
-    "-e", "on error", "-e", "close access f", "-e", 'error "no image"', "-e", "end try"]);
+  const os = await platform();
+  let r;
+  if (os === "macos") {
+    r = await exec("osascript", ["-e", `set f to (open for access POSIX file "${out.replace(/["\\]/g, "\\$&")}" with write permission)`, "-e", "try", "-e", "write (the clipboard as «class PNGf») to f", "-e", "close access f",
+      "-e", "on error", "-e", "close access f", "-e", 'error "no image"', "-e", "end try"]);
+  } else if (os === "windows") {
+    r = await powershell("paste", `Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$i = [System.Windows.Forms.Clipboard]::GetImage()
+if ($i -eq $null) { exit 1 }
+$i.Save($args[0], [System.Drawing.Imaging.ImageFormat]::Png)`, [out]);
+  } else {
+    r = await exec("sh", ["-c", `if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-paste >/dev/null 2>&1; then wl-paste -t image/png > "$1" 2>/dev/null
+elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -t image/png -o > "$1" 2>/dev/null
+else exit 127; fi; [ -s "$1" ]`, "sh", out]);
+    if (r.code === 127) throw new Error("Install wl-clipboard or xclip to paste pictures.");
+  }
   if (r.code !== 0) { await exec("rm", ["-f", out]); return null; }
   return out;
 }

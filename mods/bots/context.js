@@ -122,7 +122,7 @@ addRider(async (b, chat, opts) => {
     for (const c of rest.slice(0, 20)) {
       const file = await sessionFile(c.session);
       if (!file) continue;
-      const at = Number((await exec("sh", ["-c", 'stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"', "sh", file])).stdout.trim()) * 1000;
+      const at = Number((await exec("sh", ["-c", 'stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"', "sh", file])).stdout.trim()) * 1000;
       if (!at || Date.now() - at > 48 * 3600000) continue;
       const said = [...(await claudeTranscript(c.session, 30))].reverse().find((i) => i.kind === "text");
       rows.push([at, `chat:${c.id}  "${c.title.slice(0, 80)}"  ${ago(at)}${said ? `  last reply: "${said.text.replace(/\s+/g, " ").slice(0, 150)}"` : ""}${statusOf(b, c.id) === "working" ? "  working now" : ""}`]);
