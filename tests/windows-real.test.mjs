@@ -171,7 +171,7 @@ it("a bot is exported and imported again with no unzip", async () => {
   const zip = await W.exportBot(bot);
   assert.ok(existsSync(zip), `no zip at ${zip}`);
   assert.equal(readFileSync(zip).subarray(0, 2).toString(), "PK");
-  // Git has an unzip; without it PowerShell's Expand-Archive has to do.
+  // Git has an unzip; without it PowerShell has to do.
   const bin = (await find("sh")).replace(/\/sh\.exe$/i, "").replace(/(?<!\/usr)\/bin$/i, "/usr/bin");
   fake.commands[`${bin}/unzip.exe`] = () => ({ code: 127, stdout: "", stderr: "" });
   const slug = await C.importPackage(zip, [bot]);
@@ -242,7 +242,8 @@ it("an npm claude.cmd is started as node and its script, with the prompt unchang
   assert.ok(given, "hc run was not called");
   assert.ok(!/\.(cmd|bat)$/i.test(given[0]), `starts through ${given[0]}`);
   const run = spawnSync(given[0], given.slice(1), { encoding: "utf8" });
-  assert.equal(JSON.parse(run.stdout || "[]").at(-1), PROMPT, `status ${run.status}: ${show(run.stdout)} ${show(run.stderr)}`);
+  // A chat's first message carries the time in front.
+  assert.equal(String(JSON.parse(run.stdout || "[]").at(-1)).replace(/^\[Herdr time: [^\]\n]*\]\n/, ""), PROMPT, `status ${run.status}: ${show(run.stdout)} ${show(run.stderr)}`);
 });
 
 it("an npm claude.cmd with nothing behind it is not used, and the error says so", async () => {

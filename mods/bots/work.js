@@ -812,12 +812,24 @@ else echo "Install zip to export a bot." >&2; exit 1; fi
 cd /; rm -rf "$2"`, "sh", b.home, tmp, JSON.stringify(manifest, null, 2), out, IS_WINDOWS ? "windows" : ""], { timeout: 5 * 60000 });
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't write the zip.");
   if (r.stdout.includes("NOZIP")) {
-    const z = await powershell("zip", "Compress-Archive -Path (Join-Path $args[0] '*') -DestinationPath $args[1] -Force", [tmp, out], { timeout: 5 * 60000 });
+    const z = await powershell("zip", ZIP_FOLDER, [tmp, out], { timeout: 5 * 60000 });
     if (z.code !== 0) throw new Error(z.stderr.trim() || "Couldn't write the zip.");
     await exec("rm", ["-rf", tmp]);
   }
   return out;
 }
+
+// Zips $args[0]'s contents into $args[1]. Names are built while walking, not cut out of full paths (a
+// short 8.3 name shifts those), and use "/", which every unzip reads. Compress-Archive does neither.
+const ZIP_FOLDER = `Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+function Add-Tree($dir, $prefix) {
+  foreach ($i in Get-ChildItem -LiteralPath $dir -Force) {
+    if ($i.PSIsContainer) { Add-Tree $i.FullName ($prefix + $i.Name + '/') }
+    else { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $i.FullName, $prefix + $i.Name) }
+  }
+}
+$zip = [IO.Compression.ZipFile]::Open($args[1], 'Create')
+try { Add-Tree $args[0] '' } finally { $zip.Dispose() }`;
 
 /** How many of the bot's items want the owner: its questions. */
 export async function needsOf(b) {

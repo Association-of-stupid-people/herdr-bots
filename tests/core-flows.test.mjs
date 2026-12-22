@@ -26,17 +26,21 @@ test("a worker takes a Windows path, %USERPROFILE% and $HOME", async () => {
   const [S, b] = await bots("scout");
   const W = await mod("bots/work.js");
   const file = join(b.home, "workers", "1.json");
-  for (const [project, said] of [["C:\\nowhere", /no folder C:[\\/]nowhere/], ["%USERPROFILE%/nowhere", new RegExp(`no folder ${fake.home}/nowhere`)], ["$HOME/nowhere", new RegExp(`no folder ${fake.home}/nowhere`)]]) {
+  // Windows: slashes either way, and a home like C:\Users\RUNNER~1 is text, not a pattern.
+  const fwd = (s) => s.replaceAll("\\", "/"), here = `${fwd(fake.home)}/nowhere`;
+  for (const [project, said] of [["C:\\nowhere", "C:/nowhere"], ["%USERPROFILE%/nowhere", here], ["$HOME/nowhere", here]]) {
     await put(file, { n: 1, project, spec: "x", status: "requested" });
     await W.tickWorkers(b, []);
-    assert.match((await json(file)).error, said);
+    const { error } = await json(file);
+    assert.ok(fwd(error).includes(`no folder ${said}`), error);
   }
 });
 
 test("a failed hc send, kill or interrupt is told", async () => {
   const [S, b] = await bots("scout");
   fake.terminals = [live(b)];
-  fake.commands.hc = () => ({ code: 1, stdout: "", stderr: "daemon gone" });
+  // --version still answers: on Windows that is how hc is found at all.
+  fake.commands.hc = (args) => (args[0] === "--version" ? hcOk() : { code: 1, stdout: "", stderr: "daemon gone" });
   await assert.rejects(S.send(b, "hi"), /daemon gone/);
   await assert.rejects(S.interrupt(b), /daemon gone/);
   await assert.rejects(S.stop(b), /daemon gone/);
@@ -244,4 +248,15 @@ test("one answer that can't be given doesn't lose the others", async () => {
   await assert.rejects(M.settleRequests(b, [a, b, c]));
   assert.deepEqual((await json(path)).map((r) => r.from), ["asker"]);
   assert.equal(await M.held(c), 1);
+});
+
+test("a zip that can't be opened says what the program said", async () => {
+  await bots();
+  const C = await mod("bots/create.js");
+  const said = () => ({ code: 9, stdout: "", stderr: "End-of-central-directory\n signature not found" });
+  fake.commands.unzip = said;
+  // On Windows the tools are Git's, run by full path.
+  const { find } = await mod("bots/win.js");
+  if (process.platform === "win32") fake.commands[`${(await find("sh")).replace(/\/sh\.exe$/i, "").replace(/(?<!\/usr)\/bin$/i, "/usr/bin")}/unzip.exe`] = said;
+  await assert.rejects(C.importPackage(join(fake.home, "x.zip"), []), /couldn't be opened: End-of-central-directory signature not found/);
 });

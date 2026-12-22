@@ -60,17 +60,21 @@ export async function createBot(spec, bots) {
   return slug;
 }
 
+// Not Expand-Archive: with a short 8.3 name in the path (RUNNER~1) PowerShell 5.1 can refuse its own files.
+const EXTRACT = "Add-Type -AssemblyName System.IO.Compression.FileSystem\n[IO.Compression.ZipFile]::ExtractToDirectory($args[0], $args[1])";
+
 // Git for Windows may lack unzip, and so may a small Linux.
 async function unpack(zip, dir) {
   const slow = { timeout: 5 * 60000 };
   let r = await exec("unzip", ["-qo", zip, "-d", dir], slow);
   if (r.code === 127) {
-    r = IS_WINDOWS ? await powershell("unzip", "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force", [zip, dir], slow)
+    r = IS_WINDOWS ? await powershell("unzip", EXTRACT, [zip, dir], slow)
       : await exec("sh", ["-c", 'command -v python3 >/dev/null 2>&1 || { echo "Install unzip to import a zip." >&2; exit 2; }; python3 -I -m zipfile -e "$1" "$2"', "sh", zip, dir], slow);
   }
   if (r.code !== 0) {
     await exec("rm", ["-rf", dir]);
-    throw new Error(r.code === 2 && r.stderr.includes("Install unzip") ? "Install unzip to import a zip." : "That zip couldn't be opened.");
+    const said = (r.stderr || r.stdout).trim().replace(/\s+/g, " ").slice(0, 300);
+    throw new Error(r.code === 2 && said.includes("Install unzip") ? "Install unzip to import a zip." : `That zip couldn't be opened${said ? `: ${said}` : "."}`);
   }
 }
 

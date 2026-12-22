@@ -112,7 +112,8 @@ test("Needs you is paged too", async () => {
 
 test("the card buttons and the folder watch set no timer from inside a task", async () => {
   const { v, cx } = await shown();
-  fake.commands.sh = () => ({ code: 0, stdout: "", stderr: "" });
+  // Both ways to the clipboard answer here: sh, and on Windows PowerShell.
+  fake.commands.sh = fake.commands["powershell.exe"] = () => ({ code: 0, stdout: "", stderr: "" });
   const timers = cx.timers.length;
   v.copySetup("git", "apt install git", cx);
   await idle();
