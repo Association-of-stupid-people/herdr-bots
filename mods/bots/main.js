@@ -22,6 +22,7 @@ import * as W from "./work.js";
 import * as R from "./runs.js";
 import * as M from "./memory.js";
 import * as Mail from "./mail.js";
+import * as C from "./care.js";
 import { sawNow } from "./context.js";
 import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton, copyWorked, setupProblems } from "./ui.js";
 import * as Env from "./env.js";
@@ -401,12 +402,12 @@ export default class Bots extends View {
     try { await S.writeRoster(this.bots); await W.writeProjects(this.bots, projects); } catch {}
     for (const g of this.groups ?? []) { if (lost()) return; try { await G.tick(g, this.bots); } catch {} }
     // One look at every folder the steps below empty: an empty one costs no process of its own.
-    const listed = await S.listDirs(this.bots.flatMap((b) => ["requests", "automations", "outbox", "workers"].map((f) => `${b.home}/${f}`)));
+    const listed = await S.listDirs(this.bots.flatMap((b) => ["requests", "automations", "outbox", "workers", "items"].map((f) => `${b.home}/${f}`)));
     for (const b of this.bots) {
       if (lost()) return;
       const open = { name: `bots.open-${b.slug}` }, holds = (folder) => listed?.get(`${b.home}/${folder}`)?.length !== 0;
       try {
-        for (const d of holds("requests") ? await W.processRequests(b) : []) if (d.kind === "offer") notify({ title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
+        for (const d of holds("requests") ? await W.processRequests(b, this.bots) : []) if (d.kind === "offer") notify({ title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
       } catch {}
       if (awake) { try { for (const f of await R.runDue(b, holds("automations"))) this.couldNot(b, f.text); } catch {} }
       try {
@@ -420,7 +421,15 @@ export default class Bots extends View {
       try { await Mail.settleRequests(b, this.bots); } catch {}
       try { await Mail.flush(b); } catch {}
       try { if (holds("workers")) await W.tickWorkers(b, projects); } catch {}
-      try { await W.journal(b, this.itemsBy[b.slug] ?? []); } catch {}
+      // Items closed too early go back before the journal hears of them; waits nothing ends; finished chats.
+      try {
+        if (listed?.get(`${b.home}/items`)?.some((f) => f.file.startsWith(".moving-"))) await S.recoverMoves(b, this.bots);
+        const items = this.itemsBy[b.slug] ?? [], workers = this.workersBy[b.slug] ?? [];
+        const back = await C.guardCloses(b, items);
+        await W.journal(b, items.filter((i) => !back.includes(i.n)));
+        await C.checkBacks(b, items, workers);
+        await C.closeChats(b, items, workers);
+      } catch (e) { this.couldNot(b, `Herdr couldn't look after its items and chats: ${e?.message ?? e}`); }
       try { await this.continueLimited(b); } catch (e) { this.couldNot(b, `It couldn't continue after its usage limit: ${e?.message ?? e}`); }
       // The liveliest step of a working chat, for its row.
       try {
@@ -542,12 +551,14 @@ export default class Bots extends View {
         cx.notify();
         return;
       }
+      try { await C.guardCloses(b, await S.listItems(b)); } catch (e) { this.couldNot(b, `Herdr couldn't check what it closed: ${e?.message ?? e}`); }
       try {
         const items = S.driverOf(b) === "screen" ? [] : await S.transcript(b, c.id);
         // What it said after the last thing it was told: nothing means a quiet turn.
         let from = -1;
         for (let i = items.length - 1; i >= 0; i--) if (!["text", "step", "item", "limit", "error"].includes(items[i].kind)) { from = i; break; }
         const tail = items.slice(from + 1);
+        if (c.id !== S.HOME && !b.paused) { try { await C.sideFailed(b, c, items[from], tail); } catch (e) { this.couldNot(b, `A side chat's turn failed and its Home Chat couldn't be told: ${e?.message ?? e}`); } }
         const limit = tail.find((i) => i.kind === "limit"), said = [...tail].reverse().find((i) => i.kind === "text");
         const limits = shared("bots.limit") ?? {};
         if (limit) setShared("bots.limit", { ...limits, [b.slug]: { chat: c.id, reset: limit.reset, window: limit.window, at: Date.now(), continued: false } });
@@ -612,6 +623,7 @@ export default class Bots extends View {
         else if (verb === "rename" && b) this.startRename(b.slug, b.name);
         else if (verb === "fold" && b) this.toggleFold(b.slug, cx);
         else if (c === "closeview") { /* the bot view's own copy leaves */ }
+        else if ((verb === "closed" || verb === "reopen") && b) this.chatCommand(verb, b, chat, cx);
         else if (verb === "hand" && b) handDialog({ bot: b.slug });
         else if (verb === "pause" && b) this.act(cx, () => S.saveMeta(b, { paused: !b.paused }));
         else if (verb === "copy" && b) copyWorked(b.home);
@@ -889,6 +901,7 @@ export default class Bots extends View {
     this.pickN = 0;
     // What was typed, kept with what it was typed for: "slug/chat" (with what was sent from there and
     // not yet seen), a room's id, "slug#item", "slug/soul" or "slug/memory".
+    this.lastChat = {}; // slug -> the chat last shown for it
     this.drafts = {}; this.waiting = {}; this.roomDrafts = {}; this.replyDrafts = {}; this.fileDrafts = {};
     this.startingAt = {}; // terminal -> since when its agent hasn't reported
     this.agents = ["claude"]; // the agents installed here that a bot can run on
@@ -961,8 +974,9 @@ export default class Bots extends View {
         if (c.startsWith("reply-") && this.group) { const key = c.slice(6); this.act(cx, () => G.setReply(this.group, key === "all" ? { kind: "all" } : key === "mentions" ? { kind: "mentions" } : { kind: "bot", bot: key })); }
         // Where no sidebar section is shown, the header menu's commands come here.
         if (!this.leadsElsewhere()) {
-          const [verb, ...rest] = c.split("-"), hb = this.bots.find((x) => x.slug === rest.join("-"));
-          if (verb === "pause" && hb) this.act(cx, () => S.saveMeta(hb, { paused: !hb.paused }));
+          const [verb, ...rest] = c.split("-"), [slug, arg] = rest.join("-").split("~"), hb = this.bots.find((x) => x.slug === slug);
+          if ((verb === "closed" || verb === "reopen") && hb) this.chatCommand(verb, hb, arg, cx);
+          else if (verb === "pause" && hb) this.act(cx, () => S.saveMeta(hb, { paused: !hb.paused }));
           else if (verb === "copy" && hb) copyWorked(hb.home);
           else if (verb === "hand" && hb) handDialog({ bot: hb.slug });
         }
@@ -1176,13 +1190,22 @@ export default class Bots extends View {
   giveBack(key, text) {
     const joined = (have) => (have ? `${text}\n${have}` : text);
     if (key === `${this.sel}/${this.chat}`) this.msg.set_value(joined(this.msg.value()));
-    else this.drafts[key] = joined(this.drafts[key]);
+    else { this.drafts[key] = joined(this.drafts[key]); this.noteDraft(key, true); }
+  }
+  // Chats that hold typed or unseen words, and the one each view has selected: care.js closes neither.
+  noteDraft(key, has) {
+    const all = shared("bots.drafts") ?? {};
+    if (Boolean(all[key]) === Boolean(has)) return;
+    const { [key]: _was, ...rest } = all;
+    setShared("bots.drafts", has ? { ...rest, [key]: true } : rest);
   }
   // What is typed and sent stays with its own bot and chat.
   stash() {
     if (!this.sel) return;
     const key = `${this.sel}/${this.chat}`;
     this.drafts[key] = this.msg.value(); this.waiting[key] = this.pending;
+    this.lastChat[this.sel] = this.chat;
+    this.noteDraft(key, this.msg.value().trim() || this.pending.length);
     this.keepReply();
   }
   unstash() {
@@ -1190,6 +1213,8 @@ export default class Bots extends View {
     this.msg.set_value(this.drafts[key] ?? ""); this.pending = this.waiting[key] ?? [];
     for (const p of this.pending) p.after = this.loadSeq ?? 0;
     this.goneAt = null; this.chatLimit = null;
+    this.noteDraft(key, false);
+    setShared("bots.chats", { ...(shared("bots.chats") ?? {}), [this.inView ? "view" : "tab"]: key });
   }
   keepReply() { if (this.sel && this.item != null) this.replyDrafts[`${this.sel}#${this.item}`] = this.reply.value(); }
   keepRoomDraft() { if (this.room) this.roomDrafts[this.room] = this.roomMsg.value(); }
@@ -1261,7 +1286,7 @@ export default class Bots extends View {
     if (!same) { const seen = shared("bots.itemsSeen") ?? {}; this.seenWas[slug] = seen[slug] ?? Date.now(); setShared("bots.itemsSeen", { ...seen, [slug]: Date.now() }); this.picked = new Set(); this.more = {}; }
     if (extra.item != null) { this.item = extra.item; this.side = "home"; }
     if (extra.memory) this.memTab = extra.memory;
-    const next = chat ?? (same ? this.chat : S.HOME);
+    const next = chat ?? (same ? this.chat : this.lastChat[slug] ?? S.HOME);
     const moved = slug !== this.sel || next !== this.chat;
     this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null;
     if (moved) { this.items = []; this.lastSt = undefined; this.turns = {}; this.unstash(); }
@@ -1300,7 +1325,7 @@ export default class Bots extends View {
     const turn = this.take("add-chat", HANG.act);
     if (!turn) return;
     cx.spawn(async (cx) => {
-      try { const id = await S.addChat(b, `Chat ${(b.chats?.length ?? 0) + 1}`); this.selectChat(id, cx); }
+      try { const id = await S.addChat(b, `Chat ${(b.chats?.length ?? 0) + (b.closed?.length ?? 0) + 1}`); this.selectChat(id, cx); }
       catch (e) { this.failed("Couldn't add a chat: ", e, cx); }
       finally { turn.done(); }
       cx.notify();
@@ -1543,7 +1568,17 @@ export default class Bots extends View {
     askDialog({ ...spec, id });
   }
   tell(text, cx) { this.said = text; notify({ title: text }); cx.notify(); }
-  headMenu(b) { menu([[b.paused ? "Resume bot" : "Pause bot", `pause-${b.slug}`], ["Copy path", `copy-${b.slug}`], ["Hand a space to it…", `hand-${b.slug}`]]); }
+  headMenu(b) { menu([[b.paused ? "Resume bot" : "Pause bot", `pause-${b.slug}`], ["Copy path", `copy-${b.slug}`], ["Hand a space to it…", `hand-${b.slug}`], ...(S.closedChats(b).length ? [["Reopen a closed chat…", `closed-${b.slug}`]] : [])]); }
+  // Side chats closed for being finished or quiet, latest first, a screenful at a time.
+  closedMenu(b, page = 0) {
+    const list = [...S.closedChats(b)].reverse(), from = page * 12;
+    menu([["Closed chats", null], ...list.slice(from, from + 12).map((c) => [clip(c.title, 26), `reopen-${b.slug}~${c.id}`]),
+      ...(list.length > from + 12 ? [["Older…", `closed-${b.slug}~${page + 1}`]] : [])]);
+  }
+  chatCommand(verb, b, arg, cx) {
+    if (verb === "closed") this.closedMenu(b, Number(arg) || 0);
+    else if (verb === "reopen") this.act(cx, async () => { await S.reopenChat(b, arg); openPanel({ slug: b.slug, chat: arg }, b.name); });
+  }
   // Another agent starts new conversations, so the owner is asked first.
   switchAgent(b, key, cx) {
     if (key === S.agentOf(b)) return;
@@ -1571,7 +1606,7 @@ export default class Bots extends View {
         const here = this.sel === b.slug && this.chat === chat, key = `${b.slug}/${chat}`;
         const had = here ? this.msg.value() : this.drafts[key] ?? "";
         const with_ = `${had}${had && !had.endsWith("\n") ? "\n" : ""}[Image: ${to}]\n`;
-        if (here) this.msg.set_value(with_); else this.drafts[key] = with_;
+        if (here) this.msg.set_value(with_); else { this.drafts[key] = with_; this.noteDraft(key, true); }
       } catch (e) { this.failed("Couldn't paste the image: ", e, cx); }
       cx.notify();
     });

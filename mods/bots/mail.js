@@ -79,6 +79,43 @@ export async function flush(b) {
 // ---- messages between bots ----
 
 const requestsPath = (b) => `${stateDir(b)}/requests.json`;
+// Requests whose asker was told there is no answer: watched for a day, so a late one still reaches it.
+const latePath = (b) => `${stateDir(b)}/requests-late.json`;
+const LATE_FOR = 24 * 3600000, LATE_EVERY = 5 * 60000;
+async function late(b) { try { return JSON.parse((await readTextFile(latePath(b))) ?? "[]"); } catch { return []; } }
+
+// The answer in the turn that read the mail at `at`: its last words before the next thing it was told
+// (one that arrived while it worked, with nothing said yet, doesn't end it).
+function answerAfter(items, at) {
+  let said = null;
+  for (const i of items.slice(at + 1)) {
+    if (i.kind === "text" && !i.error) said = i;
+    else if (said && !["step", "item", "limit", "error", "text"].includes(i.kind)) break;
+  }
+  return said;
+}
+
+/** Sends the answer to a request given up on, taking the notice back. */
+async function settleLate(b, bots) {
+  const list = await late(b);
+  const due = list.filter((r) => Date.now() - (r.looked ?? 0) >= LATE_EVERY);
+  if (!due.length) return;
+  const done = [];
+  for (const r of due) {
+    const asker = bots.find((x) => x.slug === r.from), session = chatsOf(b).find((c) => c.id === r.chat)?.session;
+    if (!asker || Date.now() - r.gaveUp > LATE_FOR) { done.push(r); continue; }
+    if (statusOf(b, r.chat) === "working" || !session) continue;
+    const items = await claudeTranscript(session, 200);
+    const at = items.findIndex((i) => i.kind === "mail" && i.from === r.fromName && i.at >= r.at - 60000);
+    if (at < 0) continue;
+    const said = answerAfter(items, at);
+    if (!said) continue;
+    await mail(asker, `[Herdr from ${b.name} · answer] This replaces Herdr's notice that there was no answer: here it is.\n${r.subject ? `Re: ${r.subject}\n` : ""}${said.text}`);
+    done.push(r);
+  }
+  const same = (x, y) => x.from === y.from && x.at === y.at && x.chat === y.chat && x.subject === y.subject;
+  await update(latePath(b), (now) => now.filter((x) => !done.some((r) => same(x, r))).map((x) => (due.some((r) => same(x, r)) ? { ...x, looked: Date.now() } : x)));
+}
 async function requests(b) { try { return JSON.parse((await readTextFile(requestsPath(b))) ?? "[]"); } catch { return []; } }
 
 /**
@@ -118,9 +155,11 @@ export async function deliverOutbox(b, bots) {
  * never ran, is reported to the sender too, so no request is left hanging.
  */
 export async function settleRequests(b, bots) {
+  if (driverOf(b) !== "claude") return;
+  await settleLate(b, bots);
   const list = await requests(b);
-  if (!list.length || driverOf(b) !== "claude") return;
-  const over = []; // [request, who to tell or null, what]
+  if (!list.length) return;
+  const over = [], held = []; // [request, who to tell or null, what]
   const queue = await rowsOf(b), still = [];
   for (const r of list) {
     const asker = bots.find((x) => x.slug === r.from);
@@ -131,6 +170,8 @@ export async function settleRequests(b, bots) {
     const chat = chatsOf(b).some((c) => c.id === r.chat) ? r.chat : HOME;
     const st = statusOf(b, chat);
     const age = Date.now() - (r.waited ?? r.at);
+    // It waits on its owner there: the sender is told, once, so it neither sits nor does the job twice.
+    if (!b.paused && st === "blocked" && !r.heldTold && age > 120000) held.push([r, asker]);
     if (b.paused || st === "working" || st === "starting" || st === "blocked" || age < 15000) continue;
     const session = chatsOf(b).find((c) => c.id === chat)?.session;
     const items = session ? await claudeTranscript(session, 200) : [];
@@ -139,13 +180,18 @@ export async function settleRequests(b, bots) {
       if (!term(b, chat) && age > 180000) over.push([r, asker, `[Herdr from Herdr · status] ${b.name}'s turn did not start, so it has not read your ${r.type}${r.subject ? ` "${r.subject}"` : ""}. Do it yourself, or tell your owner that ${b.name} couldn't take it.`]);
       continue;
     }
-    const said = [...items.slice(at + 1)].reverse().find((i) => i.kind === "text");
+    const said = answerAfter(items, at);
     over.push([r, asker, said ? `[Herdr from ${b.name} · answer] ${r.subject ? `Re: ${r.subject}\n` : ""}${said.text}`
       : `[Herdr from Herdr · status] ${b.name} ended its turn without answering your ${r.type}${r.subject ? ` "${r.subject}"` : ""}, so do it yourself or tell your owner that ${b.name} couldn't take it.`]);
   }
   // The wait in the queue doesn't count against its turn.
   const same = (x, y) => x.from === y.from && x.at === y.at && x.chat === y.chat && x.subject === y.subject;
   if (still.length) await update(requestsPath(b), (now) => now.map((x) => (still.some((r) => same(x, r)) ? { ...x, waited: Date.now() } : x)));
+  for (const [r, asker] of held) {
+    let mine = false; // marked first: one copy tells it
+    await update(requestsPath(b), (now) => now.map((x) => (same(x, r) && !x.heldTold ? ((mine = true), { ...x, heldTold: true }) : x)));
+    if (mine) await mail(asker, `[Herdr from Herdr · status] ${b.name}'s chat is waiting for your owner to approve or answer something, so it hasn't finished your ${r.type}${r.subject ? ` "${r.subject}"` : ""} yet. It goes on once they respond, and you are told the result: don't redo it.`);
+  }
   if (!over.length) return;
   // Taken off the list before it is told, as the file is now: a request that arrived meanwhile
   // stays, another copy of the mod doesn't answer too, and a crash doesn't answer twice.
@@ -157,7 +203,10 @@ export async function settleRequests(b, bots) {
   let failed = null; // one that can't be told doesn't lose the rest
   for (const [r, asker, text] of mine) {
     if (!asker) continue;
-    try { await mail(asker, text); }
+    try {
+      await mail(asker, text);
+      if (text.startsWith("[Herdr from Herdr")) await update(latePath(b), (now) => [...now, { ...r, gaveUp: Date.now(), looked: Date.now() }].slice(-20));
+    }
     catch (e) { failed = e; await update(requestsPath(b), (now) => [...now, r]); } // answered next time
   }
   if (failed) throw failed;

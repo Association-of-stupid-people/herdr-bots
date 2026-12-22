@@ -54,7 +54,7 @@ export async function liveWork(b) {
   const items = (await listItems(b, new Set(workers.map((w) => Number(w.item)).filter(Boolean)))).filter((i) => i.status !== "done" && i.status !== "canceled" && !i.snoozed);
   const by = (status) => items.filter((i) => i.status === status).sort((x, y) => x.n - y.n);
   const rows = [
-    ...by("needs_you").map((i) => `item ${i.n} "${i.title}": Needs you${i.ask ? `, asked: ${i.ask.question.slice(0, 120)}` : ""}`),
+    ...by("needs_you").map((i) => `item ${i.n} "${i.title}": ${i.assignee ? "handed to your owner, leave it" : "Needs you"}${i.ask ? `, asked: ${i.ask.question.slice(0, 120)}` : ""}`),
     ...workers.map((w) => `worker ${w.n} "${String(w.title ?? "").slice(0, 80)}": ${w.status === "asked" ? "waiting on your answer" : "running"}${w.item ? `, for item ${w.item}` : ""}${w.branch ? `, branch ${w.branch}` : ""}`),
     ...by("working").map((i) => `item ${i.n} "${i.title}": In progress`),
     ...by("waiting").map((i) => `item ${i.n} "${i.title}": waiting on ${i.waiting_on || "(nothing said)"}`),

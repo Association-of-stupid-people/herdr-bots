@@ -42,6 +42,7 @@ export async function listAutomations(b, listed = null) {
       at: Number.isFinite(at) ? at : null, atText: data.at ? String(data.at) : "",
       prompt: String(data.prompt ?? ""), enabled: data.enabled !== false,
       runsIn: data.runs_in === "home" || data.chat === "home" ? "home" : "new", react: data.react === true,
+      item: Number(data.item) || null, // a wait set for an item (care.js)
       valid: data.at ? Number.isFinite(at) : Boolean(parse(data.cron)),
     };
   }).sort((x, y) => x.name.localeCompare(y.name));
@@ -51,7 +52,7 @@ export async function saveAutomation(b, a) {
   await exec("mkdir", ["-p", `${b.home}/automations`]);
   const file = a.file || `${a.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "automation"}.json`;
   await put(`${b.home}/automations/${file}`, JSON.stringify({ name: a.name, ...(a.atText ? { at: a.atText } : { cron: a.cron }), prompt: a.prompt,
-    ...(a.runsIn === "home" ? { runs_in: "home" } : {}), ...(a.react ? { react: true } : {}), enabled: a.enabled !== false }, null, 2) + "\n");
+    ...(a.runsIn === "home" ? { runs_in: "home" } : {}), ...(a.react ? { react: true } : {}), ...(a.item ? { item: a.item } : {}), enabled: a.enabled !== false }, null, 2) + "\n");
 }
 
 export async function removeAutomation(b, a) {
@@ -157,7 +158,8 @@ export async function tickRuns(b) {
       }
       const said = (await sessionFile(r.session)) ? [...(await claudeTranscript(r.session, 80))].reverse().find((i) => i.kind === "text" || i.kind === "limit") : null;
       try { await guard(b, `Automation ${r.name}`); } catch {}
-      const late = Date.now() - r.at >= RUN_LIMIT;
+      // Only one still at work ran too long: one that finished while Herdr was closed or asleep keeps its result.
+      const late = t && ["working", "starting", "blocked"].includes(statusAt(t)) && Date.now() - r.at >= RUN_LIMIT;
       const row = said?.kind === "text" && !late ? await finish(b, r, "finished", said.text)
         : await finish(b, r, "failed", said?.kind === "limit" ? `"${r.name}" stopped at the usage limit.` : late ? `"${r.name}" ran too long and was stopped.` : `"${r.name}" ended before it finished.`);
       if (row) arrived.push(row);

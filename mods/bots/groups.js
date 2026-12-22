@@ -14,7 +14,7 @@
 
 import { exec } from "./win.js";
 import { home, readTextFile, writeTextFile } from "herdr";
-import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir } from "./store.js";
+import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir, sessionFile } from "./store.js";
 import { uuid } from "./bot.js";
 
 export const groupsRoot = () => `${home()}/.herdr/bot-groups`;
@@ -132,13 +132,15 @@ const bare = (text) => String(text).replace(/```[\s\S]*?```/g, " ").replace(/`[^
 export function mentionsOf(text, members) {
   const t = bare(text), names = [...members].sort((a, b) => b.name.length - a.name.length);
   const found = new Set();
-  let everyone = false, wrong = [], leading = true, rest = t.trimStart();
+  let everyone = false, wrong = [], leading = true, rest = t.trimStart(), end = -1;
   for (let i = t.indexOf("@"); i >= 0; i = t.indexOf("@", i + 1)) {
+    if (i < end) continue; // inside the name just matched
     if (i > 0 && /[\p{L}\p{N}_]/u.test(t[i - 1])) continue; // an email, not a mention
+    if (/[/=#]/.test(t[i - 1] ?? "") && i - 1 !== end) continue; // part of a web link; "@A/@B" still names both
     const after = t.slice(i + 1), low = after.toLowerCase();
-    if (/^everyone(?![\p{L}\p{N}_])/iu.test(after)) { everyone = true; continue; }
+    if (/^everyone(?![\p{L}\p{N}_])/iu.test(after)) { everyone = true; end = i + 9; continue; }
     const hit = names.find((b) => low.startsWith(b.name.toLowerCase()) && !/[\p{L}\p{N}_]/u.test(after[b.name.length] ?? ""));
-    if (hit) found.add(hit.slug);
+    if (hit) { found.add(hit.slug); end = i + 1 + hit.name.length; }
   }
   // The address list at the start ("@A @B do this"): a word there that names no member blocks the send.
   while (leading && rest.startsWith("@")) {
@@ -150,6 +152,12 @@ export function mentionsOf(text, members) {
     else { wrong.push(after.split(/\s/)[0]); leading = false; }
   }
   return { bots: everyone ? members.map((b) => b.slug) : [...found], everyone, wrong };
+}
+
+/** `draft` addressed to the member `name`: with a separator no longer member name goes on with ("Code" beside "Code Review"). */
+export function replyTo(name, draft, names) {
+  const goesOn = (mark) => names.some((n) => n.toLowerCase().startsWith(`${name}${mark}`.toLowerCase()));
+  return !goesOn(" ") ? `@${name} ${draft}` : `@${name}${goesOn(",") ? "\n" : ", "}${draft}`;
 }
 
 /** Who answers an owner's message: the bots it mentions, else whoever the room's reply mode names. Returns { bots: [slug], error? }. */
@@ -204,11 +212,41 @@ async function follow(g, started, bots) {
   }
 }
 
+// "@A @B /compact keep the plan": the names before it, and the command they get. Null: an ordinary message.
+function compactOf(text) {
+  const m = /^\s*((?:@[^\n]*?[\s,:])?)(\/compact(?:[ \t]+[^\n]*)?)\s*$/i.exec(String(text));
+  return m && { names: m[1], command: m[2].trim() };
+}
+// Claude Code's own command, typed bare into each named member's conversation for this room. It
+// gets no reply, so no turn is followed; a member at work is left alone.
+async function compactPost(g, text, compact, bots) {
+  const members = g.members.map((s) => bots.find((b) => b.slug === s)).filter(Boolean);
+  const named = mentionsOf(compact.names, members);
+  if (named.wrong.length || !named.bots.length) throw new Error("Name the bots to compact first, like @Name /compact.");
+  const message = await append(g, { author: "owner", text }), sent = [];
+  for (const slug of named.bots) {
+    const b = members.find((x) => x.slug === slug), chat = roomChat(g);
+    const line = (said) => append(g, { author: { bot: slug, name: b.name }, text: said, root: message.seq, line: true });
+    const session = roomsOf(b).find((r) => r.id === chat)?.session;
+    if (b.paused) await line("Not compacted: it is paused");
+    else if (driverOf(b) !== "claude") await line(`Not compacted: ${agentName(agentOf(b))} can't compact from a group`);
+    else if (busy(statusOf(b, chat))) await line("Not compacted: it is still working");
+    else if (!session || !(await sessionFile(session))) await line("Nothing to compact yet");
+    else {
+      try { await send(b, compact.command, chat, { owner: true }); sent.push(slug); await line("Compacting its conversation"); }
+      catch (e) { await line(`Not compacted: ${e?.message ?? e}`); }
+    }
+  }
+  return { post: message, bots: sent };
+}
+
 /**
  * The owner's message to the room. Returns { post, bots: [slug] } (who answers), or throws with
  * the words to show when a mention is wrong.
  */
 export async function post(g, text, bots) {
+  const compact = compactOf(text);
+  if (compact) return compactPost(g, text, compact, bots);
   const to = addressed(g, text, bots);
   if (to.error) throw new Error(to.error);
   const message = await append(g, { author: "owner", text });

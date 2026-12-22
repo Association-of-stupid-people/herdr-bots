@@ -112,9 +112,11 @@ export async function guard(b, source = "") {
   const diff = change(last, now);
   const named = parseFacts(now).filter((f) => forget.has(f.key)).map((f) => ({ line: f.line }));
   const forgotten = [...diff.removed.filter((r) => forget.has(r.key)), ...named];
+  const stale = diff.added.length ? await removedByOwner(b, diff.added) : [];
   const lost = diff.removed.filter((r) => !forget.has(r.key));
   let text = now;
-  if (named.length) text = apply(text, { removed: named });
+  if (named.length || stale.length) text = apply(text, { removed: [...named, ...stale] });
+  diff.added = diff.added.filter((x) => !stale.includes(x));
   if (lost.length) text = apply(text, { added: lost });
   if (text !== now) { try { await writeTextFile(path, text, now); } catch { return null; } } // changed meanwhile: next time
   if (forget.size) await exec("rm", ["-f", forgetPath]);
@@ -125,6 +127,17 @@ export async function guard(b, source = "") {
   if (forgotten.length) row = await log(b, { by: "forget", source, removed: forgotten.map((x) => x.line) });
   if (lost.length) await log(b, { by: "kept", source, kept: lost.map((x) => x.line) });
   return diff.added.length || forgotten.length || lost.length ? { added: diff.added.length, removed: forgotten.length, kept: lost.length, id: row?.id ?? null } : null;
+}
+
+// Of these added lines, the ones the owner took out (or had forgotten) today, word for word, date
+// and all: a chat at work since before then wrote its old copy back. Added again later, it stays.
+async function removedByOwner(b, added) {
+  const rows = await history(b), since = Date.now() - 86400000;
+  return added.filter((x) => {
+    const line = x.line.trim();
+    const last = rows.find((r) => r.at >= since && [...r.added, ...r.removed].some((l) => l.trim() === line));
+    return Boolean(last) && (last.by === "owner" || last.by === "forget") && last.removed.some((l) => l.trim() === line);
+  });
 }
 
 /** The owner's own change to MEMORY.md (the editor, a fact added, edited or forgotten in the list): written, recorded, and it stands. */
