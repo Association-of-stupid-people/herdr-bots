@@ -46,4 +46,5 @@ Written 2026-11-24, after rebuilding the mod against three audits of Orca's sour
 - A press, hover or drag of the pointer (the tests called the same handlers).
 - A usage limit (read with Orca's patterns for Claude Code's line), `gh`, OpenCode past its free
   limit, oh-my-pi (no model set), and a worker in a git project past Claude Code's "trust this
-  folder?" question, which only the owner may answer.
+  folder?" question. The mod answers it for the bot's own folder and for workers in projects open
+  as a space; any other folder still waits for the owner.

@@ -64,8 +64,10 @@ jobs:
           foreach ($p in 'hc', 'claude') { Set-Content -Path "$work\bin\$p.cmd" -Value '@echo off' }
           $env:PATH = "$work\bin;$env:PATH"
           $env:HERDR_APP_HOME = "$work\app"
-          Expand-Archive -Path (Get-Item dist\herdr-bots-*.zip).FullName -DestinationPath $work
-          $dir = (Get-Item "$work\herdr-bots-*").FullName
+          # Brackets and spaces in the path: PowerShell reads [ ] as wildcards unless told not to.
+          $unpacked = Join-Path $work 'un packed [1]'
+          Expand-Archive -Path (Get-Item dist\herdr-bots-*.zip).FullName -DestinationPath $unpacked
+          $dir = (Get-ChildItem -LiteralPath $unpacked -Directory).FullName
           foreach ($shell in 'powershell', 'pwsh') {
             foreach ($run in @(@('-NoDeps'), @('-Check'), @('-NoDeps'), @('-Uninstall'), @('-Link', '-NoDeps'), @('-Uninstall'))) {
               Write-Host "== $shell install.ps1 $run"
@@ -73,8 +75,17 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "install.ps1 $run failed" }
             }
             if (Test-Path "$work\app\mods\bots") { throw 'uninstall left mods behind' }
-            if (-not (Test-Path "$dir\mods\bots\main.js")) { throw 'uninstalling a link removed the source' }
+            if (-not (Test-Path -LiteralPath "$dir\mods\bots\main.js")) { throw 'uninstalling a link removed the source' }
           }
+          # The user PATH keeps its %VAR% entries and its registry type.
+          $ast = [Management.Automation.Language.Parser]::ParseFile("$dir\install.ps1", [ref]$null, [ref]$null)
+          foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -like 'Add-*Path*' }, $true)) { Invoke-Expression $f.Extent.Text }
+          $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+          $key.SetValue('Path', '%USERPROFILE%\tools', 'ExpandString')
+          if (-not (Add-UserPath "$work\bin")) { throw 'Add-UserPath added nothing' }
+          if (Add-UserPath "$env:USERPROFILE\tools") { throw 'Add-UserPath added a folder the PATH already names' }
+          $raw = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          if ($raw -ne "%USERPROFILE%\tools;$work\bin" -or $key.GetValueKind('Path') -ne 'ExpandString') { throw "PATH became $raw" }
           & "$dir\install.cmd" -NoDeps
           if ($LASTEXITCODE -ne 0) { throw 'install.cmd failed' }
           if (-not (Test-Path "$work\app\mods\bots\main.js")) { throw 'install.cmd installed nothing' }

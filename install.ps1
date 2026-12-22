@@ -1,10 +1,12 @@
 # Installs the Herdr Bots mod into a Herdr app home (Windows PowerShell 5.1 and PowerShell 7).
-#   .\install.ps1              copy the files (re-run to update)
-#   .\install.ps1 -Link        link instead, so edits here show up in Herdr at once
-#   .\install.ps1 -Uninstall   remove them; your bots stay
-#   .\install.ps1 -Check       say what is here and what is missing (exit 1: something required is)
-#   .\install.ps1 -WithDeps    also install what is missing, asking first (-Yes answers yes)
-#   .\install.ps1 -NoDeps      never ask about or install anything
+# Run it through install.cmd (Windows' default execution policy refuses a downloaded .ps1), or as
+# powershell -ExecutionPolicy Bypass -File .\install.ps1
+#   install.cmd              copy the files (re-run to update)
+#   install.cmd -Link        link instead, so edits here show up in Herdr at once
+#   install.cmd -Uninstall   remove them; your bots stay
+#   install.cmd -Check       say what is here and what is missing (exit 1: something required is)
+#   install.cmd -WithDeps    also install what is missing, asking first (-Yes answers yes)
+#   install.cmd -NoDeps      never ask about or install anything
 # $env:HERDR_APP_HOME picks another app home (default: ~\.config\herdr-app).
 # No admin rights and no Git Bash are needed to run it.
 [CmdletBinding()]
@@ -24,6 +26,8 @@ $GitBuilds = @{
 $IsWin = $env:OS -eq 'Windows_NT'
 $UserHome = if ($IsWin) { $env:USERPROFILE } else { $env:HOME }
 $AppHome = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $UserHome '.config/herdr-app' }
+# A full path: .NET's own file calls don't follow PowerShell's current folder.
+$AppHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AppHome)
 $LocalData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $UserHome 'AppData/Local' }
 # The mod looks for the Git we unpack at exactly this place.
 $PortableGit = Join-Path $LocalData 'herdr-bots\git'
@@ -44,18 +48,26 @@ function Find-Program([string]$name, [string[]]$places) {
 }
 function Find-Hc { Find-Program 'hc' @((Join-Path $LocalData 'Programs\herdr-core\hc.exe'), (Join-Path $UserHome '.local/bin/hc.exe'), (Join-Path $UserHome '.local/bin/hc')) }
 function Find-Claude { Find-Program 'claude' @((Join-Path $UserHome '.local/bin/claude.exe'), (Join-Path $UserHome '.local/bin/claude')) }
-# A Git for Windows the mod will find: git on PATH, the usual folder, or the one we unpacked.
+# A Git for Windows the mod will find: the places of mods/bots/win.js, git on PATH first.
 function Find-GitForWindows {
   $roots = @()
   $git = Find-Program 'git' @()
   if ($git) {
+    # git prints UTF-8; Windows PowerShell 5.1 would read it as the console's code page.
+    $was = $null
+    try { $was = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false }
+    catch { $was = $null }   # no console to set: an ASCII path still reads right
     try {
       $exec = (& $git --exec-path) -replace '\\', '/'
       if ($exec -match '^(.*?)/(mingw64|mingw32|clangarm64)/libexec/git-core$') { $roots += $Matches[1] }
     } catch { Say "  note: $git did not run: $($_.Exception.Message)" }
+    finally { if ($was) { try { [Console]::OutputEncoding = $was } catch { Say '  note: could not restore the console encoding.' } } }
   }
   if ($env:ProgramFiles) { $roots += (Join-Path $env:ProgramFiles 'Git') }
+  $roots += (Join-Path $LocalData 'Programs\Git')
   $roots += $PortableGit
+  if (${env:ProgramFiles(x86)}) { $roots += (Join-Path ${env:ProgramFiles(x86)} 'Git') }
+  $roots += (Join-Path $UserHome 'scoop\apps\git\current')
   foreach ($r in $roots) { if (Test-Path -LiteralPath (Join-Path $r 'usr\bin\sh.exe')) { return $r } }
   return $null
 }
@@ -68,14 +80,14 @@ function Show-Report {
   Say 'Herdr Bots: what this computer has'
   if ($IsWin) {
     $g = Find-GitForWindows
-    if ($g) { Line 'ok' 'Git for Windows' $g } else { Need 'Git for Windows' 'run: install.ps1 -WithDeps   (or https://git-scm.com/download/win)' }
+    if ($g) { Line 'ok' 'Git for Windows' $g } else { Need 'Git for Windows' 'run: install.cmd -WithDeps   (or https://git-scm.com/download/win)' }
   }
   if (Test-Path -LiteralPath $AppHome -PathType Container) { Line 'ok' 'Herdr app home' $AppHome }
   else { Need 'Herdr app home' "${AppHome}: install Herdr (https://herdr.dev) and start it once, or set HERDR_APP_HOME" }
   $p = Find-Hc
   if ($p) { Line 'ok' 'hc (herdr-core)' $p } else { Need 'hc (herdr-core)' 'ships with Herdr: install or update Herdr (https://herdr.dev)' }
   $p = Find-Claude
-  if ($p) { Line 'ok' 'claude' "$p (run ``claude`` once to sign in)" } else { Need 'claude' 'run: install.ps1 -WithDeps   (or see https://code.claude.com/docs/en/setup)' }
+  if ($p) { Line 'ok' 'claude' "$p (run ``claude`` once to sign in)" } else { Need 'claude' 'run: install.cmd -WithDeps   (or see https://code.claude.com/docs/en/setup)' }
   foreach ($o in @(
       @('herdr-app', 'ships with Herdr; without it, switch layouts yourself'),
       @('gh', 'pull-request state on workers (https://cli.github.com)'),
@@ -123,6 +135,30 @@ function Install-Git {
     if (Test-Path -LiteralPath $unpack) { Remove-Item -LiteralPath $unpack -Recurse -Force }
   }
 }
+# $path (the registry's own text) with $dir added, or $null when an entry already names it.
+function Add-PathEntry([string]$path, [string]$dir) {
+  $want = $dir.TrimEnd('\')
+  foreach ($entry in ($path -split ';')) {
+    if ([Environment]::ExpandEnvironmentVariables($entry).TrimEnd('\') -eq $want) { return $null }
+  }
+  if (-not $path) { return $dir }
+  return $path.TrimEnd(';') + ";$dir"
+}
+# Adds $dir to the user's PATH, keeping its %VAR% entries and its registry type. $true when added.
+function Add-UserPath([string]$dir) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+  try {
+    $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $new = Add-PathEntry $raw $dir
+    if ($null -eq $new) { return $false }
+    $kind = if (@($key.GetValueNames()) -contains 'Path') { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    $key.SetValue('Path', $new, $kind)
+  } finally { $key.Close() }
+  # Setting and removing any variable tells running programs that the environment changed.
+  [Environment]::SetEnvironmentVariable('HERDR_BOTS_PATH_CHANGED', '1', 'User')
+  [Environment]::SetEnvironmentVariable('HERDR_BOTS_PATH_CHANGED', $null, 'User')
+  return $true
+}
 # Anthropic's native installer (https://code.claude.com/docs/en/setup). It handles no credentials of ours.
 function Install-Claude {
   if (-not $IsWin) { Say '  On this system run ./install.sh --with-deps instead.'; return }
@@ -133,11 +169,7 @@ function Install-Claude {
   if ($LASTEXITCODE -ne 0) { throw 'Claude Code did not install; see https://code.claude.com/docs/en/setup' }
   $bin = Join-Path $UserHome '.local\bin'
   if (-not (Test-Path -LiteralPath (Join-Path $bin 'claude.exe'))) { throw "The installer finished but there is no claude.exe in $bin." }
-  $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if (-not (@("$path" -split ';') -contains $bin)) {
-    [Environment]::SetEnvironmentVariable('Path', ("$path".TrimEnd(';') + ";$bin").TrimStart(';'), 'User')
-    Say "Added $bin to your PATH. Restart Herdr so that it sees it."
-  }
+  if (Add-UserPath $bin) { Say "Added $bin to your PATH. Restart Herdr so that it sees it." }
   Say 'Run `claude` once to sign in.'
 }
 function Install-Deps {
@@ -160,6 +192,16 @@ function Remove-There([string]$path) {
   if (Test-Link $path) {
     if ($item.PSIsContainer -and $IsWin) { [IO.Directory]::Delete($path, $false) } else { [IO.File]::Delete($path) }
   } else { Remove-Item -LiteralPath $path -Recurse -Force }
+}
+# A link whose target is taken letter for letter: New-Item reads [ ] in a target as a wildcard.
+function New-Link([string]$path, [string]$target) {
+  if ($IsWin) {
+    # A junction needs no admin rights; a file link needs Developer Mode.
+    $kind = if (Test-Path -LiteralPath $target -PathType Container) { '/J ' } else { '' }
+    $p = Start-Process -FilePath $env:ComSpec -ArgumentList "/d /s /c `"mklink $kind`"$path`" `"$target`"`"" -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -ne 0) { throw "Could not link $path to $target." }
+  } elseif (Test-Path -LiteralPath $target -PathType Container) { [void][IO.Directory]::CreateSymbolicLink($path, $target) }
+  else { [void][IO.File]::CreateSymbolicLink($path, $target) }
 }
 # A rename: instant, and it never moves into a folder that is already there.
 function Move-There([string]$from, [string]$to) {
@@ -206,14 +248,14 @@ function Install-Mods {
   $stage = Join-Path $AppHome ".herdr-bots-new.$PID"
   New-Item -ItemType Directory -Path $stage | Out-Null
   $done = New-Object System.Collections.ArrayList
+  $keepStage = $false
   try {
     $items = @()
     foreach ($m in $Mods) {
       $from = Join-Path $Here "mods/$m"
       $staged = Join-Path $stage $m
       if ($Link) {
-        $type = if ($IsWin) { 'Junction' } else { 'SymbolicLink' }   # a junction needs no admin rights
-        New-Item -ItemType $type -Path $staged -Target $from | Out-Null
+        New-Link $staged $from
       } else {
         Copy-Item -LiteralPath $from -Destination $staged -Recurse
         New-Item -ItemType File -Path (Join-Path $staged $Marker) | Out-Null
@@ -224,13 +266,13 @@ function Install-Mods {
     $staged = Join-Path $stage 'layout'
     $linked = $false
     if ($Link) {
-      try { New-Item -ItemType SymbolicLink -Path $staged -Target $OurLayout | Out-Null; $linked = $true }
+      try { New-Link $staged $OurLayout; $linked = $true }
       catch { Say 'note: this account may not link files (needs Developer Mode): the layout is copied.' }
     }
     if (-not $linked) { Copy-Item -LiteralPath $OurLayout -Destination $staged }
-    # A layout with our sidebar mods in it is ours (Herdr rewrites it as panes are resized).
+    # Only a link or the very file we ship may be dropped: anything else may hold the owner's edits.
     $drop = $false
-    if (Test-There $Layout) { $drop = (Test-Link $Layout) -or (Test-SameFile $Layout $OurLayout) -or [bool](Select-String -LiteralPath $Layout -SimpleMatch '"bots-spaces"' -Quiet) }
+    if (Test-There $Layout) { $drop = (Test-Link $Layout) -or (Test-SameFile $Layout $OurLayout) }
     $items += @{ Staged = $staged; Dest = $Layout; Drop = $drop }
 
     foreach ($it in $items) {
@@ -246,21 +288,34 @@ function Install-Mods {
       $state.New = $true
     }
   } catch {
+    $why = $_.Exception.Message
     foreach ($s in $done) {
-      if ($s.New) { Remove-There $s.Dest }
-      if ($s.Kept) { Move-There $s.Kept $s.Dest }
+      # Each on its own: one that is held must not stop the others from going back.
+      try {
+        if ($s.New) { Remove-There $s.Dest }
+        if ($s.Kept) { Move-There $s.Kept $s.Dest }
+      } catch {
+        $keepStage = $true
+        Say "  could not put back $($s.Dest)$(if ($s.Kept) { " from $($s.Kept)" }): $($_.Exception.Message)"
+      }
     }
-    throw "Install failed, nothing was changed in $AppHome (if Herdr holds the files, close it and run this again): $($_.Exception.Message)"
+    # The staging folder may hold the only copy of what was there: it is kept then.
+    if ($keepStage) { throw "Install failed and not everything could be put back. What was there is kept in $stage (old.*): move it back by hand. Cause: $why" }
+    throw "Install failed, nothing was changed in $AppHome (if Herdr holds the files, close it and run this again): $why"
   } finally {
-    foreach ($left in @(Get-ChildItem -LiteralPath $stage -Force)) { Remove-There $left.FullName }
-    Remove-Item -LiteralPath $stage -Force
+    if (-not $keepStage) {
+      try {
+        foreach ($left in @(Get-ChildItem -LiteralPath $stage -Force)) { Remove-There $left.FullName }
+        Remove-Item -LiteralPath $stage -Force
+      } catch { Say "note: could not remove ${stage}: $($_.Exception.Message)" }
+    }
   }
 
   $how = if ($Link) { 'link' } else { 'copy' }
   Say "Installed ($how) into $AppHome"
   if (-not $NoDeps) {
-    if ($IsWin -and -not (Find-GitForWindows)) { Say 'note: Git for Windows was not found; the mod needs it. Run: install.ps1 -WithDeps' }
-    if (-not (Find-Claude)) { Say "note: 'claude' (Claude Code) was not found; bots run on it by default. Run: install.ps1 -WithDeps" }
+    if ($IsWin -and -not (Find-GitForWindows)) { Say 'note: Git for Windows was not found; the mod needs it. Run: install.cmd -WithDeps' }
+    if (-not (Find-Claude)) { Say "note: 'claude' (Claude Code) was not found; bots run on it by default. Run: install.cmd -WithDeps" }
     if (-not (Find-Hc)) { Say "note: 'hc' (herdr-core) was not found; it ships with Herdr." }
   }
   $app = Find-Program 'herdr-app' @()

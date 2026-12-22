@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -106,6 +106,37 @@ for (const [what, tool, when] of [["copying", "cp", 3], ["swapping in", "mv", 4]
   });
 }
 
+test("a layout the owner changed is kept, though it still names our sidebar mods", { skip: !unix }, () => {
+  const m = machine();
+  assert.equal(m.run().code, 0);
+  const edited = readFileSync(layout(m.app), "utf8") + "\n";
+  assert.match(edited, /bots-spaces/);
+  writeFileSync(layout(m.app), edited);
+  const r = m.run();
+  assert.equal(r.code, 0, r.out);
+  const kept = names(join(m.app, "layouts")).filter((n) => n.includes(".bak-"));
+  assert.equal(kept.length, 1, r.out);
+  assert.equal(readFileSync(join(m.app, "layouts", kept[0]), "utf8"), edited);
+});
+
+test("a failed rollback keeps the staging folder with what was there, and says where", { skip: !unix }, () => {
+  const m = machine();
+  assert.equal(m.run().code, 0);
+  writeFileSync(join(m.app, "mods", "bots", "old-version"), "1");
+  const real = join(m.root, "real-mv"), count = join(m.root, "count");
+  symlinkSync(["/usr/bin", "/bin"].map((d) => join(d, "mv")).find((p) => existsSync(p)), real);
+  rmSync(join(m.bin, "mv"));
+  // Every mv from the fourth on fails: the one that swaps in, and those that would put back.
+  stub(join(m.bin, "mv"), `n=0; [ -f "${count}" ] && n=$(cat "${count}"); n=$((n+1)); echo $n > "${count}"\n[ $n -lt 4 ] || exit 1\nexec "${real}" "$@"`);
+  const r = m.run();
+  assert.notEqual(r.code, 0);
+  assert.doesNotMatch(r.out, /nothing was changed/);
+  const stage = names(m.app).find((n) => n.startsWith(".herdr-bots-new."));
+  assert.ok(stage, r.out);
+  assert.ok(r.out.includes(join(m.app, stage)), r.out);
+  assert.ok(existsSync(join(m.app, stage, "old.bots", "old-version")));
+});
+
 test("no app home: says what to do and creates nothing", { skip: !unix }, () => {
   const m = machine({ appHome: false });
   const r = m.run();
@@ -146,7 +177,9 @@ test("Claude Code is installed only with consent", { skip: !unix }, () => {
   assert.ok(existsSync(join(m.home, ".local", "bin", "claude")));
 });
 
-test("the package unpacks and installs without git", { skip: !unix }, () => {
+// Building the package takes git; installing it does not.
+const git = spawnSync("git", ["--version"]).status === 0;
+test("the package unpacks and installs without git", { skip: !unix || !git }, () => {
   const m = machine();
   const dist = join(m.root, "dist");
   const built = spawnSync("sh", [join(repo, "scripts", "package.sh"), dist], { encoding: "utf8" });
@@ -162,16 +195,73 @@ test("the package unpacks and installs without git", { skip: !unix }, () => {
 });
 
 const pwsh = unix && spawnSync("pwsh", ["-v"]).status === 0;
+// Runs a copy of install.ps1 (or the repo's) against a fake home.
+const ps = (m, args, { file = join(repo, "install.ps1"), app = m.app, cwd } = {}) => {
+  const r = spawnSync("pwsh", ["-NoProfile", "-File", file, ...args], { cwd, encoding: "utf8", input: "", env: { ...process.env, HOME: m.home, HERDR_APP_HOME: app } });
+  return { code: r.status, out: r.stdout + r.stderr };
+};
+// What install.ps1 needs, in a folder of its own.
+function unpacked(m, name) {
+  const dir = join(m.root, name);
+  for (const f of ["install.ps1", "mods", "layouts"]) cpSync(join(repo, f), join(dir, f), { recursive: true });
+  return dir;
+}
+
 test("install.ps1: install, check, link, uninstall", { skip: !pwsh }, () => {
   const m = machine();
-  const run = (...args) => spawnSync("pwsh", ["-NoProfile", "-File", join(repo, "install.ps1"), ...args],
-    { encoding: "utf8", input: "", env: { ...process.env, HOME: m.home, HERDR_APP_HOME: m.app } });
   for (const args of [["-NoDeps"], ["-NoDeps"], ["-Uninstall"], ["-Link", "-NoDeps"], ["-Link", "-NoDeps"], ["-Uninstall"], ["-NoDeps"]]) {
-    const r = run(...args);
-    assert.equal(r.status, 0, `${args}: ${r.stdout}${r.stderr}`);
+    const r = ps(m, args);
+    assert.equal(r.code, 0, `${args}: ${r.out}`);
   }
   assert.deepEqual(installed(m.app), MODS);
   assert.deepEqual(names(m.app), ["layouts", "mods"]);
   assert.ok(existsSync(join(repo, "mods", "bots", "main.js")));
   botsKept(m);
+});
+
+test("install.ps1: brackets in the paths and a relative app home", { skip: !pwsh }, () => {
+  const m = machine();
+  const dir = unpacked(m, "src [1]"), app = join(m.root, "app [2]");
+  mkdirSync(app);
+  for (const args of [["-Link", "-NoDeps"], ["-Uninstall"], ["-NoDeps"]]) {
+    const r = ps(m, args, { file: join(dir, "install.ps1"), app: "app [2]", cwd: m.root });
+    assert.equal(r.code, 0, `${args}: ${r.out}`);
+    if (args[0] === "-Link") assert.ok(existsSync(join(app, "mods", "bots", "main.js")), r.out);
+  }
+  assert.deepEqual(installed(app), MODS);
+});
+
+test("install.ps1: an edited layout is kept as .bak", { skip: !pwsh }, () => {
+  const m = machine();
+  assert.equal(ps(m, ["-NoDeps"]).code, 0);
+  writeFileSync(layout(m.app), readFileSync(layout(m.app), "utf8") + "\n");
+  const r = ps(m, ["-NoDeps"]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(names(join(m.app, "layouts")).filter((n) => n.includes(".bak-")).length, 1, r.out);
+});
+
+test("install.ps1: a failed rollback keeps the staging folder with what was there", { skip: !pwsh }, () => {
+  const m = machine();
+  assert.equal(ps(m, ["-NoDeps"]).code, 0);
+  writeFileSync(join(m.app, "mods", "bots", "old-version"), "1");
+  const dir = unpacked(m, "held"), file = join(dir, "install.ps1");
+  // Moving the new layout in fails, and so does moving anything back.
+  const head = "function Move-There([string]$from, [string]$to) {", text = readFileSync(file, "utf8");
+  assert.ok(text.includes(head));
+  writeFileSync(file, text.replace(head, () => `${head}\n  if ($from -like '*layout' -or $from -like '*old.*') { throw 'held' }`));
+  const r = ps(m, ["-NoDeps"], { file });
+  assert.equal(r.code, 1, r.out);
+  const stage = names(m.app).find((n) => n.startsWith(".herdr-bots-new."));
+  assert.ok(stage, r.out);
+  assert.ok(r.out.includes(stage), r.out);
+  assert.ok(existsSync(join(m.app, stage, "old.bots", "old-version")));
+});
+
+test("install.ps1: a PATH keeps its %VAR% entries and gets a folder once", { skip: !pwsh }, () => {
+  const script = `$ast = [Management.Automation.Language.Parser]::ParseFile($env:SCRIPT, [ref]$null, [ref]$null)
+    Invoke-Expression $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-PathEntry' }, $true).Extent.Text
+    $env:HBHOME = '/h'
+    "1=" + (Add-PathEntry '%HBHOME%/tools;/x' '/y'); "2=" + ($null -eq (Add-PathEntry '%HBHOME%/tools;/x' '/h/tools')); "3=" + (Add-PathEntry '' '/y')`;
+  const r = spawnSync("pwsh", ["-NoProfile", "-Command", script], { encoding: "utf8", env: { ...process.env, SCRIPT: join(repo, "install.ps1") } });
+  assert.deepEqual(r.stdout.trim().split(/\r?\n/), ["1=%HBHOME%/tools;/x;/y", "2=True", "3=/y"], r.stderr);
 });

@@ -68,7 +68,7 @@ report() {
   if p=$(find_claude); then line ok "claude" "$p (run \`claude\` once to sign in)"; else need "claude" "run: $0 --with-deps   (or see https://code.claude.com/docs/en/setup)"; fi
   if has herdr-app; then line ok "herdr-app" "$(command -v herdr-app)"; else optional "herdr-app" "ships with Herdr; without it, switch layouts yourself (cmd-shift-l)"; fi
   if have_git; then line ok "git" "$(command -v git)"
-  elif [ "$os" = windows ]; then need "git" "install Git for Windows, or run install.ps1 -WithDeps"
+  elif [ "$os" = windows ]; then need "git" "install Git for Windows, or run: install.cmd -WithDeps"
   else optional "git" "bots use it in your projects; $(git_hint)"; fi
   if has gh; then line ok "gh" "$(command -v gh)"; else optional "gh" "pull-request state on workers (https://cli.github.com)"; fi
   if has unzip; then line ok "unzip" ""; else optional "unzip" "to import a bot from a .zip"; fi
@@ -142,7 +142,7 @@ install_deps() {
     elif [ "$os" = linux ]; then
       packages git || echo "  git was not installed."
     else
-      echo "  install Git for Windows, or run install.ps1 -WithDeps."
+      echo "  install Git for Windows, or run: install.cmd -WithDeps"
     fi
   fi
   if ! find_claude >/dev/null; then
@@ -201,18 +201,33 @@ mkdir -p "$home/mods" "$home/layouts"
 stage="$home/.herdr-bots-new.$$"
 finished=0
 swapped=""
+# Puts one swapped item back as it was.
+restore() {
+  if [ "$1" = layout ]; then dest=$lay; else dest="$home/mods/$1"; fi
+  if [ -e "$stage/new.$1" ]; then rm -rf "${dest:?}" || return 1; fi
+  if [ -e "$stage/old.$1" ] || [ -L "$stage/old.$1" ]; then from="$stage/old.$1"
+  elif [ -e "$stage/bak.$1" ]; then from=$(cat "$stage/bak.$1")
+  else return 0
+  fi
+  [ -e "$from" ] || [ -L "$from" ] || return 0 # it never left
+  # Moving onto a folder that is still there would put it inside.
+  [ ! -e "$dest" ] && [ ! -L "$dest" ] && mv "$from" "$dest" && return 0
+  echo "  could not put back $from as $dest" >&2
+  return 1
+}
 cleanup() {
   status=$?
+  set +e
   if [ "$finished" = 0 ]; then
-    for item in $swapped; do
-      if [ "$item" = layout ]; then dest=$lay; else dest="$home/mods/$item"; fi
-      if [ -e "$stage/new.$item" ]; then rm -rf "${dest:?}"; fi
-      if [ -e "$stage/old.$item" ] || [ -L "$stage/old.$item" ]; then mv "$stage/old.$item" "$dest"
-      elif [ -e "$stage/bak.$item" ]; then mv "$(cat "$stage/bak.$item")" "$dest"
-      fi
-    done
-    echo "Install failed: nothing was changed in $home." >&2
     [ "$status" != 0 ] || status=1
+    stuck=0
+    for item in $swapped; do restore "$item" || stuck=1; done
+    if [ "$stuck" = 1 ]; then
+      # The staging folder may hold the only copy of what was there: keep it.
+      echo "Install failed and not everything could be put back. What was there is kept in $stage (old.*): move it back by hand." >&2
+      exit "$status"
+    fi
+    echo "Install failed: nothing was changed in $home." >&2
   fi
   rm -rf "${stage:?}"
   exit "$status"
@@ -247,8 +262,8 @@ for m in $mods; do
   # One of our links or an earlier install of ours (marked) may go; anything else is kept.
   if [ -L "$dest" ] || [ -e "$dest/$marker" ]; then swap "$m" "$dest" 1; else swap "$m" "$dest" 0; fi
 done
-# A layout with our sidebar mods in it is ours (Herdr rewrites it as panes are resized).
-if [ -L "$lay" ] || cmp -s "$lay" "$ours" || grep -q '"bots-spaces"' "$lay" 2>/dev/null; then swap layout "$lay" 1; else swap layout "$lay" 0; fi
+# Only a link or the very file we ship may be dropped: anything else may hold the owner's edits.
+if [ -L "$lay" ] || cmp -s "$lay" "$ours"; then swap layout "$lay" 1; else swap layout "$lay" 0; fi
 finished=1
 
 echo "Installed ($mode) into $home"

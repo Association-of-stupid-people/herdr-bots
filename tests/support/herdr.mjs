@@ -3,7 +3,7 @@
 // Programs really run, but with HOME in the temp folder and a PATH of fake.bin, /usr/bin, /bin,
 // so the machine's own hc and claude are never reached.
 import { spawn } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -91,11 +91,22 @@ function programEnv() {
   return { ...env, PATH, USERPROFILE: fake.home, ...own };
 }
 
+// Windows finds programs by .exe, so the fake hc and claude (sh scripts) are answered here:
+// where.exe names them, and running that path runs the test's handler or succeeds.
+function windowsStub(command_) {
+  const names = ["hc", "claude"].filter((n) => existsSync(join(fake.bin, n)));
+  const exe = (n) => `${fake.bin.replaceAll("\\", "/")}/${n}.exe`;
+  if (command_ === "where.exe") return (args) => (names.includes(args[0]) ? ok(`${exe(args[0])}\r\n`) : undefinedProgram(args[0]));
+  const hit = names.find((n) => command_.replaceAll("\\", "/") === exe(n));
+  return hit && ((args, options) => fake.commands[hit]?.(args, options) ?? ok());
+}
+const undefinedProgram = (name) => ({ code: 1, stdout: "", stderr: `not found: ${name}` });
+
 export function exec(command_, args = [], options = {}) {
   count("exec");
   fake.log.exec.push({ command: command_, args, options });
   return tracked(async () => {
-    const handler = fake.commands[command_];
+    const handler = fake.commands[command_] ?? (process.platform === "win32" ? windowsStub(command_) : undefined);
     if (handler) return handler(args, options);
     return new Promise((resolve, reject) => {
       const env = programEnv();
