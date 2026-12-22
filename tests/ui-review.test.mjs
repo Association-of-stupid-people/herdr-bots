@@ -30,17 +30,18 @@ test("Try again never sends while the first send is unresolved", async () => {
   const { v, cx, draw } = await shown();
   fake.terminals = [term("scout", undefined)];
   let runs = 0;
-  const held = [], settle = () => new Promise((r) => setTimeout(r, 200)); // idle() would wait for the held command
+  const held = [], wait = (ms) => new Promise((r) => setTimeout(r, ms)); // idle() would wait for the held command
   fake.commands.hc = () => { runs++; return new Promise((r) => held.push(r)); };
   v.msg.set_value("hello");
   v.sendMsg(cx);
-  await settle();
+  for (let i = 0; i < 200 && !runs; i++) await wait(50); // a slow machine takes its time to get there
+  await wait(200);
   const first = runs;
   assert.ok(first > 0);
   v.startingAt = { "t-scout-home": Date.now() - 60000 };
   const button = byId(draw(), "retry-t-scout-home");
   v.retryStart(v.bot, cx, "t-scout-home");
-  await settle();
+  await wait(1500); // long enough for a second send to show on a slow machine
   const after = runs;
   fake.commands.hc = () => ({ code: 0, stdout: "", stderr: "" });
   for (const r of held) r({ code: 0, stdout: "", stderr: "" });
