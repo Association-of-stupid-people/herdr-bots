@@ -198,3 +198,78 @@ test("the same words sent twice are shown twice", async () => {
   logged(b.session, [said("go on", at, "a"), { type: "attachment", uuid: "b", timestamp: at, attachment: { type: "queued_command", commandMode: "prompt", prompt: "go on", source_uuid: "c" } }]);
   assert.equal((await S.claudeTranscript(b.session)).length, 2);
 });
+
+// A chat started by a worker's report, stuck starting.
+const stuck = async () => {
+  const m = await scout();
+  await m.S.send(m.b, "[Herdr worker #1 finished] the report");
+  return m;
+};
+const typed = (v) => { v.pending = [{ text: "and hurry", at: Date.now(), sent: Date.now(), seen: new Set() }]; };
+
+test("Try again sends the report the chat was started with, then what the owner typed", async () => {
+  const { v, cx, b, hc, prompt } = await stuck();
+  typed(v);
+  v.retryStart(b, cx, "t1");
+  await idle();
+  assert.equal(hc.runs.length, 2);
+  assert.match(prompt(hc.runs[1]), /the report/);
+  assert.match(hc.sends.map((s) => s.text).join(), /and hurry/);
+});
+
+test("Try again that can't start holds the report", async () => {
+  const { v, cx, b, hc } = await stuck();
+  hc.fail = (args) => (args[0] === "run" ? { code: 1, stdout: "", stderr: "no" } : null);
+  v.retryStart(b, cx, "t1");
+  await idle();
+  assert.deepEqual(queued().map((r) => r.text), ["[Herdr worker #1 finished] the report"]);
+});
+
+test("a Continue that can't be sent is told once, and given up after the reset", async () => {
+  const { v, b, hc } = await scout();
+  fake.terminals = [live()];
+  const { setShared, shared } = await import("./support/herdr.mjs");
+  let tries = 0;
+  hc.fail = (args) => (args[0] === "send" ? (tries++, { code: 1, stdout: "", stderr: "gone" }) : null);
+  setShared("bots.limit", { scout: { chat: "home", reset: Date.now() - 1000 } });
+  await assert.rejects(v.continueLimited(b));
+  await v.continueLimited(b); // tried again, not said again
+  assert.equal(tries, 2);
+  setShared("bots.limit", { scout: { ...shared("bots.limit").scout, reset: Date.now() - 11 * 60000 } });
+  await v.continueLimited(b);
+  assert.deepEqual([tries, shared("bots.limit").scout], [2, undefined]);
+});
+
+test("a folder at the top of the disk is not a slash command", async () => {
+  const { S } = await scout();
+  for (const text of ["/tmp is full", "/home", "/usr has no space", "/etc/hosts", "/Users is slow", "/var\nfills up"]) assert.ok(!S.isCommand(text), text);
+  for (const text of ["/compact", "/model opus", "/run", "/tmp-clean now"]) assert.ok(S.isCommand(text), text);
+});
+
+test("a send that never ends is passed after a while, not for ever in the way", async () => {
+  const { S, b, hc } = await scout();
+  fake.terminals = [live()];
+  S.addRider((_b, _chat, opts) => (opts.hang ? new Promise(() => {}) : ""));
+  S.send(b, "stuck", "home", { hang: true });
+  const next = S.send(b, "next");
+  const { sweep } = await mod("bots/win.js");
+  await idle();
+  assert.equal(hc.sends.length, 0);
+  sweep(Date.now() + 6 * 60000);
+  sweep(Date.now() + 6 * 60000 + 6000);
+  await idle();
+  assert.equal(hc.sends.length, 1, "still waiting behind the one that hangs");
+  await next;
+  assert.match(hc.sends[0].text, /next$/);
+});
+
+test("a held command of the owner's stays the owner's", async () => {
+  const { v, S, Mail, b, hc } = await scout();
+  await S.send(b, "/compact", "home", { owner: true }); // the chat is started with it
+  b.paused = true;
+  await v.restart(b, "home", fake.terminals[0]);
+  b.paused = false;
+  fake.terminals = [live()];
+  await Mail.flush(b);
+  assert.equal(hc.sends[0]?.text, "/compact");
+});

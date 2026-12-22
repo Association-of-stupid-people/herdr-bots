@@ -16,7 +16,7 @@
 // A bot has one Home Chat (bot.json `session`) and any number of side chats
 // (`chats`: [{ id, title, session }]); every function here takes the chat's id.
 
-import { exec, find, argvOf, CMD_REFUSED, IS_WINDOWS } from "./win.js";
+import { exec, find, argvOf, within, CMD_REFUSED, IS_WINDOWS } from "./win.js";
 import { need, noteAgents } from "./env.js";
 import { home, readTextFile, writeTextFile, terminals } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
@@ -368,18 +368,26 @@ const riders = [];
 export const addRider = (fn) => { riders.push(fn); };
 export const CONTEXT = /^<herdr_context>\n([\s\S]*?)\n<\/herdr_context>\n?/;
 
-// Messages to one chat go one at a time, in the order they were sent.
-const lanes = new Map();
+// Messages to one chat go one at a time, in the order they were sent. One that never ends is passed
+// after longer than any real send takes (and than the start lock lives).
+const lanes = new Map(), LANE = 5 * 60000;
 function inLane(key, fn) {
-  const run = (lanes.get(key) ?? Promise.resolve()).then(() => fn(), () => fn());
-  const tail = run.then(() => {}, () => {});
+  let pass;
+  const tail = new Promise((r) => { pass = r; });
+  const run = (lanes.get(key) ?? Promise.resolve()).then(() => {
+    const sending = fn();
+    within(sending, LANE).then(pass);
+    return sending;
+  });
   lanes.set(key, tail);
   tail.then(() => { if (lanes.get(key) === tail) lanes.delete(key); });
   return run;
 }
-const SLASH = /^\/[a-z][\w:-]*(\s|$)/i;
+const SLASH = /^\/([a-z][\w:-]*)(\s|$)/i;
+// Folders at the top of a disk: "/tmp is full" is about one. (No command of Claude Code's has these names.)
+const FOLDERS = new Set(["applications", "bin", "boot", "dev", "etc", "home", "lib", "library", "media", "mnt", "opt", "private", "proc", "root", "sbin", "srv", "sys", "system", "tmp", "users", "usr", "var", "volumes"]);
 /** True for a slash command of the agent's own ("/compact"), not a path that starts a message. */
-export const isCommand = (text) => SLASH.test(text);
+export const isCommand = (text) => { const name = SLASH.exec(text)?.[1]; return Boolean(name) && !FOLDERS.has(name.toLowerCase()); };
 
 /**
  * Sends a message to one of the bot's chats, starting its agent when it isn't running: the one

@@ -14,7 +14,11 @@ test("a program that would open a dialog is not there unless a test fakes it", a
   reset();
   const { exec, platform } = await mod("bots/win.js");
   assert.equal(await platform(), "linux");
-  for (const name of ["osascript", "pbpaste", "sips", "open", "zenity", "xclip"]) assert.equal((await exec("sh", ["-c", 'command -v "$1"', "sh", name])).code, 127, name);
+  for (const name of ["osascript", "pbpaste", "sips", "open", "zenity", "xclip"]) {
+    // (1 in macOS sh, 127 in dash.)
+    const r = await exec("sh", ["-c", 'command -v "$1"', "sh", name]);
+    assert.ok(r.code !== 0 && !r.stdout, `${name}: ${r.code} ${r.stdout}`);
+  }
 });
 
 test("the clipboard is written with xclip, by copyText and by the UI's pbcopy lines", async () => {

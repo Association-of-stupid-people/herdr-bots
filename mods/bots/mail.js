@@ -17,9 +17,9 @@ const queuePath = (b) => `${stateDir(b)}/mail-queue.jsonl`;
 /** The chat of this bot that stopped at a usage limit, if any: { chat, reset } (set by main.js when it sees one). */
 export const limitedAt = (b, chat) => { const l = (shared("bots.limit") ?? {})[b.slug]; return l && l.chat === chat && (l.reset == null || l.reset + 600000 > Date.now()) ? l : null; };
 
-export async function hold(b, text, chat) {
+export async function hold(b, text, chat, owner = false) {
   await exec("mkdir", ["-p", stateDir(b)]);
-  const r = await exec("sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "sh", JSON.stringify({ at: Date.now(), chat, text }), queuePath(b)]);
+  const r = await exec("sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "sh", JSON.stringify({ at: Date.now(), chat, text, ...(owner ? { owner } : {}) }), queuePath(b)]);
   if (r.code !== 0) throw new Error(`Couldn't keep a message for ${b.name}: ${r.stderr.trim() || "the queue can't be written"}`);
 }
 
@@ -66,12 +66,12 @@ export async function flush(b) {
     // One at a time: what isn't sent yet is still in the file if the app closes.
     const [row] = rows.splice(at, 1);
     try { await writeTextFile(path, text(rows), raw); } catch { return; }
-    try { await send(b, row.text, row.chat); }
+    try { await send(b, row.text, row.chat, { owner: Boolean(row.owner) }); }
     catch (e) {
       stuck.add(row.chat);
       if (e?.unsure) { unsure(b); continue; }
       const now = await readTextFile(path);
-      try { await writeTextFile(path, text([row, ...parseRows(now)]), now); } catch { await hold(b, row.text, row.chat); }
+      try { await writeTextFile(path, text([row, ...parseRows(now)]), now); } catch { await hold(b, row.text, row.chat, row.owner); }
     }
   }
 }

@@ -242,10 +242,15 @@ export default class Bots extends View {
     await S.signal(t);
     for (let i = 0; i < 20 && S.term(b, chat)?.address === t.address; i++) await exec("sleep", ["0.2"]);
     if (text == null) return;
-    if (b.paused) { await Mail.hold(b, text, chat); return; }
-    try { await this.sendTo(b, text, chat, { owner: kept ? kept.owner : last?.kind === "user" }); }
+    const owner = kept ? kept.owner : last?.kind === "user";
+    if (b.paused) { await Mail.hold(b, text, chat, owner); return; }
+    await this.sendOrHold(b, text, chat, owner);
+  }
+  // What no one can type again: when it can't be sent it goes with the next flush.
+  async sendOrHold(b, text, chat, owner) {
+    try { await this.sendTo(b, text, chat, { owner }); }
     catch (e) {
-      if (!e?.unsure) await Mail.hold(b, text, chat); // it goes with the next flush
+      if (!e?.unsure) await Mail.hold(b, text, chat, owner);
       throw e;
     }
   }
@@ -451,11 +456,17 @@ export default class Bots extends View {
     const all = shared("bots.limit") ?? {}, l = all[b.slug];
     if (!l) return;
     if (l.reset == null || Date.now() < l.reset) return;
-    if (!l.continued && !b.paused) {
+    if (!l.continued && !b.paused && !(l.failed && Date.now() > l.reset + 600000)) {
       // Marked once it is sent (or may be): a send that failed is tried again.
       const mark = () => setShared("bots.limit", { ...(shared("bots.limit") ?? {}), [b.slug]: { ...l, continued: true } });
       try { await this.sendTo(b, "[Herdr limit]\nContinue where you left off.", l.chat); }
-      catch (e) { if (e?.unsure) mark(); throw e; }
+      catch (e) {
+        if (e?.unsure) { mark(); throw e; }
+        // Tried again until a while after the reset, and told once.
+        setShared("bots.limit", { ...(shared("bots.limit") ?? {}), [b.slug]: { ...l, failed: true } });
+        if (l.failed) return;
+        throw e;
+      }
       mark();
     } else if (Date.now() > l.reset + 600000) { const { [b.slug]: _gone, ...rest } = all; setShared("bots.limit", rest); }
   }
@@ -1404,15 +1415,17 @@ export default class Bots extends View {
             await S.signal(t);
             for (let i = 0; i < 20 && S.term(b, chat)?.address === shown; i++) await exec("sleep", ["0.2"]);
           }
+          // What it was started with and no turn has shown: a report or a schedule goes first, whatever
+          // the owner typed since; their own message only when nothing of theirs waits.
+          const kept = await S.unanswered(b, chat);
+          if (kept && (!kept.owner || !text)) {
+            try { await this.sendOrHold(b, kept.message, chat, kept.owner); }
+            catch (e) { this.failed("Couldn't start it again: ", e, cx); }
+          }
           if (this.sel !== b.slug || this.chat !== chat) return;
           this.pending = [];
           if (text) this.deliver(b, chat, text, cx);
-          else {
-            // Nothing of the owner's waits: what it was started with (mail, a schedule, a command), else the greeting.
-            const kept = await S.unanswered(b, chat);
-            if (kept) await this.sendTo(b, kept.message, chat, { owner: kept.owner });
-            else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, await this.greeting(b));
-          }
+          else if (!kept && chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, await this.greeting(b));
         });
       } catch (e) { if (text) this.giveBack(`${b.slug}/${chat}`, text); this.failed("Couldn't start it again: ", e, cx); }
       finally { turn.done(); }

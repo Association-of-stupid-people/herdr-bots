@@ -37,6 +37,16 @@ export function sweep(now = Date.now()) {
   }
 }
 
+/** Resolves when `promise` settles, or once `ms` are long over: something waits on it that must not for ever. */
+export function within(promise, ms) {
+  return new Promise((done) => {
+    const w = { due: Date.now() + ms, end: done };
+    waiting.add(w);
+    const end = () => { waiting.delete(w); done(); };
+    promise.then(end, end);
+  });
+}
+
 const failure = (command, e) => {
   const message = String(e?.message ?? e);
   return { code: /timed? ?out/i.test(message) ? 124 : 127, stdout: "", stderr: message.includes(command) ? message : `${command}: ${message}` };
