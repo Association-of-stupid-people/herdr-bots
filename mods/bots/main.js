@@ -98,6 +98,7 @@ export default class Bots extends View {
     // One copy keeps the bots going: the sidebar's where a layout has one, else the bot's own.
     cx.timer.every(30000, (cx) => this.upkeep(cx));
     this.trustTries = {}; this.trustNext = {}; this.bypassSaid = {}; // by terminal
+    this.asks ??= {}; // the sidebar has no view of its own to keep them in
     cx.timer.every(2000, (cx) => { if (this.leads()) { this.watchBots(cx); this.autoTrust(cx); } });
   }
 
@@ -174,7 +175,7 @@ export default class Bots extends View {
     if (!turn) return;
     this.setupAt = Date.now();
     cx.spawn(async (cx) => {
-      try { await Env.detect({ force }); }
+      try { await Env.detect({ force }); this.afterSetup(cx); }
       catch (e) { this.note = `Couldn't check what is installed: ${e?.message ?? e}`; }
       finally {
         turn.done();
@@ -183,6 +184,66 @@ export default class Bots extends View {
         cx.notify();
       }
     });
+  }
+  // What goes on by itself once setup is mended: the shown new bot is greeted, and after a sign-in
+  // the chats left at the login screen are started again.
+  afterSetup(cx) {
+    const env = Env.envNow();
+    if (!env || checking()) return;
+    const broken = setupProblems(this).length > 0, mended = this.wasBroken && !broken;
+    this.wasBroken = broken;
+    if (mended && this.role === "panel" && this.bot && (!this.inView || viewOpen())) {
+      const b = this.bot;
+      cx.spawn(async (cx) => { await this.greet(b, cx); this.loadChat(cx); cx.notify(); });
+    }
+    if (!this.leads()) return;
+    if (env.signedIn === false) this.wasSignedOut = true;
+    if (env.signedIn !== true) return;
+    const again = this.wasSignedOut;
+    this.wasSignedOut = false;
+    cx.spawn(async (cx) => {
+      for (const t of terminals().filter((t) => t.labels?.["bots-signin"] && t.state === "live")) {
+        const r = await exec("hc", ["kill", t.address]); // it has done its job
+        if (r.code !== 0) this.note = `Couldn't close the sign-in terminal: ${(r.stderr || r.stdout).trim()}`;
+      }
+      if (again) await this.restartStuck(cx);
+      cx.notify();
+    });
+  }
+  // Chats that still show the login screen: each is ended and given its unanswered message again, once.
+  async restartStuck(cx) {
+    for (const b of this.bots) {
+      if (S.driverOf(b) !== "claude") continue;
+      for (const t of S.termsOf(b)) {
+        if (t.labels?.worker || t.labels?.run || S.statusAt(t) !== "blocked") continue;
+        const chat = t.labels?.chat ?? S.HOME;
+        try {
+          if ((await S.hcState(t.address)).kind !== "auth" || this.isSending(b, chat)) continue;
+          const items = await S.transcript(b, chat);
+          const answer = (i) => i.kind === "text" && !i.error;
+          const last = [...items].reverse().find((i) => i.kind === "user" || answer(i));
+          await S.stop(b, chat);
+          for (let i = 0; i < 20 && S.term(b, chat); i++) await exec("sleep", ["0.2"]);
+          if (last?.kind === "user" && !last.tag) await this.sendTo(b, last.text, chat, { owner: true });
+          else if (chat === S.HOME && !items.some(answer)) await this.sendTo(b, await this.greeting(b));
+        } catch (e) { this.failed(`Couldn't start ${b.name} again: `, e, cx); }
+      }
+    }
+  }
+  // A new bot's first message: how to begin, and what it was made to do (`kick`, kept until it answers).
+  async greeting(b) {
+    const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
+    return `${kickoff(tp)}${b.kick ? `\n\n${b.kick}` : ""}`;
+  }
+  // A bot nobody has talked to yet is started: it greets and asks for its first job.
+  async greet(b, cx) {
+    if (!b.first || S.term(b) || this.isSending(b, S.HOME)) return;
+    if (S.driverOf(b) === "claude" && Env.envNow()?.signedIn === false) return; // it could only reach the login screen
+    const turn = this.take(`kick-${b.slug}`, HANG.act);
+    if (!turn) return;
+    try { await this.sendTo(b, await this.greeting(b)); }
+    catch (e) { this.failed(`Couldn't start ${b.name}: `, e, cx); }
+    finally { turn.done(); }
   }
   recheck(cx) { this.setup = { busy: "check" }; this.checkSetup(cx, true); cx.notify(); }
   // One button of the card at a time: `work` runs, and what goes wrong is said on the card.
@@ -982,7 +1043,7 @@ export default class Bots extends View {
           if (!turn.mine() || this.sel !== b.slug) return;
           // "trust", "bypass": Claude Code's first-run questions, which it asks as "starting" or
           // "blocked". "other": anything else an agent that stays "starting" is asking.
-          const ask = S.asksTrust(screen) ? "trust" : S.asksBypass(screen) ? "bypass" : s === "starting" && Date.now() - since > 6000 ? "other" : null;
+          const ask = S.asksTrust(screen) && (await S.mayAskTrust(a)) ? "trust" : S.asksBypass(screen) ? "bypass" : s === "starting" && Date.now() - since > 6000 ? "other" : null;
           if (ask !== (this.asks[a] ?? null)) { if (ask) this.asks[a] = ask; else delete this.asks[a]; this.toBottom = true; cx.notify(); }
           const asked = s === "blocked" && !ask ? S.promptOf(screen) : undefined;
           if (asked === undefined) delete this.perms[a];
@@ -1150,16 +1211,7 @@ export default class Bots extends View {
       if (!b) return;
       this.sName.set_value(b.name); this.sFocus.set_value(b.look?.focus ?? "");
       await this.reloadPanel(cx);
-      // A bot nobody has talked to yet is started: it greets and asks for its first job.
-      const turn = b.first && !S.term(b) ? this.take(`kick-${b.slug}`, HANG.act) : null;
-      if (turn) {
-        try {
-          const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
-          await this.sendTo(b, `${kickoff(tp)}${b.kick ? `\n\n${b.kick}` : ""}`);
-          if (b.kick) await S.saveMeta(b, { kick: null });
-        } catch (e) { this.failed(`Couldn't start ${b.name}: `, e, cx); }
-        finally { turn.done(); }
-      }
+      await this.greet(b, cx);
       this.loadChat(cx);
       cx.notify();
     });
@@ -1226,6 +1278,7 @@ export default class Bots extends View {
         if (this.loadedKey !== key || items.length !== this.items.length || tail(items) !== tail(this.items)) {
           this.toBottom = true;
           if (chat === S.HOME) {
+            if (b.kick && items.some((i) => i.kind === "text" && !i.error)) { b.kick = null; S.saveMeta(b, { kick: null }).catch((e) => { this.note = `Couldn't update ${b.name}: ${e?.message ?? e}`; }); }
             const said = [...items].reverse().find((i) => i.kind === "text");
             const last = shared("bots.last") ?? {};
             const text = said ? clip(said.text, 60) : "";
@@ -1295,7 +1348,7 @@ export default class Bots extends View {
         if (this.sel !== b.slug || this.chat !== chat) return;
         this.pending = [];
         if (text) this.deliver(b, chat, text, cx);
-        else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, kickoff(b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null));
+        else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, await this.greeting(b));
       } catch (e) { if (text) this.giveBack(`${b.slug}/${chat}`, text); this.failed("Couldn't start it again: ", e, cx); }
       finally { turn.done(); }
       cx.notify();
@@ -1441,10 +1494,7 @@ export default class Bots extends View {
   }
   // A new bot whose first message never got an answer is greeted again.
   retryKickoff(b, cx) {
-    this.act(cx, async () => {
-      const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
-      await this.sendTo(b, kickoff(tp));
-    }, `kick-${b.slug}`);
+    this.act(cx, async () => this.sendTo(b, await this.greeting(b)), `kick-${b.slug}`);
   }
   // The card a bot's proposal makes: create it (the New bot dialog, filled in), or let it go.
   takeOffer(b, offer, create, cx) {
@@ -1550,7 +1600,8 @@ export default class Bots extends View {
     cx.spawn(async (cx) => {
       try {
         if (yes) {
-          if (!(await S.trustAt(address)) && S.asksTrust(await S.screenAt(address))) throw new Error("It is still asking. Open its terminal and answer there.");
+          const cwd = terminals().find((t) => t.address === address)?.cwd;
+          if ((await S.trustAt(address, cwd)) !== true && S.asksTrust(await S.screenAt(address))) throw new Error("It is still asking. Open its terminal and answer there.");
         } else {
           const r = await exec("hc", ["kill", address]);
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc kill failed");

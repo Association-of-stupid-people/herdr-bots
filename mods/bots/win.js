@@ -75,7 +75,8 @@ export const shimOf = (name) => shimmed.get(keyFor(name)) ?? null;
 const found = new Map(), looking = new Map(); // only what was found is kept: a tool installed later is noticed
 const keyFor = (name) => `${home()}\n${name}`;
 /** Forgets where programs were, so they are looked for again. */
-export const forget = () => { found.clear(); looking.clear(); full.clear(); runAs.clear(); shimmed.clear(); };
+// What runs a script (runAs) stays: a path found just before may be about to be started.
+export const forget = () => { found.clear(); looking.clear(); full.clear(); shimmed.clear(); };
 
 /** The full path of an installed program, or null. */
 export async function find(name) {

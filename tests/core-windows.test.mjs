@@ -95,3 +95,12 @@ test("installTool gets the PortableGit install.ps1 pins, and checks it", async (
   assert.match(script, /Get-FileHash[^\n]*-ne \$b\[1\][^\n]*throw/);
   assert.doesNotMatch(script, /releases\/latest/);
 });
+
+test("forgetting what was found keeps a script with what runs it", async () => {
+  const cli = `${PREFIX}@anthropic-ai/claude-code/cli.js`;
+  const win = await npmOnly("claude", { "C:/n/node.exe": ok("1.0.0") });
+  const path = await win.find("claude");
+  assert.equal(path, cli);
+  win.forget();
+  assert.deepEqual(win.argvOf(path), ["C:/n/node.exe", cli]);
+});

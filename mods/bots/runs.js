@@ -103,7 +103,10 @@ export async function runAutomation(b, a) {
     await start([`bot=${b.slug}`, `run=${id}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name), "--session-id", session,
       "--", `[Herdr time: ${isoNow().replace("T", " ").slice(0, 16)}]\n${ownRun(a)}`]);
   } catch (e) {
-    if (e?.unsure) throw e; // it may be running: it stays on the list, and tickRuns sees how it ends
+    if (e?.unsure) { // it may be running: it stays on the list, with longer to show up
+      await update(runsPath(b), (list) => list.map((r) => (r.id === id ? { ...r, unsure: true } : r)));
+      throw e;
+    }
     await update(runsPath(b), (list) => (list.some((r) => r.id === id) ? list.filter((r) => r.id !== id) : undefined));
     await finish(b, { id, name: a.name, session, at: Date.now() }, "failed", `"${a.name}" couldn't start. ${e?.message ?? e}`);
     throw e;
@@ -139,7 +142,7 @@ export async function tickRuns(b) {
   for (const r of list) {
     const t = runTerm(b, r.id), st = t ? statusAt(t) : null, age = Date.now() - r.at;
     if (t && (st === "working" || st === "starting" || st === "blocked") && age < RUN_LIMIT) { left.push(r); continue; }
-    if (!t && age < 20000) { left.push(r); continue; } // its terminal is still coming up
+    if (!t && age < (r.unsure ? 5 * 60000 : 20000)) { left.push(r); continue; } // its terminal is still coming up
     over.push({ r, t });
   }
   if (!over.length) return [];

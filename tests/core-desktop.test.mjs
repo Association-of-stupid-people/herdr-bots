@@ -65,7 +65,12 @@ test("the look guard reads only", () => {
     "gh pr view 1 -R github.com/a/b", "gh pr view https://github.com/a/b/pull/1", "gh pr list --repo=a/b"]) assert.equal(shell(ok), 0, ok);
   for (const bad of ["gh pr view 1 -R evil.com/o/r # --hostname github.com", "gh pr list -R a/b -R evil.com/a/b", "gh pr list -dR evil.com/a/b",
     "gh pr view https://evil.com/o/r/pull/1", "gh pr view 1 -cw", "gh pr view https://github.com.evil.com/o/r/pull/1", "gh pr list --repo a/b --repo=evil.com/a/b",
-    "gh pr list -R", "gh pr list -Revil.com/a/b"]) assert.equal(shell(bad), 2, bad);
+    "gh pr list -R", "gh pr list -Revil.com/a/b",
+    // JSON escapes that stand for a space or a letter, and ways to read any file on disk.
+    "git diff --no-index\t--output=/tmp/x a b", "git diff\r--output=x", "git diff\f--stat", "git diff\u0009--output=x", "git log \u002d-output=x",
+    "git diff --no-index a b", "git diff --no-ind a b", "git diff /etc/passwd /dev/null", "git diff ~/.ssh/id_rsa x", "git diff ../../x y", "git diff a/../../x y",
+    "git diff .?/x .*/y", "git diff C:/Users/x/secret a"]) assert.equal(shell(bad), 2, bad);
+  for (const ok of ["git diff HEAD..main", "git log main...HEAD --oneline", "git show HEAD~1", "git log --author='Nguyễn Văn A'", "git diff -- src/a.js", "git log -- '*.js'"]) assert.equal(shell(ok), 0, ok);
   for (const bad of ["git branch new", "git branch -fD x", "git diff '--output=/tmp/x'", 'git log "--outpu=x"', "git diff --ext-di", "gh pr view -w", "git log {--output=x,-p}", "git log; rm x", 'gh pr view "-R" evil.com/a/b']) assert.equal(shell(bad), 2, bad);
 });
 

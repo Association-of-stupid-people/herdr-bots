@@ -310,6 +310,8 @@ async function launchClaude(b, chat, prompt) {
   await brief(b);
   const session = sessionOf(b, chat);
   const resume = Boolean(await sessionFile(session));
+  // Kept before the start: one given up on may still run, and its conversation must not be lost.
+  await saveSession(b, chat, session);
   await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name),
     ...(resume ? ["--resume", session] : ["--session-id", session]), ...(prompt ? ["--", prompt] : [])]);
   await saveSession(b, chat, session, { first: false });
@@ -320,6 +322,7 @@ async function runOpencode(b, chat, text) {
   if (term(b, chat)) throw new Error(`${b.name} is still working. Send this when it has finished.`);
   await brief(b);
   const session = sessionOf(b, chat);
+  await saveSession(b, chat, session);
   await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("opencode"), "run", "-s", session, "--title", `${b.name} · ${chatOf(b, chat).title}`,
     ...(b.model ? ["-m", b.model] : []), ...(b.permission === "full" ? ["--auto"] : []), text.startsWith("-") ? ` ${text}` : text]);
   await saveSession(b, chat, session, { first: false });
@@ -389,38 +392,74 @@ export async function screenAt(address, lines = 40) {
   return r.code === 0 ? r.stdout : "";
 }
 
-// The lines of the dialog at the bottom of a screen: what follows its last rule, without box borders.
+// The paragraphs of the dialog at the bottom of a screen: what follows its last full-width rule, or
+// null. The rule starts at the first column: what a command or a file draws inside Claude Code's
+// boxes is indented or behind a border.
 function dialogOf(screen) {
-  const lines = String(screen ?? "").split("\n").map((l) => l.trim());
-  let from = -1;
-  for (let i = lines.length - 1; i >= 0; i--) if (/^[╭┌]?[─━]{10,}/.test(lines[i])) { from = i; break; }
-  return lines.slice(from + 1).map((l) => l.replace(/^[│|]/, "").replace(/[│|]$/, "").trim());
-}
-// A question with "No, exit" and a yes under the marker ❯, waiting for enter: { lines, yes, chosen, below }.
-function choiceOf(screen, yes) {
-  const lines = dialogOf(screen);
-  const at = (re) => lines.findIndex((l) => re.test(l.replace(/^❯\s*/, "").replace(/^\d\.\s*/, "")));
-  const y = at(yes), n = at(/^No, (exit|quit)/i);
-  if (y < 0 || n < 0 || !/enter to confirm/i.test(lines.slice(Math.max(y, n) + 1).join(" "))) return null;
-  return { lines, yes: lines[y].startsWith("❯"), below: y > n };
+  const lines = String(screen ?? "").split("\n").map((l) => l.trimEnd());
+  // (`hc read` adds a line of its own, "[hc] ...", under some screens.)
+  while (lines.length && (!lines[lines.length - 1] || lines[lines.length - 1].startsWith("[hc] "))) lines.pop();
+  let from = lines.length - 1;
+  while (from >= 0 && !/^[─━]{10,}$/.test(lines[from])) from--;
+  if (from < 0) return null;
+  const paragraphs = [[]];
+  for (const line of lines.slice(from + 1)) {
+    if (line.trim()) paragraphs[paragraphs.length - 1].push(line.trim());
+    else if (paragraphs[paragraphs.length - 1].length) paragraphs.push([]);
+  }
+  return paragraphs.filter((p) => p.length);
 }
 
+// Claude Code's trust question, word for word (as 2.1.355 and 2.0.76 draw it). Anything else is not it.
+const TRUST = [
+  { title: "Trust this folder?", text: "Files here can run code without asking. Learn more", yes: "Yes, I trust this folder", keys: "enter to confirm · esc to cancel" },
+  { title: "Do you trust the files in this folder?", text: "Claude Code may read, write, or execute files contained in this directory. This can pose security risks, so only use files from trusted sources. Learn more",
+    yes: "Yes, proceed", keys: "Enter to confirm · Esc to cancel" },
+];
+const squash = (lines) => [].concat(lines).join("").replace(/\s+/g, ""); // a narrow terminal wraps anywhere
+
 /**
- * Claude Code's question before it works in a new folder ("Trust this folder?", "Is this a project
- * you trust?"), or null. `folder`: the lines that name it (a long path wraps). `yes`: the marker is
- * on the yes answer; `below`: that answer is under "No, exit".
+ * Claude Code's question before it works in a new folder, or null: the whole dialog must be exactly
+ * its title, the folder, its own text, its two answers and its key hint, with nothing after. `folder`:
+ * the lines that name it (a long path wraps). `yes`: the marker is on the yes answer; `below`: that
+ * answer is under "No, exit".
  */
 export function trustPrompt(screen) {
-  const q = choiceOf(screen, /^Yes, (I trust|proceed)/i);
-  if (!q || !q.lines.some((l) => /trust this folder|trust the files|project you (created|trust)/i.test(l))) return null;
-  const from = q.lines.findIndex((l) => /^([\/~]|[A-Za-z]:[\\/]|\\\\)/.test(l));
-  const folder = [];
-  for (let i = from; from >= 0 && i < q.lines.length && q.lines[i]; i++) folder.push(q.lines[i]);
-  return { folder, yes: q.yes, below: q.below };
+  const p = dialogOf(screen);
+  if (!p || p.length < 5) return null;
+  const [title, folder] = p, answers = p[p.length - 2], keys = p[p.length - 1];
+  const w = TRUST.find((x) => squash(title) === squash(x.title));
+  if (!w || squash(p.slice(2, -2).flat()) !== squash(w.text) || squash(keys) !== squash(w.keys) || answers.length !== 2) return null;
+  if (folder.length > 6 || !/^([\/~]|[A-Za-z]:[\\/]|\\\\)/.test(folder[0])) return null;
+  const marked = answers.map((l) => l.startsWith("❯")), named = answers.map((l) => l.replace(/^❯\s*/, "").replace(/^\d\.\s*/, ""));
+  const y = named.indexOf(w.yes);
+  if (y < 0 || named[1 - y] !== "No, exit" || marked[0] === marked[1]) return null;
+  return { folder, yes: marked[y], below: y === 1 };
 }
 export const asksTrust = (screen) => Boolean(trustPrompt(screen));
 /** The warning Claude Code shows once before it first runs in Bypass Permissions mode (Full access). */
-export const asksBypass = (screen) => Boolean(choiceOf(screen, /^Yes, I accept/i)) && /Bypass Permissions mode/i.test(screen);
+export function asksBypass(screen) {
+  const lines = (dialogOf(screen) ?? []).flat();
+  return lines.some((l) => /Bypass Permissions mode/.test(l)) && lines.some((l) => /^(❯\s*)?(\d\.\s*)?Yes, I accept$/.test(l)) && /enter to confirm/i.test(lines[lines.length - 1]);
+}
+
+/** What `hc` knows of a terminal: its agent's status message and kind, and the turns it has had. */
+export async function hcState(address) {
+  const r = await exec("hc", ["get", address, "--json"]);
+  try {
+    const d = JSON.parse(r.stdout);
+    return { msg: String(d.status?.msg ?? ""), kind: String(d.status?.kind ?? ""), turn: Number(d.turn) || 0 };
+  } catch { return { msg: "", kind: "", turn: 0 }; }
+}
+/**
+ * May what is on its screen be the trust question? It is asked before the first turn, and `hc` reports
+ * it by name when it reports anything: a permission box quotes its command there, which may say the
+ * same words.
+ */
+export async function mayAskTrust(address) {
+  const { msg, turn } = await hcState(address);
+  return !turn && (!msg || /^trust this folder$/i.test(msg));
+}
 
 const slashes = (p) => String(p ?? "").replace(/\\/g, "/");
 /** True when two paths name the same folder, as written (~, slashes and, on Windows, case aside). */
@@ -437,21 +476,34 @@ function shows(lines, folder) {
 
 /**
  * Answers that question with "Yes, I trust this folder". `folder`: answered only when the screen
- * names exactly this one. The screen is read right before the keys and looked at after. Returns
- * true when the question is gone, false when it wasn't answered or is still there.
+ * names exactly this one. The screen is read right before the keys and looked at after, and only one
+ * copy of the mod at a time presses them. Returns true when the question is gone, false when it was
+ * pressed at and is still there, null when nothing was pressed.
  */
 export async function trustAt(address, folder) {
-  const read = async () => { const q = trustPrompt(await screenAt(address)); return q && (!folder || shows(q.folder, folder)) ? q : null; };
+  const dir = `${home()}/.herdr/bots-state`, lock = `${dir}/keys-${String(address).replace(/[^\w.-]/g, "_")}.lock`;
+  await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +2 -exec rmdir {} \\; 2>/dev/null; true', "sh", dir, lock]);
+  if ((await exec("mkdir", [lock])).code !== 0) return null; // another copy is at it
+  try { return await pressTrust(address, folder); }
+  finally { await exec("rmdir", [lock]); }
+}
+
+async function pressTrust(address, folder) {
+  const read = async () => {
+    if (!(await mayAskTrust(address))) return null;
+    const q = trustPrompt(await screenAt(address));
+    return q && (!folder || shows(q.folder, folder)) ? q : null;
+  };
   const press = async (key) => {
     const r = await exec("hc", ["keys", address, key]);
     if (r.code !== 0) throw failed(r, "hc keys failed");
     await exec("sleep", ["0.3"]);
   };
-  let q = await read();
-  if (!q) return false;
+  let q = await read(), pressed = false;
+  if (!q) return null;
   // "No, exit" is the chosen one at first.
-  if (!q.yes) { await press(q.below ? "down" : "up"); q = await read(); }
-  if (!q?.yes) return false;
+  if (!q.yes) { await press(q.below ? "down" : "up"); pressed = true; q = await read(); }
+  if (!q?.yes) return pressed ? false : null;
   await press("enter");
   for (let i = 0; i < 10; i++) {
     if (!trustPrompt(await screenAt(address))) return true;
@@ -467,7 +519,7 @@ export async function trustAt(address, folder) {
 export function promptOf(screen) {
   const lines = String(screen ?? "").split("\n");
   let from = -1;
-  for (let i = lines.length - 1; i >= 0; i--) if (/^[─━]{10,}/.test(lines[i].trim())) { from = i; break; }
+  for (let i = lines.length - 1; i >= 0; i--) if (/^[─━]{10,}/.test(lines[i])) { from = i; break; }
   if (from < 0) return null;
   const body = [];
   for (const raw of lines.slice(from + 1)) {
@@ -675,9 +727,10 @@ export async function claudeTranscript(session, last = 400) {
       (m.content ?? []).forEach((c, n) => {
         // A reply that is only NO_REPLY tells nobody; nor does what Claude Code says by itself when a stopped chat resumes.
         const said = c.type === "text" && c.text.trim() !== "No response requested." ? quiet(c.text) : null;
+        const error = Boolean(d.isApiErrorMessage || d.apiError); // "Not logged in" is shown, and is no reply
         const limit = said ? limitOf(said.text) : null;
         if (limit) items.push({ id: `${d.uuid}-${n}`, kind: "limit", text: said.text.split("|")[0].trim(), reset: limit.reset, window: limit.window, at });
-        else if (said?.text.trim()) items.push({ id: `${d.uuid}-${n}`, kind: "text", text: said.text, at });
+        else if (said?.text.trim()) items.push({ id: `${d.uuid}-${n}`, kind: "text", text: said.text, at, ...(error ? { error } : {}) });
         if (c.type === "tool_use") {
           // A write to items/<n>.json is the bot changing its task board: shown as a note, not a step.
           const item = String(c.input?.file_path ?? "").match(/\/items\/(\d+)\.json$/);
