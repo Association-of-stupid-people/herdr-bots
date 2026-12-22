@@ -23,9 +23,10 @@ import * as R from "./runs.js";
 import * as M from "./memory.js";
 import * as Mail from "./mail.js";
 import { sawNow } from "./context.js";
-import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton } from "./ui.js";
+import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton, copyWorked, setupProblems } from "./ui.js";
+import * as Env from "./env.js";
 import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog } from "./nav.js";
-import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, ROW, SUB } from "./side.js";
+import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
 import * as G from "./groups.js";
 import { DIALOGS, initDialog, renderDialog, snoozePresets, whenLabel } from "./dialogs.js";
 import { importPackage, chooseZip, clipboardImage } from "./create.js";
@@ -36,6 +37,12 @@ import { renderBot } from "./panel.js";
 const IDLE_STOP = 15 * 60000; // an idle agent is ended after this long; its next message resumes the chat
 const FILES = { soul: "SOUL.md", memory: "MEMORY.md" };
 const SORTS = [["manual", "Manual"], ["activity", "Agent activity"], ["recent", "Recent"], ["name", "Name"]];
+// How long a piece of work may hang before another takes its place.
+const HANG = { upkeep: 10 * 60000, reload: 30000, load: 30000, read: 10000, room: 30000, act: 60000, background: 25 * 60000 };
+const NOTE_MS = 30000; // an error line goes away by itself
+const ANSWER_MS = 60000; // an idle agent has had this long to show a message it was sent
+const flat = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+const slashed = (p) => String(p ?? "").replace(/\\/g, "/"); // Windows paths, to compare
 
 let templates = null;
 /** Orca's bot templates and their skills (templates.json), read once. */
@@ -58,8 +65,11 @@ export default class Bots extends View {
     this.workersBy = {}; // slug -> its workers
     this.purpose = {}; // slug -> what it is for
     this.note = null;
+    this.problems = []; // bot folders that couldn't be read: [{ slug, error }]
+    this.setup = {}; // the setup card: { busy, errors, copied }
     if (DIALOGS.includes(this.role)) {
       initDialog(this, cx);
+      if (this.role === "new" && !checking()) this.watchSetup(cx);
       return;
     }
     if (this.role === "panel") this.initPanel(cx);
@@ -74,37 +84,175 @@ export default class Bots extends View {
       cx.timer.every(500, (cx) => this.fit(cx)); // the section grows and shrinks with what it shows
       this.listen(cx);
     }
+    this.watchSetup(cx);
     cx.spawn(async (cx) => {
-      try { await exec("mkdir", ["-p", this.root]); } catch {}
+      try { await exec("mkdir", ["-p", this.root]); } catch {} // reading it says what is wrong
       try { S.registerAgents(await knownAgents()); } catch {}
       await this.reload(cx);
-      for (;;) {
-        try { await watchFolder(this.root); } catch { return; }
-        await this.reload(cx);
+      this.watch(cx);
+    });
+    cx.timer.every(60000, (cx) => cx.spawn((cx) => this.reload(cx))); // in case a change went unseen
+    // One copy keeps the bots going: the sidebar's where a layout has one, else the bot's own.
+    cx.timer.every(30000, (cx) => this.upkeep(cx));
+    cx.timer.every(2000, (cx) => { if (this.leads()) this.watchBots(cx); });
+  }
+
+  // An error line: the panel and the dialogs draw it; the sidebar has no place for one, so there it is a notification.
+  get note() { return this.noteText && Date.now() - this.noteAt < NOTE_MS ? this.noteText : null; }
+  set note(text) {
+    if (this.role === "sidebar" && text && text !== this.noteText) notify({ title: text, level: "error" });
+    this.noteText = text; this.noteAt = Date.now();
+  }
+  // What the owner asked for didn't work: said even if it said so before. A missing tool also looks again.
+  failed(prefix, e, cx) {
+    this.noteText = null; this.note = `${prefix}${e?.message ?? e}`;
+    if (e?.tool && cx) this.checkSetup(cx, true);
+  }
+
+  /** One of a kind at a time. One that hangs stops counting after `ms`; `mine()` tells it its result is too late. */
+  take(key, ms) {
+    const flights = (this.flights ??= {}), now = Date.now();
+    if (flights[key] && now - flights[key].at < ms) return null;
+    const f = (flights[key] = { at: now });
+    return { mine: () => flights[key] === f, done: () => { if (flights[key] === f) delete flights[key]; } };
+  }
+
+  // Changes on disk. A watch that fails is started again, ever more slowly.
+  watch(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        for (;;) { await watchFolder(this.root); this.watchWait = 0; await this.reload(cx); }
+      } catch (e) {
+        if (!this.watchWait) this.note = `Can't watch your bots folder for changes; trying again. ${e?.message ?? e}`;
+        this.watchWait = Math.min(60000, (this.watchWait || 2500) * 2);
+        cx.timer.after(this.watchWait, (cx) => { this.watch(cx); cx.spawn((cx) => this.reload(cx)); });
+        cx.notify();
       }
     });
-    // One copy keeps the bots going: the sidebar's where a layout has one, else the bot's own.
-    cx.timer.every(30000, (cx) => { if (this.leads()) cx.spawn(async (cx) => { await this.keepGoing(cx); cx.notify(); }); });
-    cx.timer.every(2000, (cx) => { if (this.leads()) this.watchBots(cx); });
+  }
+
+  upkeep(cx) {
+    if (!this.leads()) return;
+    // A tick that comes long after the last one means the computer slept: nothing scheduled starts for two minutes.
+    const at = Date.now();
+    if (this.lastTick && at - this.lastTick > 90000) this.settleUntil = at + 120000;
+    this.lastTick = at;
+    const turn = this.take("upkeep", HANG.upkeep);
+    if (!turn) return; // the last one is still at it: two would send mail and start runs twice
+    cx.spawn(async (cx) => {
+      try { await this.keepGoing(cx); }
+      catch (e) { this.note = `Upkeep didn't finish: ${e?.message ?? e}`; }
+      finally { turn.done(); cx.notify(); }
+    });
+  }
+
+  // ---- what is missing before bots can run (env.js, drawn by ui.js setupCard) ----
+
+  watchSetup(cx) {
+    this.checkSetup(cx, false);
+    cx.timer.every(2000, (cx) => {
+      const broken = !Env.envNow() || setupProblems().length > 0;
+      if (Date.now() - (this.setupAt ?? 0) >= (broken ? 10000 : 300000)) this.checkSetup(cx, true);
+    });
+  }
+  checkSetup(cx, force) {
+    const turn = this.take("setup", 30000);
+    if (!turn) return;
+    this.setupAt = Date.now();
+    cx.spawn(async (cx) => {
+      try { await Env.detect({ force }); }
+      catch (e) { this.note = `Couldn't check what is installed: ${e?.message ?? e}`; }
+      finally {
+        turn.done();
+        if (this.setup.busy === "check") this.setup.busy = null;
+        if (this.role === "sidebar") this.fit(cx);
+        cx.notify();
+      }
+    });
+  }
+  recheck(cx) { this.setup = { busy: "check" }; this.checkSetup(cx, true); cx.notify(); }
+  // One button of the card at a time: `work` runs, and what goes wrong is said on the card.
+  setupAct(key, what, cx, work) {
+    const turn = this.take("setup-act", HANG.act);
+    if (!turn) return;
+    this.setup = { busy: key, errors: {} };
+    cx.spawn(async (cx) => {
+      try { await work(); }
+      catch (e) {
+        const text = `${what}: ${e?.message ?? e}`;
+        this.setup.errors[key] = text;
+        notify({ title: text, level: "error" });
+      }
+      finally { turn.done(); this.setup.busy = null; cx.notify(); }
+    });
+    cx.notify();
+  }
+  installSetup(key, cx) {
+    this.setupAct(key, "Couldn't start the install", cx, async () => {
+      const r = await Env.installTool(key);
+      if (r?.terminal) run("terminal.peek", { terminal: r.terminal });
+      this.setupAt = 0; // look again soon
+    });
+  }
+  async copySetup(key, command, cx) {
+    if (!(await copyWorked(command))) return;
+    this.setup = { ...this.setup, copied: key };
+    cx.timer.after(2000, (cx) => { if (this.setup.copied === key) this.setup.copied = null; cx.notify(); });
+    cx.notify();
+  }
+  // Claude Code asks to sign in by itself when it starts: it gets a terminal, which is shown.
+  signIn(cx) {
+    this.setupAct("signin", "Couldn't open Claude Code", cx, async () => {
+      const open = () => terminals().find((t) => t.labels?.["bots-signin"] && t.state === "live");
+      let t = open();
+      if (!t) {
+        await S.start(["bots-signin=1"], home(), [Env.envNow()?.tools?.claude?.path || (await S.resolve("claude"))]);
+        for (let i = 0; i < 20 && !(t = open()); i++) await exec("sleep", ["0.2"]);
+      }
+      if (!t) throw new Error("Its terminal didn't appear. Run `claude` in a terminal and sign in there.");
+      run("terminal.peek", { terminal: t.address });
+      this.setupAt = 0;
+    });
   }
 
   leads() { return this.role === "sidebar" || (this.role === "panel" && shared("bots.sidebar") !== shared("layout")); }
 
-  async reload(cx) {
+  // One read at a time; whoever asks during it gets one more read after it.
+  reload(cx) {
+    let r = this.reloading;
+    if (r && Date.now() - r.at < HANG.reload) { r.again = true; return r.done; }
+    r = this.reloading = { at: Date.now(), again: false };
+    r.done = (async () => {
+      try { do { r.again = false; r.at = Date.now(); await this.reloadOnce(cx, r); } while (r.again && this.reloading === r); }
+      finally { if (this.reloading === r) this.reloading = null; }
+    })();
+    return r.done;
+  }
+
+  async reloadOnce(cx, r) {
+    let failed = null;
     try {
-      this.bots = await S.listBots();
+      const bots = await S.listBots();
+      if (this.reloading !== r) return; // it hung, and a newer read took over
+      this.bots = bots;
+      this.problems = S.listBots.problems ?? [];
       for (const b of this.bots) {
-        this.workersBy[b.slug] = await W.listWorkers(b);
-        this.itemsBy[b.slug] = await S.listItems(b, new Set(this.workersBy[b.slug].filter(W.workerLive).map((w) => w.item).filter(Boolean)));
-        this.purpose[b.slug] = await S.purposeOf(b);
+        try {
+          this.workersBy[b.slug] = await W.listWorkers(b);
+          this.itemsBy[b.slug] = await S.listItems(b, new Set(this.workersBy[b.slug].filter(W.workerLive).map((w) => w.item).filter(Boolean)));
+          this.purpose[b.slug] = await S.purposeOf(b);
+        } catch (e) { failed ??= `Couldn't read ${b.name}: ${e?.message ?? e}`; continue; }
         if (this.leads()) { try { await S.writeDigest(b, this.itemsBy[b.slug], this.workersBy[b.slug]); } catch {} }
         if (this.role === "sidebar") {
           try { this.suggBy[b.slug] = (await W.suggestions(b)).list.filter((x) => x.state === "open" && !x.seen).length; } catch {}
           try { this.waitsBy[b.slug] = (await R.listAutomations(b)).filter((a) => a.enabled && a.at != null).sort((x, y) => x.at - y.at)[0] ?? null; } catch {}
         }
       }
-      try { this.groups = await G.listGroups(); } catch {}
-    } catch (e) { this.note = String(e?.message ?? e); }
+      try { this.groups = await G.listGroups(); } catch (e) { failed ??= `Couldn't read your groups: ${e?.message ?? e}`; }
+    } catch (e) { failed = `Couldn't read your bots: ${e?.message ?? e}`; }
+    // What a read said goes once a read works.
+    if (failed) this.note = this.readNote = failed;
+    else if (this.readNote && this.noteText === this.readNote) this.noteText = null;
     if (this.role === "sidebar") this.fit(cx);
     else await this.reloadPanel(cx);
     cx.notify();
@@ -116,7 +264,7 @@ export default class Bots extends View {
     for (const s of spaces().filter((x) => !x.machine)) {
       const tabs = new Set((s.tabs ?? []).map((c) => c.id));
       const path = ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
-      if (!path || path === home() || seen.has(path) || path.startsWith(this.root)) continue;
+      if (!path || path === home() || seen.has(path) || slashed(path).startsWith(slashed(this.root))) continue;
       const agents = ps.filter((p) => tabs.has(p.tab) && p.program?.agent).map((p) => {
         const t = terminals().find((x) => x.address === p.terminal);
         return { name: p.program.name, title: String(p.title ?? "").replace(/^[^\p{L}\p{N}]+/u, ""), status: typeof t?.status === "string" ? t.status : "open" };
@@ -129,11 +277,7 @@ export default class Bots extends View {
   // Every half minute: what bots asked of the app, schedules and their runs, mail, workers, the
   // journal, usage limits, idle agents, and the two runs a bot makes on its own (Look around, tidying its memory).
   async keepGoing(cx) {
-    // A tick that comes long after the last one means the computer slept: nothing scheduled starts for two minutes.
-    const at = Date.now();
-    if (this.lastTick && at - this.lastTick > 90000) this.settleUntil = at + 120000;
-    this.lastTick = at;
-    const awake = !(this.settleUntil > at);
+    const awake = !(this.settleUntil > Date.now());
     const projects = this.projects();
     try { await S.writeRoster(this.bots); await W.writeProjects(this.bots, projects); } catch {}
     for (const g of this.groups ?? []) { try { await G.tick(g, this.bots); } catch {} }
@@ -155,7 +299,7 @@ export default class Bots extends View {
       try { await Mail.flush(b); } catch {}
       try { await W.tickWorkers(b, projects); } catch {}
       try { await W.journal(b, this.itemsBy[b.slug] ?? []); } catch {}
-      try { await this.continueLimited(b); } catch {}
+      try { await this.continueLimited(b); } catch (e) { this.couldNot(b, `It couldn't continue after its usage limit: ${e?.message ?? e}`); }
       // The liveliest step of a working chat, for its row.
       try {
         const at = S.driverOf(b) === "claude" ? S.chatsOf(b).find((c) => S.statusOf(b, c.id) === "working") : null;
@@ -172,7 +316,7 @@ export default class Bots extends View {
         this.idle[t.address] ??= Date.now();
         if (Date.now() - this.idle[t.address] > IDLE_STOP) { delete this.idle[t.address]; try { await exec("hc", ["kill", t.address]); } catch {} }
       }
-      if (this.running[b.slug] || !awake) continue;
+      if (!awake) continue;
       try {
         if (await W.lookDue(b)) this.background(b, "look", cx);
         else if (!busy && (await W.tidyDue(b))) this.background(b, "tidy", cx); // never while one of its conversations runs a turn
@@ -198,7 +342,8 @@ export default class Bots extends View {
 
   // Look around or a tidy-up: a run of its own, once at a time per bot, whichever copy asks.
   background(b, kind, cx) {
-    if (this.running[b.slug]) return;
+    const turn = this.take(`bg-${b.slug}`, HANG.background);
+    if (!turn) return;
     this.running[b.slug] = kind;
     cx.spawn(async (cx) => {
       const lock = `${S.stateDir(b)}/${kind}.lock`;
@@ -225,7 +370,7 @@ export default class Bots extends View {
       }
       finally {
         try { await exec("rmdir", [lock]); } catch {}
-        delete this.running[b.slug];
+        if (turn.mine()) { delete this.running[b.slug]; turn.done(); }
         if (this.role === "panel") await this.reloadPanel(cx);
         cx.notify();
       }
@@ -236,13 +381,14 @@ export default class Bots extends View {
   // Every two seconds: tells the owner when a bot starts needing them, and sees each chat's turn end.
   watchBots(cx) {
     const busy = (s) => s === "working" || s === "starting" || s === "blocked";
+    const snap = snapshot(this);
     for (const b of this.bots) {
       for (const c of S.allChats(b)) {
-        const key = `${b.slug}/${c.id}`, now = S.statusOf(b, c.id), before = this.wasChat[key];
+        const key = `${b.slug}/${c.id}`, now = snap.of(b).statusOf(c.id), before = this.wasChat[key];
         this.wasChat[key] = now;
         if (busy(before) && !busy(now)) this.turnEnded(b, c, cx);
       }
-      const n = this.needs(b), prev = this.was[b.slug];
+      const n = this.needs(b, snap), prev = this.was[b.slug];
       this.was[b.slug] = { n };
       if (!prev || n <= prev.n || b.paused || b.notify?.needs === false) continue;
       if (viewOpen() && shared("bots.shown") === b.slug) continue;
@@ -287,10 +433,7 @@ export default class Bots extends View {
   }
 
   // How many things of this bot wait for the owner: its questions, and its agents asking in their terminals.
-  needs(b) {
-    const asking = S.termsOf(b).filter((t) => t.status === "blocked").length + (shared("bots.ask")?.slug === b.slug ? shared("bots.ask").n : 0);
-    return (this.itemsBy[b.slug] ?? []).filter((i) => i.status === "needs_you" && !i.snoozed).length + asking;
-  }
+  needs(b, snap = snapshot(this)) { return snap.of(b).needs; }
 
   // The bot's picture with its mark, and its second line (side.js).
   avatar(b, t, size, ring) { return face(this, b, t, size, ring); }
@@ -316,6 +459,7 @@ export default class Bots extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
+        try {
         const [verb, ...rest] = c.split("-");
         const arg = rest.join("-");
         const [slug, chat] = arg.split("~");
@@ -338,7 +482,7 @@ export default class Bots extends View {
         else if (c === "closeview") { /* the bot view's own copy leaves */ }
         else if (verb === "hand" && b) handDialog({ bot: b.slug });
         else if (verb === "pause" && b) this.act(cx, () => S.saveMeta(b, { paused: !b.paused }));
-        else if (verb === "copy" && b) exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", b.home]).catch(() => {});
+        else if (verb === "copy" && b) copyWorked(b.home);
         else if ((verb === "read" || verb === "unread") && b) setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [b.slug]: verb === "read" ? Date.now() : 0 });
         else if ((verb === "up" || verb === "down") && b) this.move(b.slug, verb === "up" ? -1 : 1);
         else if (verb === "chatopen" && b) openPanel({ slug: b.slug, chat }, b.name);
@@ -361,20 +505,27 @@ export default class Bots extends View {
           if (gone) this.act(cx, async () => { await G.botLeft(gone, this.bots); await S.removeBot(gone); if (shared("bots.shown") === gone.slug) { setShared("bots.shown", null); if (viewOpen()) closeView(); } });
           else if (group) this.act(cx, async () => { await G.removeGroup(group, this.bots); if (shared("bots.room") === group.id) { setShared("bots.room", null); if (viewOpen()) closeView(); } });
         }
+        } catch (e) { this.failed("That didn't work: ", e, cx); } // the next command is still heard
         cx.notify();
       }
     });
   }
 
-  act(cx, work) {
+  // `key`: what a second press must not do again while the first is at it.
+  act(cx, work, key) {
+    const turn = key ? this.take(key, HANG.act) : null;
+    if (key && !turn) return;
     cx.spawn(async (cx) => {
-      try { await work(); this.note = null; } catch (e) { this.note = String(e?.message ?? e); if (this.role === "sidebar") notify({ title: this.note, level: "error" }); }
+      try { await work(); this.note = null; } catch (e) { this.failed("", e, cx); }
+      finally { turn?.done(); }
       await this.reload(cx);
     });
   }
 
   // Brings in a bot from a package another Herdr made (a zip, or the folder it unpacks to) or from a bot's own folder.
   importBot(zip, cx) {
+    const turn = this.take("import", HANG.upkeep);
+    if (!turn) return;
     cx.spawn(async (cx) => {
       try {
         const from = zip ? await chooseZip() : await pickFolder({ prompt: "Import this bot folder" });
@@ -384,6 +535,7 @@ export default class Bots extends View {
         const b = this.bots.find((x) => x.slug === slug);
         notify({ title: `Imported ${b?.name ?? slug}`, body: "Its schedules arrived turned off. Open it to start it.", action: { name: `bots.open-${slug}` } });
       } catch (e) { notify({ title: "Couldn't import the bot", body: String(e?.message ?? e), level: "error" }); }
+      finally { turn.done(); }
       cx.notify();
     });
   }
@@ -396,13 +548,15 @@ export default class Bots extends View {
   }
 
   // Bots and groups as the owner arranged or sorted them, without the ones a filter leaves out.
-  entries() {
-    const last = shared("bots.last") ?? {}, order = shared("bots.order") ?? [], sort = shared("bots.sort") ?? "manual";
+  entries(snap = snapshot(this)) {
+    const last = snap.get("bots.last") ?? {}, order = snap.get("bots.order") ?? [], sort = snap.get("bots.sort") ?? "manual";
+    const hidePaused = snap.get("bots.hidePaused");
     const list = [
-      ...this.bots.filter((b) => !(shared("bots.hidePaused") && b.paused)).map((b) => ({ kind: "bot", key: b.slug, b, name: b.name, at: Math.max(last[b.slug]?.at ?? 0, Date.parse(b.created ?? "") || 0) })),
-      ...(this.groups ?? []).map((g) => ({ kind: "group", key: `g:${g.id}`, g, name: g.name, at: Math.max(g.latest?.at ?? 0, g.created ?? 0) })),
+      ...this.bots.filter((b) => !(hidePaused && b.paused)).map((b) => ({ kind: "bot", key: b.slug, b, name: String(b.name), at: Math.max(last[b.slug]?.at ?? 0, Date.parse(b.created ?? "") || 0) })),
+      ...(this.groups ?? []).map((g) => ({ kind: "group", key: `g:${g.id}`, g, name: String(g.name), at: Math.max(g.latest?.at ?? 0, g.created ?? 0) })),
     ];
-    const needs = (e) => (e.kind === "bot" && this.needs(e.b) ? 1 : 0);
+    // A bot that can't be worked out sorts as quiet; its row says what is wrong.
+    const needs = (e) => { try { return e.kind === "bot" && this.needs(e.b, snap) ? 1 : 0; } catch { return 0; } };
     const place = (e) => order.indexOf(e.key); // one never placed (-1) goes on top
     if (sort === "name") list.sort((a, b) => a.name.localeCompare(b.name));
     else if (sort === "recent") list.sort((a, b) => b.at - a.at);
@@ -412,9 +566,9 @@ export default class Bots extends View {
   }
 
   // What the search finds: names first, then what a bot is for, each with what to show of the match.
-  results() {
+  results(snap) {
     const q = this.query.value().trim(), byName = [], byPurpose = [];
-    for (const e of this.entries()) {
+    for (const e of this.entries(snap)) {
       const m = matchOf(e.name, q);
       if (m) { byName.push({ ...e, match: m }); continue; }
       const purpose = e.kind === "bot" ? this.purpose[e.b.slug] ?? "" : "", pm = matchOf(purpose, q);
@@ -472,6 +626,8 @@ export default class Bots extends View {
     cx.notify();
   }
 
+  cancelRename(cx) { this.renaming = null; cx.notify(); }
+
   // Dragging a row to another place: in the manual order only, and not while searching.
   dragDown(key, e) {
     if ((shared("bots.sort") ?? "manual") !== "manual" || (this.searching && this.query.value().trim()) || this.renaming || !e?.position) return;
@@ -498,6 +654,14 @@ export default class Bots extends View {
     cx.notify();
   }
   dragCancel(cx) { if (this.drag) { this.drag = null; cx.notify(); } }
+  // A drag that goes past the list's edge is kept for a while; a press that only slid off is not a drag.
+  dragHover(inside, cx) {
+    const d = this.drag;
+    if (!d) return;
+    if (!inside) { if (d.active) d.leftAt = Date.now(); else this.dragCancel(cx); }
+    else if (d.leftAt && Date.now() - d.leftAt > 5000) this.dragCancel(cx);
+    else d.leftAt = null;
+  }
 
   // Puts one row at a place in the manual order (the first move writes an order for every row).
   place(key, to) {
@@ -535,14 +699,16 @@ export default class Bots extends View {
     menu([["Rename", `grename-${g.id}`], ["Manage members…", `gmembers-${g.id}`], [unread ? "Mark read" : "Mark unread", `${unread ? "gread" : "gunread"}-${g.id}`], ["Delete group…", `gdelete-${g.id}`, true]]);
   }
 
-  unread(b) {
-    const at = (shared("bots.last") ?? {})[b.slug]?.at ?? 0;
-    return at > ((shared("bots.seen") ?? {})[b.slug] ?? 0) && !(viewOpen() && shared("bots.shown") === b.slug);
+  unread(b, snap) {
+    const get = snap ? snap.get : shared;
+    if (!(((get("bots.last") ?? {})[b.slug]?.at ?? 0) > ((get("bots.seen") ?? {})[b.slug] ?? 0))) return false;
+    return !(get("bots.shown") === b.slug && viewOpen()); // viewOpen copies the layout: only asked for that one bot
   }
 
   // The section is as tall as what it shows (side.js `heightOf`); a bot shown from elsewhere flashes in the list.
   // Its height moves there in a few quick steps, so the lists below it slide instead of jumping.
   fit(cx) {
+    if (this.drag?.leftAt && Date.now() - this.drag.leftAt > 5000) this.dragCancel(cx);
     const block = props()?.block;
     if (!block) return;
     const shown = viewOpen() ? shared("bots.shown") : null;
@@ -551,13 +717,13 @@ export default class Bots extends View {
     if (goal === this.px) return;
     this.px = goal;
     if (!cx || this.pxNow == null) { this.pxNow = goal; run("layout.resize", { id: block, px: goal }); return; }
-    if (this.growing) return; // the steps under way head for the new height
-    this.growing = true;
+    if (this.growing && Date.now() - this.growing < 2000) return; // the steps under way head for the new height
+    this.growing = Date.now();
     const step = (cx) => {
       const left = this.px - this.pxNow;
       this.pxNow = Math.abs(left) < 4 ? this.px : this.pxNow + left * 0.6;
       run("layout.resize", { id: block, px: Math.round(this.pxNow) });
-      if (this.pxNow === this.px) this.growing = false; else cx.timer.after(16, step);
+      if (this.pxNow === this.px) this.growing = 0; else { this.growing = Date.now(); cx.timer.after(16, step); }
     };
     step(cx);
   }
@@ -565,7 +731,9 @@ export default class Bots extends View {
   // The bot whose view is in front, if any.
   shown() {
     const pane = panes().find((p) => p.mod === "bots");
-    return (viewOpen() && !shared("bots.room")) || (pane && focused()?.tab === pane.tab) ? this.bots.find((b) => b.slug === shared("bots.shown")) ?? null : null;
+    if (!((viewOpen() && !shared("bots.room")) || (pane && focused()?.tab === pane.tab))) return null;
+    const slug = shared("bots.shown"); // read once: not once per bot
+    return this.bots.find((b) => b.slug === slug) ?? null;
   }
 
   // ---- the bot's view: state and what its controls do (drawn in panel.js) ----
@@ -587,6 +755,10 @@ export default class Bots extends View {
     this.pending = []; // sent, not yet in the session: { text, base, at }
     this.scroll = ScrollHandle.new();
     this.pickN = 0;
+    // What was typed, kept with what it was typed for: "slug/chat" (with what was sent from there and
+    // not yet seen), a room's id, "slug#item", "slug/soul" or "slug/memory".
+    this.drafts = {}; this.waiting = {}; this.roomDrafts = {}; this.replyDrafts = {}; this.fileDrafts = {};
+    this.startingAt = {}; // terminal -> since when its agent hasn't reported
     this.agents = ["claude"]; // the agents installed here that a bot can run on
     this.models = {}; // agent -> [[key, label]], asked of the agent when first shown
     this.editor = TextareaState.new({ placeholder: "", value: "" });
@@ -636,6 +808,7 @@ export default class Bots extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
+        try {
         if (c === "pick") { this.quick(cx); continue; }
         if (c === "closeview") { this.leave(cx); continue; }
         if (c === "new" && !this.leadsElsewhere()) newBotDialog();
@@ -658,9 +831,10 @@ export default class Bots extends View {
         if (!this.leadsElsewhere()) {
           const [verb, ...rest] = c.split("-"), hb = this.bots.find((x) => x.slug === rest.join("-"));
           if (verb === "pause" && hb) this.act(cx, () => S.saveMeta(hb, { paused: !hb.paused }));
-          else if (verb === "copy" && hb) exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", hb.home]).catch(() => {});
+          else if (verb === "copy" && hb) copyWorked(hb.home);
           else if (verb === "hand" && hb) handDialog({ bot: hb.slug });
         }
+        } catch (e) { this.failed("That didn't work: ", e, cx); } // the next command is still heard
         cx.notify();
       }
     });
@@ -670,6 +844,7 @@ export default class Bots extends View {
 
   // Four times a second: picks from the sidebar, and stepping aside when the person goes elsewhere.
   quick(cx) {
+    if (this.noteText && !this.note) { this.noteText = null; cx.notify(); }
     const justOpened = this.inView && !this.wasOpen;
     if (this.inView) {
       const open = shared("bots.view") === true, f = focused();
@@ -730,23 +905,28 @@ export default class Bots extends View {
   slow(cx) {
     if (this.room) { this.slowRoom(cx); return; }
     const b = this.bot;
-    if (!b || this.loading) return;
+    if (!b) return;
     const st = S.statusOf(b, this.chat);
     const live = new Set();
+    let reading = false;
     for (const t of this.askers(b)) {
       const s = S.statusAt(t), a = t.address;
       live.add(a);
+      if (s === "starting") this.startingAt[a] ??= Date.now(); else delete this.startingAt[a];
       if (s !== "starting") { delete this.firstSeen[a]; if (this.asks[a]) { delete this.asks[a]; cx.notify(); } }
       if (s !== "blocked" && this.perms[a]) { delete this.perms[a]; cx.notify(); }
       if (s !== "starting" && s !== "blocked") continue;
-      if (S.driverOf(b) !== "claude" || this.reading) continue;
+      if (S.driverOf(b) !== "claude") continue;
       this.firstSeen[a] ??= Date.now();
       if (s === "starting" && Date.now() - this.firstSeen[a] < 1200) continue;
-      this.reading = true;
+      reading = true;
+      const turn = this.take(`read-${a}`, HANG.read); // each terminal on its own: one that hangs holds back no other
+      if (!turn) continue;
       const since = this.firstSeen[a];
       cx.spawn(async (cx) => {
         try {
           const screen = await S.screenAt(a);
+          if (!turn.mine() || this.sel !== b.slug) return;
           if (s === "blocked") { const asked = S.promptOf(screen); if (asked !== this.perms[a]) { this.perms[a] = asked; this.toBottom = true; cx.notify(); } }
           else {
             // An agent that stays "starting" is asking something before it begins:
@@ -754,38 +934,92 @@ export default class Bots extends View {
             const ask = S.asksTrust(screen) ? "trust" : Date.now() - since > 6000 ? "other" : null;
             if (ask !== (this.asks[a] ?? null)) { if (ask) this.asks[a] = ask; else delete this.asks[a]; this.toBottom = true; cx.notify(); }
           }
-        } catch {}
-        this.reading = false;
+        } catch {} // the card then only offers its terminal
+        finally { turn.done(); }
       });
     }
     for (const a of Object.keys(this.asks)) if (!live.has(a)) delete this.asks[a];
     for (const a of Object.keys(this.perms)) if (!live.has(a)) delete this.perms[a];
     const n = Object.keys(this.asks).length, was = shared("bots.ask");
     // Only the shown bot's terminals are read, so a mark left for another bot can't be kept current: it goes.
+    // Its own mark stays while a terminal is still being read, and a view out of sight leaves others' alone.
     if (n && (was?.slug !== b.slug || was?.n !== n)) setShared("bots.ask", { slug: b.slug, n });
-    else if (!n && was) setShared("bots.ask", null);
-    // A message whose agent ended without taking it (it was closed, or it failed to start) is handed back.
-    if (this.pending.length && st === null) {
-      this.goneAt ??= Date.now();
-      if (Date.now() - this.goneAt > 4000) {
-        this.msg.set_value(this.pending.map((p) => p.text).join("\n"));
-        this.pending = []; this.goneAt = null;
-        this.note = `${S.agentName(S.agentOf(b))} stopped before it answered. Your message is back in the box.`;
-        cx.notify();
-      }
-    } else this.goneAt = null;
-    if (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt) this.loadChat(cx);
+    else if (!n && was && (was.slug === b.slug ? !reading : !this.inView || viewOpen())) setShared("bots.ask", null);
+    this.settleSent(b, st, cx);
+    const loading = Date.now() - (this.loading || 0) < HANG.load;
+    if (!loading && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)) this.loadChat(cx);
   }
+
+  // A sent message must not stay a faint bubble for ever: when its agent ended, or sits idle
+  // without showing it, the text goes back into the box with the reason.
+  settleSent(b, st, cx) {
+    const now = Date.now(), name = S.agentName(S.agentOf(b));
+    if (!this.pending.length) { this.goneAt = null; return; }
+    // Any other agent's chat is its screen: what was typed to it shows there.
+    if (S.driverOf(b) === "screen") this.pending = this.pending.filter((p) => !p.sent);
+    // While it is still being sent (starting an agent takes a while), only a very long wait counts.
+    const due = this.pending.filter((p) => p.sent || now - p.at > 2 * ANSWER_MS);
+    let back = [], why = "";
+    if (st === null) {
+      this.goneAt ??= now;
+      if (now - this.goneAt > 4000 && due.length) { back = due; why = `${name} stopped before it answered. Your message is back in the box.`; }
+    } else {
+      this.goneAt = null;
+      if (st === "idle" || st === "done") { back = due.filter((p) => now - (p.sent || p.at) > ANSWER_MS); why = `${name} didn't show your message. It is back in the box: check its terminal before sending it again.`; }
+    }
+    if (!back.length) return;
+    this.pending = this.pending.filter((p) => !back.includes(p));
+    this.giveBack(`${b.slug}/${this.chat}`, back.map((p) => p.text).join("\n"));
+    this.note = why; this.goneAt = null;
+    cx.notify();
+  }
+
+  // Takes out of `pending` what the conversation now shows.
+  seeSent(items) {
+    if (!this.pending.length) return;
+    const users = items.filter((i) => i.kind === "user"), now = Date.now();
+    const used = new Set();
+    this.pending = this.pending.filter((p) => {
+      const fresh = users.filter((u) => !used.has(u.id) && !p.seen.has(u.id) && !(u.at && u.at < p.at - 5000));
+      const same = fresh.find((u) => flat(u.text) === flat(p.text));
+      if (same) { used.add(same.id); return false; }
+      // Something of the owner's arrived that reads differently (the agent rewrote it): it is in the conversation.
+      if (fresh.length) p.arrived ??= now;
+      return !(p.arrived && now - p.arrived > 10000);
+    });
+  }
+
+  // Puts a text back where it was typed: in the box, or in that chat's draft.
+  giveBack(key, text) {
+    const joined = (have) => (have ? `${text}\n${have}` : text);
+    if (key === `${this.sel}/${this.chat}`) this.msg.set_value(joined(this.msg.value()));
+    else this.drafts[key] = joined(this.drafts[key]);
+  }
+  // What is typed and sent stays with its own bot and chat.
+  stash() {
+    if (!this.sel) return;
+    const key = `${this.sel}/${this.chat}`;
+    this.drafts[key] = this.msg.value(); this.waiting[key] = this.pending;
+    this.keepReply();
+  }
+  unstash() {
+    const key = `${this.sel}/${this.chat}`;
+    this.msg.set_value(this.drafts[key] ?? ""); this.pending = this.waiting[key] ?? [];
+    this.goneAt = null; this.chatLimit = null;
+  }
+  keepReply() { if (this.sel && this.item != null) this.replyDrafts[`${this.sel}#${this.item}`] = this.reply.value(); }
+  keepRoomDraft() { if (this.room) this.roomDrafts[this.room] = this.roomMsg.value(); }
 
   // A room is looked at more often than the upkeep tick comes: a turn that ended shows at once.
   slowRoom(cx) {
     const g = this.group;
-    if (!g || this.roomBusy) return;
-    this.roomBusy = true;
+    if (!g) return;
+    const turn = this.take(`room-${g.id}`, HANG.room);
+    if (!turn) return;
     cx.spawn(async (cx) => {
-      try { await G.tick(g, this.bots); await this.loadRoom(); } catch {}
-      this.roomBusy = false;
-      cx.notify();
+      try { await G.tick(g, this.bots); await this.loadRoom(); }
+      catch (e) { this.note = `Couldn't read the room: ${e?.message ?? e}`; }
+      finally { turn.done(); cx.notify(); }
     });
   }
 
@@ -794,10 +1028,14 @@ export default class Bots extends View {
   get openItem() { const b = this.bot; return b && this.item != null ? (this.itemsBy[b.slug] ?? []).find((i) => i.n === this.item) ?? null : null; }
 
   async reloadPanel(cx) {
-    if (!this.bot) this.sel = (this.bots.find((b) => b.slug === shared("bots.shown")) ?? this.bots[0])?.slug ?? null;
+    if (!this.bot) {
+      this.stash();
+      this.sel = (this.bots.find((b) => b.slug === shared("bots.shown")) ?? this.bots[0])?.slug ?? null;
+      this.unstash();
+    }
     const b = this.bot;
     if (b) {
-      if (!S.chatsOf(b).some((c) => c.id === this.chat)) this.chat = S.HOME;
+      if (!S.chatsOf(b).some((c) => c.id === this.chat)) { this.chat = S.HOME; this.unstash(); }
       try { this.autos = await R.listAutomations(b); } catch { this.autos = []; }
       try { this.runs = await R.runHistory(b); this.results = await R.results(b); } catch { this.runs = []; this.results = []; }
       try { this.history = await M.history(b); this.topics = await M.topicFiles(b); } catch { this.history = []; this.topics = []; }
@@ -809,7 +1047,7 @@ export default class Bots extends View {
     }
     if (this.room) await this.loadRoom();
     await this.show(false);
-    if (!this.loading) this.loadChat(cx);
+    if (Date.now() - (this.loading || 0) >= HANG.load) this.loadChat(cx);
   }
 
   // Loads the shown file into the editor. An edit in progress is kept unless `force`.
@@ -818,43 +1056,52 @@ export default class Bots extends View {
     if (!b || !FILES[this.side]) return;
     const key = `${b.slug}/${this.side}`;
     const text = (await readTextFile(`${b.home}/${FILES[this.side]}`)) ?? "";
+    const edited = this.editor.value() !== this.disk;
     // An edit in progress stays; what changed underneath it is offered beside it.
-    if (!force && key === this.shown && this.dirty) { this.theirs = text !== this.disk ? text : null; return; }
-    this.shown = key; this.theirs = null;
-    this.disk = text;
-    this.editor.set_value(text);
+    if (!force && key === this.shownFile && edited) { this.theirs = text !== this.disk ? text : null; return; }
+    // One made to another file is put aside until that file is shown again.
+    if (this.shownFile && key !== this.shownFile && edited) this.fileDrafts[this.shownFile] = { text: this.editor.value(), disk: this.disk };
+    const draft = this.fileDrafts[key];
+    delete this.fileDrafts[key];
+    this.shownFile = key; this.theirs = draft && text !== draft.disk ? text : null;
+    this.disk = draft ? draft.disk : text;
+    this.editor.set_value(draft ? draft.text : text);
   }
 
-  pick(slug, cx, chat, side, more = {}) {
+  pick(slug, cx, chat, side, extra = {}) {
     const same = slug === this.sel && !this.room;
+    this.keepRoomDraft(); this.stash();
     this.room = null; this.group = null;
     if (shared("bots.room")) setShared("bots.room", null);
     // Items changed since the owner last looked at this bot's Home are marked for this visit.
     if (!same) { const seen = shared("bots.itemsSeen") ?? {}; this.seenWas[slug] = seen[slug] ?? Date.now(); setShared("bots.itemsSeen", { ...seen, [slug]: Date.now() }); this.picked = new Set(); this.more = {}; }
-    if (more.item != null) { this.item = more.item; this.side = "home"; }
-    if (more.memory) this.memTab = more.memory;
+    if (extra.item != null) { this.item = extra.item; this.side = "home"; }
+    if (extra.memory) this.memTab = extra.memory;
     const next = chat ?? (same ? this.chat : S.HOME);
-    const moved = !same || next !== this.chat;
-    this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null; this.more = false;
-    if (moved) { this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; }
+    const moved = slug !== this.sel || next !== this.chat;
+    this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null;
+    if (moved) { this.items = []; this.lastSt = undefined; this.turns = {}; this.unstash(); }
     if (!same) { this.item = null; this.side = "home"; this.asks = {}; this.perms = {}; this.firstSeen = {}; }
-    if (side) { this.side = side; if (more.item == null) this.item = null; }
+    if (side) { this.side = side; if (extra.item == null) this.item = null; }
+    if (this.item != null) this.reply.set_value(this.replyDrafts[`${slug}#${this.item}`] ?? "");
     if (shared("bots.shown") !== slug) setShared("bots.shown", slug);
     setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [slug]: Date.now() });
     this.toBottom = true;
     cx.spawn(async (cx) => {
-      if (!this.bot) { try { this.bots = await S.listBots(); } catch {} } // one made a moment ago
+      if (!this.bot) { try { this.bots = await S.listBots(); } catch (e) { this.failed("Couldn't read your bots: ", e, cx); } } // one made a moment ago
       const b = this.bot;
       if (!b) return;
       this.sName.set_value(b.name); this.sFocus.set_value(b.look?.focus ?? "");
       await this.reloadPanel(cx);
       // A bot nobody has talked to yet is started: it greets and asks for its first job.
-      if (b.first && !S.term(b)) {
+      const turn = b.first && !S.term(b) ? this.take(`kick-${b.slug}`, HANG.act) : null;
+      if (turn) {
         try {
           const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
           await S.send(b, `${kickoff(tp)}${b.kick ? `\n\n${b.kick}` : ""}`);
           if (b.kick) await S.saveMeta(b, { kick: null });
-        } catch (e) { this.note = `Couldn't start ${b.name}: ${e?.message ?? e}`; }
+        } catch (e) { this.failed(`Couldn't start ${b.name}: `, e, cx); }
+        finally { turn.done(); }
       }
       this.loadChat(cx);
       cx.notify();
@@ -866,16 +1113,21 @@ export default class Bots extends View {
 
   selectChat(id, cx) {
     if (id === this.chat) return;
-    this.chat = id; this.items = []; this.pending = []; this.lastSt = undefined; this.turns = {}; this.note = null; this.toBottom = true;
+    this.stash();
+    this.chat = id; this.items = []; this.lastSt = undefined; this.turns = {}; this.note = null; this.toBottom = true;
+    this.unstash();
     this.loadChat(cx);
     this.msg.focus();
     cx.notify();
   }
 
   addChat(b, cx) {
+    const turn = this.take("add-chat", HANG.act);
+    if (!turn) return;
     cx.spawn(async (cx) => {
       try { const id = await S.addChat(b, `Chat ${(b.chats?.length ?? 0) + 1}`); this.selectChat(id, cx); }
-      catch (e) { this.note = String(e?.message ?? e); }
+      catch (e) { this.failed("Couldn't add a chat: ", e, cx); }
+      finally { turn.done(); }
       cx.notify();
     });
   }
@@ -883,17 +1135,18 @@ export default class Bots extends View {
   closeChat(b, id, cx) {
     cx.spawn(async (cx) => {
       try { await S.removeChat(b, id); if (this.chat === id) this.selectChat(S.HOME, cx); }
-      catch (e) { this.note = String(e?.message ?? e); }
+      catch (e) { this.failed("Couldn't delete the chat: ", e, cx); }
       cx.notify();
     });
   }
 
   tab(side, cx) {
     if (side !== this.side || this.item != null) this.swap(cx);
-    this.side = side; this.item = null; this.note = null; this.said = null; this.more = false;
+    this.keepReply();
+    this.side = side; this.item = null; this.note = null; this.said = null;
     const b = this.bot;
     if (side === "settings" && b) { this.sName.set_value(b.name); this.sFocus.set_value(b.look?.focus ?? ""); }
-    cx.spawn(async (cx) => { await this.show(true); cx.notify(); });
+    cx.spawn(async (cx) => { await this.show(false); cx.notify(); });
     cx.notify();
   }
 
@@ -902,16 +1155,17 @@ export default class Bots extends View {
     if (!b) return;
     const chat = this.chat;
     const key = `${b.slug}/${chat}/${S.chatsOf(b).find((c) => c.id === chat)?.session}`;
-    this.loading = true;
+    const seq = (this.loadSeq = (this.loadSeq ?? 0) + 1); // only the newest read is applied
+    this.loading = Date.now();
     cx.spawn(async (cx) => {
       try {
         const items = await S.transcript(b, chat);
         const now = this.bot;
-        if (!now || `${now.slug}/${this.chat}/${S.chatsOf(now).find((c) => c.id === this.chat)?.session}` !== key) return;
-        const users = items.filter((i) => i.kind === "user");
-        this.pending = this.pending.filter((p) => !users.slice(p.base).some((u) => u.text === p.text));
-        const tail = (list) => `${list[list.length - 1]?.id}/${list[list.length - 1]?.text?.length ?? 0}`;
-        if (items.length !== this.items.length || tail(items) !== tail(this.items)) {
+        if (seq !== this.loadSeq || !now || `${now.slug}/${this.chat}/${S.chatsOf(now).find((c) => c.id === this.chat)?.session}` !== key) return;
+        this.seeSent(items);
+        const tail = (list) => `${list[list.length - 1]?.id}/${list[list.length - 1]?.text}`;
+        // The same conversation keeps the same list, so what was worked out from it is kept too.
+        if (this.loadedKey !== key || items.length !== this.items.length || tail(items) !== tail(this.items)) {
           this.toBottom = true;
           if (chat === S.HOME) {
             const said = [...items].reverse().find((i) => i.kind === "text");
@@ -920,12 +1174,13 @@ export default class Bots extends View {
             if (text && last[b.slug]?.text !== text) setShared("bots.last", { ...last, [b.slug]: { text, at: said.at || Date.now() } });
             setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [b.slug]: Date.now() });
           }
+          this.items = items;
         }
-        this.items = items;
         this.loadedKey = key;
         this.lastSt = S.statusOf(b, chat);
-      } catch (e) { this.note = String(e?.message ?? e); }
-      finally { this.loading = false; cx.notify(); }
+        if (this.readChat === this.noteText) this.noteText = null;
+      } catch (e) { if (seq === this.loadSeq) this.note = this.readChat = `Couldn't read the conversation: ${e?.message ?? e}`; }
+      finally { if (seq === this.loadSeq) this.loading = 0; cx.notify(); }
     });
   }
 
@@ -933,21 +1188,47 @@ export default class Bots extends View {
     const b = this.bot;
     const text = this.msg.value().trim();
     if (!b || !text) return;
-    const chat = this.chat;
-    const entry = { text, base: this.items.filter((i) => i.kind === "user").length, at: Date.now() };
-    this.pending.push(entry);
     this.msg.set_value("");
+    this.deliver(b, this.chat, text, cx);
+  }
+
+  deliver(b, chat, text, cx) {
+    const key = `${b.slug}/${chat}`;
+    const entry = { text, at: Date.now(), sent: 0, seen: new Set(this.items.filter((i) => i.kind === "user").map((i) => i.id)) };
+    this.pending.push(entry);
     this.note = null; this.toBottom = true; this.menu = null;
     cx.spawn(async (cx) => {
-      try { await S.send(b, text, chat, { owner: true }); }
+      try { await S.send(b, text, chat, { owner: true }); entry.sent = Date.now(); }
       catch (e) {
         this.pending = this.pending.filter((p) => p !== entry);
-        this.msg.set_value(text);
-        this.note = `Couldn't send: ${e?.message ?? e}`;
+        if (this.waiting[key]) this.waiting[key] = this.waiting[key].filter((p) => p !== entry);
+        this.giveBack(key, text);
+        this.failed("Couldn't send: ", e, cx);
       }
       cx.notify();
     });
     cx.notify();
+  }
+
+  // An agent that doesn't come up is ended and started again, with the same message.
+  retryStart(b, cx) {
+    const turn = this.take("retry", HANG.act);
+    if (!turn) return;
+    const chat = this.chat, text = this.pending.map((p) => p.text).join("\n");
+    cx.spawn(async (cx) => {
+      try {
+        const t = S.term(b, chat);
+        if (t) { delete this.asks[t.address]; delete this.firstSeen[t.address]; delete this.startingAt[t.address]; }
+        await S.stop(b, chat);
+        for (let i = 0; i < 20 && S.term(b, chat); i++) await exec("sleep", ["0.2"]);
+        if (this.sel !== b.slug || this.chat !== chat) return;
+        this.pending = [];
+        if (text) this.deliver(b, chat, text, cx);
+        else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await S.send(b, kickoff(b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null));
+      } catch (e) { if (text) this.giveBack(`${b.slug}/${chat}`, text); this.failed("Couldn't start it again: ", e, cx); }
+      finally { turn.done(); }
+      cx.notify();
+    });
   }
 
   // The owner's words on the open item: an answer to the question it shows, else a comment.
@@ -959,6 +1240,7 @@ export default class Bots extends View {
     const key = `${b.slug}#${item.n}`, held = this.held[key] ?? {};
     const pending = item.asks.filter((q) => !(q.question in held));
     const q = pending[Math.min(this.askAt ?? 0, Math.max(0, pending.length - 1))];
+    delete this.replyDrafts[key];
     if (!q) { this.comment(b, item, text, cx); return; }
     this.held[key] = { ...held, [q.question]: text };
     this.askAt = 0; this.hideAsk = false;
@@ -973,14 +1255,18 @@ export default class Bots extends View {
     if (!answers.length) return;
     this.toBottom = true;
     cx.spawn(async (cx) => {
-      try { await S.answerItem(b, item, answers); } catch (e) { this.held[key] = held; this.note = `Not sent. ${e?.message ?? e}`; }
+      try { await S.answerItem(b, item, answers); } catch (e) { this.held[key] = held; this.failed("Not sent. ", e, cx); }
       await this.reload(cx);
     });
     cx.notify();
   }
   comment(b, item, text, cx) {
     cx.spawn(async (cx) => {
-      try { await S.commentItem(b, item, text); } catch (e) { this.reply.set_value(text); this.note = `Not sent. ${e?.message ?? e}`; }
+      try { await S.commentItem(b, item, text); } catch (e) {
+        const key = `${b.slug}#${item.n}`;
+        if (this.sel === b.slug && this.item === item.n) this.reply.set_value(text); else this.replyDrafts[key] = text;
+        this.failed("Not sent. ", e, cx);
+      }
       await this.reload(cx);
     });
     cx.notify();
@@ -1001,8 +1287,14 @@ export default class Bots extends View {
     const last = i.activity[i.activity.length - 1];
     return i.mtime > (this.seenWas[b.slug] ?? Infinity) && last?.by !== "owner" && i.status !== "done" && i.status !== "canceled";
   }
-  openTheItem(n, cx) { if (n !== this.item) this.swap(cx); this.item = n; this.askAt = 0; this.hideAsk = false; this.note = null; this.reply.set_value(""); cx.notify(); }
-  closeItem(cx) { this.swap(cx); this.item = null; cx.notify(); }
+  openTheItem(n, cx) {
+    if (n !== this.item) this.swap(cx);
+    this.keepReply();
+    this.item = n; this.askAt = 0; this.hideAsk = false; this.note = null;
+    this.reply.set_value(this.replyDrafts[`${this.sel}#${n}`] ?? "");
+    cx.notify();
+  }
+  closeItem(cx) { this.swap(cx); this.keepReply(); this.item = null; cx.notify(); }
   // Picks or unpicks an item; with Shift, every item from the last one picked to this one, in the list's order.
   pickItem(b, i, e, cx) {
     const order = [...(this.itemsBy[b.slug] ?? [])].sort((x, y) => SECTION_ORDER.indexOf(sectionOf(x)) - SECTION_ORDER.indexOf(sectionOf(y)) || y.mtime - x.mtime).map((x) => x.n);
@@ -1050,14 +1342,17 @@ export default class Bots extends View {
     this.switchTo = key;
     this.confirm(b, `Switch ${b.name} to ${S.agentName(key)}?`, "Kept: its soul, memory, items, automations and tools. Not kept: the current conversations, which stay with the agent that had them.", "switchyes");
   }
-  addAutomation(b) {
-    this.narrowPanel = false; this.chat = S.HOME;
-    this.msg.set_value("Set up an automation: every weekday at 9, "); this.msg.focus();
+  addAutomation(b, cx) {
+    this.narrowPanel = false; this.selectChat(S.HOME, cx);
+    const had = this.msg.value(), start = "Set up an automation: every weekday at 9, ";
+    this.msg.set_value(had && had !== start ? `${had}\n${start}` : start); this.msg.focus();
+    cx.notify();
   }
   // An image on the clipboard, pasted into the message box: saved in the bot's folder and named in the message.
   pasteImage(cx) {
     const b = this.bot;
     if (!b) return;
+    const chat = this.chat;
     cx.spawn(async (cx) => {
       try {
         const file = await clipboardImage();
@@ -1065,9 +1360,11 @@ export default class Bots extends View {
         await exec("mkdir", ["-p", `${b.home}/uploads`]);
         const to = `${b.home}/uploads/image-${Date.now()}.png`;
         await exec("mv", [file, to]);
-        const had = this.msg.value();
-        this.msg.set_value(`${had}${had && !had.endsWith("\n") ? "\n" : ""}[Image: ${to}]\n`);
-      } catch (e) { this.note = `Couldn't paste the image: ${e?.message ?? e}`; }
+        const here = this.sel === b.slug && this.chat === chat, key = `${b.slug}/${chat}`;
+        const had = here ? this.msg.value() : this.drafts[key] ?? "";
+        const with_ = `${had}${had && !had.endsWith("\n") ? "\n" : ""}[Image: ${to}]\n`;
+        if (here) this.msg.set_value(with_); else this.drafts[key] = with_;
+      } catch (e) { this.failed("Couldn't paste the image: ", e, cx); }
       cx.notify();
     });
   }
@@ -1076,30 +1373,35 @@ export default class Bots extends View {
     this.act(cx, async () => {
       const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
       await S.send(b, kickoff(tp));
-    });
+    }, `kick-${b.slug}`);
   }
   // The card a bot's proposal makes: create it (the New bot dialog, filled in), or let it go.
   takeOffer(b, offer, create, cx) {
     if (create) newBotDialog(null, { ...offer, by: b.slug, byName: b.name });
-    else this.act(cx, () => W.dropOffer(b, offer.id));
+    else this.act(cx, () => W.dropOffer(b, offer.id), `offer-${offer.id}`);
   }
 
   // ---- a group's room ----
 
   openGroup(id, cx) {
-    this.room = id; this.note = null; this.roomItems = []; this.toBottom = true;
+    this.keepRoomDraft();
+    this.room = id; this.note = null; this.roomItems = []; this.roomTurns = []; this.roomLimit = null; this.toBottom = true;
+    this.group = (this.groups ?? []).find((g) => g.id === id) ?? null; // never the room left behind: a post would go there
+    this.roomMsg.set_value(this.roomDrafts[id] ?? "");
     setShared("bots.room", id);
     setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${id}`]: Date.now() });
     cx.spawn(async (cx) => { await this.reload(cx); this.roomMsg.focus(); cx.notify(); });
     cx.notify();
   }
   async loadRoom() {
-    this.group = (this.groups ?? []).find((g) => g.id === this.room) ?? null;
+    const id = this.room;
+    this.group = (this.groups ?? []).find((g) => g.id === id) ?? null;
     if (!this.group) { this.room = null; return; }
-    const had = this.roomItems.length;
-    this.roomItems = await G.messages(this.group, 400);
-    this.roomTurns = await G.turns(this.group);
-    if (this.roomItems.length !== had) { this.toBottom = true; setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${this.room}`]: Date.now() }); }
+    const had = this.roomItems[this.roomItems.length - 1]?.id;
+    const items = await G.messages(this.group, 400), turns = await G.turns(this.group);
+    if (this.room !== id) return; // another room is shown by now
+    this.roomItems = items; this.roomTurns = turns;
+    if (items[items.length - 1]?.id !== had) { this.toBottom = true; setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${id}`]: Date.now() }); }
   }
   postRoom(cx) {
     const g = this.group, text = this.roomMsg.value().trim();
@@ -1108,8 +1410,11 @@ export default class Bots extends View {
     if (to.error) { this.note = to.error; cx.notify(); return; }
     this.roomMsg.set_value(""); this.note = null; this.toBottom = true;
     cx.spawn(async (cx) => {
-      try { await G.post(g, text, this.bots); } catch (e) { this.roomMsg.set_value(text); this.note = String(e?.message ?? e); }
-      await this.loadRoom();
+      try { await G.post(g, text, this.bots); } catch (e) {
+        if (this.room === g.id) this.roomMsg.set_value(text); else this.roomDrafts[g.id] = text;
+        this.failed("Couldn't post: ", e, cx);
+      }
+      try { await this.loadRoom(); } catch (e) { this.failed("Couldn't read the room: ", e, cx); }
       cx.notify();
     });
     cx.notify();
@@ -1142,15 +1447,15 @@ export default class Bots extends View {
     const agent = S.agentOf(b);
     if (this.menu && !this.models[agent]) cx.spawn(async (cx) => {
       try { this.models[agent] = await S.modelsOf(agent); }
-      catch (e) { this.note = `Couldn't list ${S.agentName(agent)}'s models: ${e?.message ?? e}`; }
+      catch (e) { this.failed(`Couldn't list ${S.agentName(agent)}'s models: `, e, cx); }
       cx.notify();
     });
     cx.notify();
   }
 
   save(cx) {
-    const b = this.bot;
-    const file = FILES[this.side];
+    const b = this.bot, side = this.side;
+    const file = FILES[side];
     if (!b || !file) return;
     const typed = this.editor.value();
     const text = typed.endsWith("\n") || !typed ? typed : `${typed}\n`;
@@ -1158,21 +1463,31 @@ export default class Bots extends View {
       try {
         if (file === "MEMORY.md") await M.ownerWrite(b, text); // the owner's own removals stand
         else await S.put(`${b.home}/${file}`, text);
-        this.disk = text; this.editor.set_value(text); this.note = null;
+        if (this.shownFile === `${b.slug}/${side}`) { this.disk = text; this.editor.set_value(text); }
+        else delete this.fileDrafts[`${b.slug}/${side}`];
+        this.note = null;
       }
-      catch (e) { this.note = `Couldn't save: ${e?.message ?? e}`; }
+      catch (e) { this.failed("Couldn't save: ", e, cx); }
       cx.notify();
     });
   }
 
   // The owner's answer to Claude Code's "trust this folder?" in one of the bot's terminals.
   answerTrust(address, yes, cx) {
+    const turn = this.take(`trust-${address}`, HANG.act);
+    if (!turn) return;
     cx.spawn(async (cx) => {
       try {
         if (yes) await S.trustAt(address);
-        else { await exec("hc", ["kill", address]); this.msg.set_value(this.pending.map((p) => p.text).join("\n")); this.pending = []; }
+        else {
+          const r = await exec("hc", ["kill", address]);
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc kill failed");
+          if (this.pending.length) this.giveBack(`${this.sel}/${this.chat}`, this.pending.map((p) => p.text).join("\n"));
+          this.pending = [];
+        }
         delete this.asks[address]; delete this.firstSeen[address];
-      } catch (e) { this.note = String(e?.message ?? e); }
+      } catch (e) { this.failed("", e, cx); }
+      finally { turn.done(); }
       cx.notify();
     });
   }
@@ -1181,7 +1496,7 @@ export default class Bots extends View {
 
   // Asks first (Herdr's own confirm dialog), then runs "bots.<command>", which comes back to this copy.
   confirm(b, title, detail, command) {
-    this.confirmFor = b.slug; this.more = false;
+    this.confirmFor = b.slug;
     // A height, so the dialog's detail text has room: it sizes itself to nothing otherwise.
     openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title, detail, command: { name: `bots.${command}`, args: {} } } });
   }
@@ -1190,11 +1505,11 @@ export default class Bots extends View {
     cx.spawn(async (cx) => {
       try {
         await S.removeBot(b);
-        this.sel = null; this.items = []; this.pending = [];
+        this.sel = null; this.item = null; this.items = []; this.pending = []; this.msg.set_value("");
         if (shared("bots.shown") === b.slug) setShared("bots.shown", null);
         await this.reload(cx);
         if (!this.bots.length && this.inView) closeView();
-      } catch (e) { this.note = `Couldn't delete ${b.name}: ${e?.message ?? e}`; }
+      } catch (e) { this.failed(`Couldn't delete ${b.name}: `, e, cx); }
       cx.notify();
     });
   }
@@ -1202,23 +1517,26 @@ export default class Bots extends View {
   // Start on a suggestion: its ask goes into the Home Chat's message box, unsent, for the owner to read and send.
   startSuggestion(b, sug, cx) {
     this.selectChat(S.HOME, cx);
-    this.msg.set_value(sug.ask); this.msg.focus();
+    const had = this.msg.value();
+    this.msg.set_value(had && had !== sug.ask ? `${sug.ask}\n${had}` : sug.ask); this.msg.focus();
     this.glow = Date.now() + 1600;
     cx.timer.after(1650, (cx) => cx.notify());
-    this.act(cx, () => W.resolveSuggestion(b, sug.id, true));
+    this.act(cx, () => W.resolveSuggestion(b, sug.id, true), `sg-${sug.id}`);
   }
 
   freshChat(b, cx) {
-    const chat = this.chat;
+    const chat = this.chat, turn = this.take("fresh-chat", HANG.act);
+    if (!turn) return;
     cx.spawn(async (cx) => {
-      try { await S.newChat(b, chat); this.items = []; this.pending = []; this.turns = {}; this.note = null; } catch (e) { this.note = String(e?.message ?? e); }
+      try { await S.newChat(b, chat); this.items = []; this.pending = []; this.turns = {}; this.note = null; } catch (e) { this.failed("Couldn't start a new chat: ", e, cx); }
+      finally { turn.done(); }
       cx.notify();
     });
   }
 
   cancelStale(b, cx) {
     const stale = (this.itemsBy[b.slug] ?? []).filter((i) => i.stale);
-    this.act(cx, () => S.setItemStatus(b, stale, "canceled", `No activity for ${S.staleDays(b)} days.`));
+    this.act(cx, () => S.setItemStatus(b, stale, "canceled", `No activity for ${S.staleDays(b)} days.`), `stale-${b.slug}`);
   }
 
   render() {
@@ -1244,20 +1562,24 @@ export default class Bots extends View {
 
   // The bots, inside the tab: only where no sidebar shows them.
   renderList(t) {
+    const snap = snapshot(this), limit = this.listMax ?? 60; // one look at the terminals, and not every bot
+    const line = (b) => { const [text, strong] = lineOf(this, b, snap); return div().truncate().text_color(strong ? t.foreground : b.paused ? t.dim : t.muted).child(text); };
     return v_flex().w(220).flex_none().h_full().bg(t.chrome).border_r(1).border_color(t.border)
       .child(h_flex().h(40).pl(14).pr(10).flex_none().items_center().justify_between()
         .child(div().text_size(12).font_semibold().text_color(t.muted).child("Bots"))
         .child(iconButton("new-bot", "plus", t, () => newBotDialog())))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(8).gap(2)
-        .children(this.bots.map((b) => {
+        .children(this.bots.slice(0, limit).map((b) => {
           const on = b.slug === this.sel;
           return h_flex().id(`bot-${b.slug}`).h(44).pl(6).pr(8).gap(8).flex_none().items_center().rounded(8).cursor_pointer()
             .bg(on ? t.selected : CLEAR).hover((s) => s.bg(on ? t.selected : t.hover))
             .on_click((_e, cx) => this.pick(b.slug, cx))
-            .child(this.avatar(b, t, 32, t.chrome))
+            .child(face(this, b, t, 32, t.chrome, snap))
             .child(v_flex().flex_1().min_w(0)
               .child(div().text_size(13).font_medium().truncate().child(b.name))
-              .child(div().text_size(12).child(this.line(b, t))));
-        })));
+              .child(div().text_size(12).child(line(b))));
+        }))
+        .when(this.bots.length > limit, (el) => el.child(h_flex().id("list-more").h(28).px(8).flex_none().items_center().cursor_pointer().text_size(11.5).text_color(t.dim)
+          .on_click((_e, cx) => { this.listMax = limit + 60; cx.notify(); }).child(`Show ${this.bots.length - limit} more`))));
   }
 }

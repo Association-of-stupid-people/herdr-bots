@@ -4,13 +4,12 @@
 
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Input, Textarea, TextView } from "gpui-base";
-import { exec } from "./win.js";
 import { home, panes, spaces, focused, run, shared, layout, window, settings } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
 import * as M from "./memory.js";
-import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, ic, picture, button, iconButton, small, pills, find, lookOf, spinner } from "./ui.js";
+import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, ic, picture, button, iconButton, small, pills, find, lookOf, spinner, guard, openPath, setupCard } from "./ui.js";
 import { closeView, newBotDialog, templatesDialog, reviewDialog } from "./nav.js";
 import { side } from "./home.js";
 import { renderRoom } from "./room.js";
@@ -19,31 +18,38 @@ const closed = (i) => i.status === "done" || i.status === "canceled";
 // What the bot did to an item in a turn, as its note says it (Orca's wording); the last entry is what follows the item's name.
 const NOTE = { added: ["Added", ""], asked: ["Asked you about", ""], done: ["Marked", "done"], canceled: ["Canceled", ""], commented: ["Commented on", ""], linked: ["Linked something to", ""], updated: ["Updated", ""] };
 const RANK = ["done", "canceled", "asked", "added", "commented", "moved", "linked", "updated"];
+/** How much of a conversation is drawn: every keystroke redraws it, so only the newest, and more on request. */
+export const CHAT_PAGE = 60;
+const SLOW_START = 45000; // an agent this long without a word gets a card with what to do
+
+// What is missing, above whatever the view shows.
+const setup = (v, t) => setupCard(v, t, "view").map((card) => div().w_full().px(24).pt(8).flex_none().child(card));
 
 export function renderBot(v, t) {
   const b = v.bot;
   if (!b) return v_flex().flex_1().h_full().items_center().justify_center().gap(12)
+    .children(setup(v, t))
     .child(h_flex().children(["A1", "E1", "M1"].map((id, n) => div().ml(n ? -8 : 0).rounded(13).border(3).border_color(t.background).child(picture(id, TILES[n * 3][1], 40)))))
     .child(div().text_size(16).font_semibold().child("Your AI teammate"))
     .child(div().text_size(12.5).text_color(t.muted).child("A bot takes jobs from its chat or a schedule, and remembers what it learns."))
     .child(h_flex().gap(8).child(button("first-bot", "+ New bot", t, () => newBotDialog(), true))
       .child(button("first-templates", "Templates", t, () => templatesDialog()))
       .when(v.inView, (el) => el.child(button("first-close", "Close", t, (cx) => v.leave(cx)))));
-  if (v.room && v.group) return renderRoom(v, t);
+  if (v.room && v.group) return guard(() => renderRoom(v, t), t, "this room");
   const wide = (v.size ?? 1200) >= 860 + (shared("bots.sidebar") !== shared("layout") ? 220 : 0);
   const panel = !wide && v.narrowPanel;
   return h_flex().flex_1().min_w(0).h_full()
-    .when(!panel, (el) => el.child(v_flex().flex_1().min_w(0).h_full().child(strip(v, b, t, wide))
+    .when(!panel, (el) => el.child(v_flex().flex_1().min_w(0).h_full().child(guard(() => strip(v, b, t, wide), t, "the chat tabs")).children(setup(v, t))
       // The paused banner slides in under the bar.
       .child(div().id("paused-slot").flex_none().overflow_hidden().h(b.paused ? 34 : 0).transition("height", FADE)
         .when(Boolean(b.paused), (x) => x.child(h_flex().h(34).px(16).gap(10).items_center().bg(t.surface).border_b(1).border_color(t.border).text_size(12.5).text_color(t.muted)
           .child(ic("pause", 13, t.muted)).child(div().flex_1().child("Paused. Nothing runs for you until you turn it back on."))
           .child(small("resume", "Resume", t, (cx) => v.act(cx, () => S.saveMeta(b, { paused: false })))))))
-      .child(chat(v, b, t))))
+      .child(guard(() => chat(v, b, t), t, "the conversation"))))
     .when(wide || panel, (el) => el.child(v_flex().h_full().when(!wide, (x) => x.flex_1().min_w(0))
       .when(panel, (x) => x.child(h_flex().h(34).px(10).flex_none().items_center().bg(t.chrome)
         .child(button("show-chat", "Back to chat", t, (cx) => { v.narrowPanel = false; cx.notify(); }))))
-      .child(side(v, b, t, wide))));
+      .child(guard(() => side(v, b, t, wide), t, "this panel"))));
 }
 
 // The bar over the conversation. In a layout's bot view it stands where Herdr's own tab bar
@@ -168,17 +174,18 @@ function chat(v, b, t) {
   };
   const head = (icon, text) => h_flex().gap(6).items_center().text_size(13).text_color(t.muted).child(ic(icon, 14, t.muted)).child(div().truncate().child(text));
   const title = S.chatsOf(b).find((c) => c.id === v.chat)?.title ?? "Home Chat";
-  const extra = [
-    ...(v.chat === S.HOME ? (v.results ?? []).map((r) => ({ kind: "result", id: `res-${r.id}-${r.at}`, at: r.at, r })) : []),
-    ...(v.history ?? []).filter((r) => (r.by === "tidy" ? v.chat === S.HOME : ["chat", "forget", "kept"].includes(r.by) && r.source === title)).map((r) => ({ kind: "memory", id: `mem-${r.id}`, at: r.at, r })),
-  ];
-  let clockAt = 0;
-  const timed = v.items.map((i) => ({ ...i, _t: (clockAt = Math.max(clockAt, i.at || 0)) }));
-  const first = timed[0]?._t ?? 0;
-  const all = [...timed, ...extra.filter((x) => x.at >= first).map((x) => ({ ...x, _t: x.at }))].sort((x, y) => x._t - y._t);
+  const all = derived(v, title);
+  // The newest, counting what takes a line of its own: a turn's steps are folded away.
+  const limit = v.chatLimit ?? CHAT_PAGE;
+  let from = all.length;
+  for (let n = 0; from > 0 && n < limit && all.length - from < limit * 6; from--) if (all[from - 1].kind !== "step") n++;
+  if (from > 0) rows.push(row(h_flex().w_full().justify_center().py(8).child(small("chat-earlier", "Show earlier", t, (cx) => { v.chatLimit = limit + CHAT_PAGE; cx.notify(); }))));
   const chip = (n) => h_flex().h(20).max_w(300).px(6).flex_none().items_center().rounded(6).bg(t.raised).text_size(12).text_color(t.foreground)
     .child(div().truncate().child(`#${n} ${(v.itemsBy[b.slug] ?? []).find((i) => i.n === n)?.title ?? ""}`));
-  for (const i of all) {
+  // One entry that can't be drawn says so; the rest of the conversation stays.
+  const lost = (e) => { turn = null; rows.push(row(div().py(4).text_size(12).text_color(t.ansi1).child(`Couldn’t draw this part: ${e?.message ?? e}`))); };
+  for (const i of all.slice(from)) {
+    try {
     if (i.kind === "step" || i.kind === "text" || i.kind === "error" || i.kind === "item") {
       if (!turn) turn = { id: i.id, start: i.at, end: i.at, entries: [] };
       // What follows a note (the bot was created, or stopped) starts when it starts, not when the note was made.
@@ -244,9 +251,10 @@ function chat(v, b, t) {
       .text_size(12).font_family(settings().font_family ?? "monospace").child(i.text || "(nothing on its screen yet)")));
     else rows.push(row(h_flex().w_full().justify_center().py(8).text_size(11).text_color(t.dim).child(i.text)));
     turn = { id: i.id, start: i.at, end: i.at, entries: [], loose: i.kind === "note" && i.text !== "Bot created" };
+    } catch (e) { lost(e); }
   }
   const sent = v.pending.length > 0;
-  if (!sent) flush(busy);
+  if (!sent) { try { flush(busy); } catch (e) { lost(e); } }
   else {
     flush(false);
     v.pending.forEach((p, n) => rows.push(bubble(`p-${n}`, p.text, true)));
@@ -258,21 +266,28 @@ function chat(v, b, t) {
     .when(Boolean(body), (el) => el.child(mono
       ? div().p(8).rounded(8).bg(t.background).text_size(12).text_color(t.muted).font_family(settings().font_family ?? "monospace").child(body)
       : div().text_size(12).text_color(t.muted).child(body)))
-    .child(h_flex().gap(8).justify_end().children(buttons)));
+    .child(h_flex().gap(8).flex_wrap().justify_end().children(buttons)));
   let cards = 0;
   for (const x of v.askers(b)) {
     const a = x.address, who = x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? `${b.name}'s automation run` : b.name;
     const open = button(`peek-${a}`, "Open terminal", t, () => v.peek(a));
+    const own = a === mine?.address;
+    const again = own ? [button(`retry-${a}`, "Try again", t, (cx) => v.retryStart(b, cx))] : [];
+    const late = own && st === "starting" && v.startingAt?.[a] != null && Date.now() - v.startingAt[a] > SLOW_START;
     if (v.asks[a] === "trust") { cards++; rows.push(card(`trust-${a}`, `Let ${who} work in its folder?`,
       `Claude Code asks this once for a new folder. It will be able to read, edit and run files in ${String(x.cwd ?? b.home).replace(home(), "~")}.`, false,
       [button(`trust-no-${a}`, "Not now", t, (cx) => v.answerTrust(a, false, cx)), button(`trust-yes-${a}`, "Trust and start", t, (cx) => v.answerTrust(a, true, cx), true)])); }
-    else if (v.asks[a] === "other") { cards++; rows.push(card(`other-${a}`, `${who} needs you`,
-      `${S.agentName(S.agentOf(b))} is asking something in its terminal before it starts. Answer it there.`, false, [open])); }
+    else if (v.asks[a] === "other" || late) { cards++; rows.push(card(`other-${a}`, v.asks[a] === "other" ? `${who} needs you` : `${who} is taking long to start`,
+      v.asks[a] === "other" ? `${S.agentName(S.agentOf(b))} is asking something in its terminal before it starts. Answer it there.`
+        : `${S.agentName(S.agentOf(b))} hasn't answered yet. Look at its terminal, or start it again.`, false, [...again, open])); }
     else if (S.statusAt(x) === "blocked") { cards++; rows.push(v.perms[a]
       ? card(`perm-${a}`, `${who} asks for permission`, v.perms[a], true,
-        [open, button(`perm-no-${a}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(a, false))), button(`perm-yes-${a}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(a, true)), true)])
+        [open, button(`perm-no-${a}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(a, false), `perm-${a}`)), button(`perm-yes-${a}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(a, true), `perm-${a}`), true)])
       : card(`perm-${a}`, `${who} needs you`, "It is waiting for your answer in its terminal.", false, [open])); }
   }
+  // Still being started, with no terminal to open yet.
+  if (!mine && v.pending.some((p) => !p.sent && Date.now() - p.at > SLOW_START)) { cards++; rows.push(card("starting-slow", `${b.name} is taking long to start`,
+    `${S.agentName(S.agentOf(b))} hasn't started yet.`, false, [button("retry-start", "Try again", t, (cx) => v.retryStart(b, cx))])); }
   if (v.chat === S.HOME) for (const o of v.offers ?? []) {
     cards++;
     rows.push(row(v_flex().id(`offer-${o.id}`).my(8).p(12).gap(6).rounded(10).border_1().border_color(t.border).bg(t.surface)
@@ -321,7 +336,7 @@ function chat(v, b, t) {
           .when(S.driverOf(b) !== "screen", (x) => x.child(group("model", "MODEL", models)))
           .when(Boolean(efforts), (x) => x.child(group("effort", "EFFORT", efforts)))))
         .child(h_flex().items_center().gap(2)
-          .child(iconButton("attach", "folder", t, () => { exec("open", [b.home]).catch(() => {}); }))
+          .child(iconButton("attach", "folder", t, () => openPath(b.home)))
           .child(div().flex_1())
           .child(h_flex().id("chip-model").h(24).px(8).gap(4).flex_none().items_center().rounded(7).cursor_pointer()
             .text_size(12).text_color(v.menu ? t.foreground : t.muted).bg(v.menu ? t.selected : CLEAR)
@@ -337,3 +352,20 @@ function chat(v, b, t) {
       .child(`This computer · ${b.home.replace(home(), "~")}`)));
 }
 
+
+// The conversation with its automation results and memory changes, in time order. Kept until one of
+// them changes: this is asked for on every keystroke.
+function derived(v, title) {
+  const c = v.derived;
+  if (c && c.items === v.items && c.results === v.results && c.history === v.history && c.chat === v.chat && c.title === title) return c.all;
+  const extra = [
+    ...(v.chat === S.HOME ? (v.results ?? []).map((r) => ({ kind: "result", id: `res-${r.id}-${r.at}`, at: r.at, r })) : []),
+    ...(v.history ?? []).filter((r) => (r.by === "tidy" ? v.chat === S.HOME : ["chat", "forget", "kept"].includes(r.by) && r.source === title)).map((r) => ({ kind: "memory", id: `mem-${r.id}`, at: r.at, r })),
+  ];
+  let clockAt = 0;
+  const timed = v.items.map((i) => ({ ...i, _t: (clockAt = Math.max(clockAt, i.at || 0)) }));
+  const first = timed[0]?._t ?? 0;
+  const all = [...timed, ...extra.filter((x) => x.at >= first).map((x) => ({ ...x, _t: x.at }))].sort((x, y) => x._t - y._t);
+  v.derived = { items: v.items, results: v.results, history: v.history, chat: v.chat, title, all };
+  return all;
+}

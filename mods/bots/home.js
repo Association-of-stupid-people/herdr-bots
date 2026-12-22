@@ -5,12 +5,12 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, Textarea, TextView } from "gpui-base";
 import { exec } from "./win.js";
-import { shared } from "herdr";
+import { shared, home } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
 import { describe, next } from "./cron.js";
-import { ORANGE, CLEAR, QUICK, clip, ago, ic, picture, button, iconButton, small, lookOf, spinner } from "./ui.js";
+import { ORANGE, CLEAR, QUICK, clip, ago, ic, picture, button, iconButton, small, lookOf, spinner, guard, openPath } from "./ui.js";
 import { whenLabel } from "./dialogs.js";
 import { soulTab, memoryTab, settingsTab } from "./files.js";
 import { reviewDialog } from "./nav.js";
@@ -52,9 +52,15 @@ function linkName(link) {
   if (gh) return [`${gh[2] === "pull" ? "PR" : "Issue"} #${gh[3]}`, gh[2] === "pull" ? "git-branch" : "circle"];
   const url = /^https?:\/\/([^/?#]+)/.exec(link);
   if (url) return [url[1].replace(/^www\./, ""), "link"];
-  return [link.split("/").pop() || link, "file-text"];
+  return [link.split(/[\\/]/).pop() || link, "file-text"];
 }
-const peekOr = (v, b, w) => () => { const x = W.workerTerm(b, w.n); if (x) v.peek(x.address); else if (w.folder) exec("open", [w.folder]).catch(() => {}); };
+const peekOr = (v, b, w) => () => { const x = W.workerTerm(b, w.n); if (x) v.peek(x.address); else if (w.folder) openPath(w.folder); };
+// What a link on an item opens: an address or a full path as it is, anything else inside the bot's folder.
+export const linkTarget = (b, l) => (/^([a-z][a-z0-9+.-]+:|\/|\\\\|[A-Za-z]:[\\/])/i.test(l) ? l : l.startsWith("~/") ? `${home()}${l.slice(1)}` : `${b.home}/${l}`);
+async function stopWorker(address) {
+  const r = await exec("hc", ["kill", address]);
+  if (r.code !== 0) throw new Error(`Couldn't stop the worker: ${(r.stderr || r.stdout).trim() || "hc kill failed"}`);
+}
 
 // ---- Home ----
 
@@ -64,6 +70,8 @@ function homeTab(v, b, t) {
   const picked = v.picked ?? new Set();
   const liveItems = new Set((v.workers ?? []).filter(W.workerLive).map((w) => w.item).filter(Boolean));
   const out = [];
+  // A section that can't be drawn says so; the others stay.
+  const broken = (what, e) => out.push(div().px(8).py(6).flex_none().text_size(12).text_color(t.ansi1).child(`Couldn’t draw ${what}: ${e?.message ?? e}`));
   const header = (key, title, list, extra) => h_flex().id(`sec-${key}`).h(30).px(8).gap(6).flex_none().items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
     .on_click((_e, cx) => { v.setFold(b, key, !v.foldOf(b, key), cx); cx.notify(); })
     .child(ic(v.foldOf(b, key) ? "chevron-right" : "chevron-down", 12, t.dim))
@@ -108,6 +116,7 @@ function homeTab(v, b, t) {
     .when(Boolean(filterChip), (el) => el.child(filterChip))
     .child(iconButton("flt", "filter", t, (cx) => { v.filterNeeds = !v.filterNeeds; cx.notify(); }, v.filterNeeds ? t.accent : t.muted).tooltip("Filter items")));
   for (const [key, title] of SECTIONS) {
+    try {
     let list = items.filter((i) => sectionOf(i) === key);
     // Unseen first, then the latest activity; snoozed ones by when they come back.
     list = key === "snoozed" ? [...list].sort((x, y) => x.snoozed - y.snoozed)
@@ -141,30 +150,35 @@ function homeTab(v, b, t) {
     if (key === "stale" && v.staleAsk && !folded) out.push(div().px(8).pb(4).text_size(11.5).text_color(t.muted)
       .child(`Cancel ${list.length} stale ${list.length === 1 ? "item" : "items"}? Reason sent to the bot: “No activity for ${S.staleDays(b)} days.” Nothing is deleted.`));
     out.push(v_flex().id(`sec-rows-${key}`).flex_none().overflow_hidden().gap(1).h(folded ? 0 : tall).transition("height", QUICK).children(inner));
+    } catch (e) { broken(`“${title}”`, e); }
   }
   if (!items.length && !asking.length) out.push(h_flex().px(8).py(10).gap(8).items_center()
     .child(div().opacity(0.6).child(picture(lookOf(b), 22)))
     .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child(v.filterNeeds ? (all.length ? "Nothing needs you." : "No items match.") : `Items appear here when ${b.name} needs you or takes something on.`)));
 
   // Its workers: the agents it handed code work to.
+  try {
   const workers = v.workers ?? [];
   if (workers.length) {
     out.push(header("workers", "Workers", workers));
     if (!v.foldOf(b, "workers")) for (const w of workers.slice(0, v.more?.workers ?? 5)) {
-      const live = Boolean(W.workerTerm(b, w.n));
-      const asks = live && (v.asks[W.workerTerm(b, w.n).address] || S.statusAt(W.workerTerm(b, w.n)) === "blocked");
+      const term = W.workerTerm(b, w.n), live = Boolean(term);
+      const asks = live && (v.asks[term.address] || S.statusAt(term) === "blocked");
       out.push(h_flex().id(`worker-${w.n}`).px(8).py(5).gap(8).flex_none().items_start().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(peekOr(v, b, w))
         .child(div().pt(2).child(asks ? glyph("needs_you", t) : w.status === "asked" ? glyph("needs_you", t) : w.status === "running" ? glyph("working", t, true) : w.status === "finished" ? glyph("done", t) : w.status === "failed" ? glyph("canceled", t) : glyph("planned", t)))
         .child(v_flex().flex_1().min_w(0)
           .child(h_flex().gap(6).child(div().flex_none().text_size(12).text_color(t.dim).child(`#${w.n}`)).child(div().flex_1().min_w(0).truncate().text_size(13).child(w.title)))
           .child(div().text_size(11.5).text_color(t.dim).truncate().child([WORKER_NAME[w.status] ?? w.status, w.pr?.line || w.branch, w.error].filter(Boolean).join(" · "))))
-        .when(live, (el) => el.child(iconButton(`worker-stop-${w.n}`, "square", t, (cx) => v.act(cx, () => exec("hc", ["kill", W.workerTerm(b, w.n).address]))).tooltip("Stop this worker"))));
+        .when(live, (el) => el.child(iconButton(`worker-stop-${w.n}`, "square", t, (cx) => v.act(cx, () => stopWorker(term.address), `stop-${term.address}`)).tooltip("Stop this worker"))));
     }
     if (!v.foldOf(b, "workers") && workers.length > (v.more?.workers ?? 5)) out.push(h_flex().id("more-workers").h(26).pl(30).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { v.more = { ...(v.more ?? {}), workers: 50 }; cx.notify(); }).child(`Show ${workers.length - (v.more?.workers ?? 5)} more`));
   }
 
+  } catch (e) { broken("the workers", e); }
+
   // Automations: memory upkeep and Look around first, then its schedules, then what it waits for.
+  try {
   const autos = v.autos ?? [], look = W.lookOf(b), lastRun = (name) => [...(v.runs ?? [])].reverse().find((r) => r.name === name && r.outcome !== "started");
   const ran = (r) => (r ? (r.outcome === "failed" ? "Failed" : r.outcome === "skipped" ? "Skipped" : `Ran ${dayTime(r.at)}`) : "");
   const rows = [];
@@ -183,7 +197,7 @@ function homeTab(v, b, t) {
     const paused = rows.filter((r) => r.state === "paused").length, cap = v.more?.autos ?? 5;
     out.push(h_flex().h(30).px(8).mt(6).gap(6).flex_none().items_center()
       .child(div().flex_1().text_size(12).font_semibold().text_color(t.muted).child("Automations"))
-      .child(iconButton("auto-add", "plus", t, () => v.addAutomation(b)).tooltip("New automation")));
+      .child(iconButton("auto-add", "plus", t, (cx) => v.addAutomation(b, cx)).tooltip("New automation")));
     for (const r of rows.slice(0, cap)) out.push(h_flex().id(`auto-${r.key}`).px(8).py(5).gap(8).flex_none().items_center().rounded(6).hover((s) => s.bg(t.hover))
       .child(ic(r.icon, 14, r.state === "failed" ? t.ansi1 : r.state === "paused" ? t.dim : t.muted))
       .child(v_flex().flex_1().min_w(0)
@@ -192,14 +206,17 @@ function homeTab(v, b, t) {
       .when(Boolean(r.run), (el) => el.child(iconButton(`auto-run-${r.key}`, "play", t, r.run).tooltip(r.key === "look" ? "Look now" : "Tidy now")))
       .when(Boolean(r.more), (el) => el.child(iconButton(`auto-more-${r.key}`, "history", t, r.more).tooltip("Review the last tidy-up")))
       .when(Boolean(r.a), (el) => el
-        .child(iconButton(`auto-run-${r.key}`, "play", t, (cx) => v.act(cx, () => R.runAutomation(b, r.a))).tooltip("Run now"))
+        .child(iconButton(`auto-run-${r.key}`, "play", t, (cx) => v.act(cx, () => R.runAutomation(b, r.a), `run-${r.key}`)).tooltip("Run now"))
         .when(r.a?.at == null, (x) => x.child(small(`auto-toggle-${r.key}`, r.a.enabled ? "Pause" : "Resume", t, (cx) => v.act(cx, () => R.saveAutomation(b, { ...r.a, enabled: !r.a.enabled })))))
         .child(iconButton(`auto-del-${r.key}`, "trash", t, (cx) => v.act(cx, () => R.removeAutomation(b, r.a))).tooltip(r.a?.at != null ? "Cancel this wait" : "Delete"))));
     if (rows.length > cap) out.push(h_flex().id("more-autos").h(26).pl(30).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { v.more = { ...(v.more ?? {}), autos: 100 }; cx.notify(); }).child(`All ${rows.length} automations${paused ? ` · ${paused} paused` : ""}`));
   }
 
+  } catch (e) { broken("the automations", e); }
+
   // Suggestions from Look around. Hidden while there are none and it isn't looking.
+  try {
   const open = (v.sugg?.list ?? []).filter((s) => s.state === "open");
   const looking = v.running?.[b.slug] === "look";
   if (open.length || looking || v.sugg?.looked) {
@@ -218,8 +235,9 @@ function homeTab(v, b, t) {
           .when(Boolean(s.why), (el) => el.child(div().text_size(12).text_color(t.muted).child(s.why)))))
       .child(h_flex().pl(22).gap(6)
         .child(small(`sg-start-${s.id}`, "Start", t, (cx) => v.startSuggestion(b, s, cx)))
-        .child(small(`sg-no-${s.id}`, "Dismiss", t, (cx) => v.act(cx, () => W.resolveSuggestion(b, s.id, false))))));
+        .child(small(`sg-no-${s.id}`, "Dismiss", t, (cx) => v.act(cx, () => W.resolveSuggestion(b, s.id, false), `sg-${s.id}`)))));
   }
+  } catch (e) { broken("the suggestions", e); }
   const n = picked.size;
   return v_flex().flex_1().min_h(0)
     .child(v_flex().id("home-rows").flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(10).gap(1)
@@ -272,7 +290,7 @@ function itemTab(v, b, i, t) {
       .when(i.links.length > 0, (el) => el.child(h_flex().flex_wrap().gap(4).children(i.links.slice(0, v.allLinks?.[key] ? 50 : 4).map((l, n) => {
         const [name, icon] = linkName(l);
         return h_flex().id(`link-${n}`).h(22).max_w(220).px(7).gap(4).items_center().rounded(6).bg(t.raised).text_size(11.5).text_color(t.muted).cursor_pointer().tooltip(l)
-          .on_click(() => { exec("open", [l.startsWith("http") ? l : l.startsWith("/") ? l : `${b.home}/${l}`]).catch(() => {}); }).child(ic(icon, 11, t.muted)).child(div().truncate().child(name));
+          .on_click(() => openPath(linkTarget(b, l))).child(ic(icon, 11, t.muted)).child(div().truncate().child(name));
       })).when(i.links.length > 4 && !v.allLinks?.[key], (x) => x.child(small("links-more", `+${i.links.length - 4}`, t, (cx) => { v.allLinks = { ...(v.allLinks ?? {}), [key]: true }; cx.notify(); }))))))
     .child(v_flex().id("item-body").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).gap(10)
       .when(Boolean(i.description), (el) => el.child(v_flex().gap(2)
@@ -368,7 +386,9 @@ export function side(v, b, t, wide) {
         .child(div().text_size(14).font_semibold().truncate().child(b.name))
         .child(div().text_size(12).text_color(n ? t.foreground : t.muted).truncate().child(under)))
       .child(iconButton("head-more", "ellipsis", t, () => v.headMenu(b))))
+    // Alone on a narrow view, the panel says what the hidden chat column would have.
+    .when(!wide && Boolean(v.note) && v.side === "home", (el) => el.child(div().px(14).pb(6).flex_none().text_size(12).text_color(t.ansi1).child(v.note)))
     .child(v_flex().id("side-body").relative().flex_1().min_h(0).left(v.swapped ? 0 : 10).opacity(v.swapped ? 1 : 0)
       .transition("opacity", v.swapped ? QUICK : 1).transition("left", v.swapped ? QUICK : 1)
-      .child(v.side === "settings" ? settingsTab(v, b, t) : v.side === "soul" ? soulTab(v, b, t) : v.side === "memory" ? memoryTab(v, b, t) : item ? itemTab(v, b, item, t) : homeTab(v, b, t)));
+      .child(guard(() => (v.side === "settings" ? settingsTab(v, b, t) : v.side === "soul" ? soulTab(v, b, t) : v.side === "memory" ? memoryTab(v, b, t) : item ? itemTab(v, b, item, t) : homeTab(v, b, t)), t, "this tab")));
 }

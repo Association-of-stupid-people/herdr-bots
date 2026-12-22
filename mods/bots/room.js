@@ -7,9 +7,9 @@ import { v_flex, h_flex, Textarea, TextView } from "gpui-base";
 import { run } from "herdr";
 import * as S from "./store.js";
 import * as G from "./groups.js";
-import { ORANGE, CLEAR, span, ic, picture, button, iconButton, lookOf, spinner } from "./ui.js";
+import { ORANGE, CLEAR, span, ic, picture, button, iconButton, small, lookOf, spinner } from "./ui.js";
 import { groupDialog } from "./nav.js";
-import { topBar, barButton, lightsOf } from "./panel.js";
+import { topBar, barButton, lightsOf, CHAT_PAGE } from "./panel.js";
 import { faces } from "./side.js";
 
 const row = (el) => h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(760).child(el));
@@ -27,7 +27,11 @@ export function renderRoom(v, t) {
   const rows = [div().h(8).flex_none()];
   const turning = new Map((v.roomTurns ?? []).map((x) => [x.bot, x]));
   const md = (id, text) => TextView.markdown(id, text).selectable();
-  for (const m of v.roomItems) {
+  // Only the newest: every keystroke in the composer redraws the room.
+  const limit = v.roomLimit ?? CHAT_PAGE;
+  if (v.roomItems.length > limit) rows.push(row(h_flex().w_full().justify_center().py(8).child(small("room-earlier", "Show earlier", t, (cx) => { v.roomLimit = limit + CHAT_PAGE; cx.notify(); }))));
+  for (const m of v.roomItems.slice(-limit)) {
+    try {
     if (m.author === "owner") {
       rows.push(row(h_flex().w_full().justify_end().pt(14).pb(2).child(div().id(`rm-${m.id}`).max_w(600).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised).text_size(13.5).child(m.text))));
       continue;
@@ -43,6 +47,7 @@ export function renderRoom(v, t) {
         .child(div().flex_1())
         .when(Boolean(b), (el) => el.child(iconButton(`rm-reply-${m.id}`, "corner-up-left", t, (cx) => { v.roomMsg.set_value(`@${m.author.name} ${v.roomMsg.value()}`); v.roomMsg.focus(); cx.notify(); }).tooltip(`Reply to ${m.author.name}`))))
       .child(div().pl(28).text_size(13.5).child(md(`rm-${m.id}`, m.text)))));
+    } catch (e) { rows.push(row(div().py(4).text_size(12).text_color(t.ansi1).child(`Couldn’t draw this message: ${e?.message ?? e}`))); }
   }
   // Who is at work now, each with its own stop.
   for (const b of members) {
@@ -57,8 +62,8 @@ export function renderRoom(v, t) {
       .child(div().flex_1())
       .when(st === "blocked" && Boolean(term), (el) => el
         .child(button(`rm-peek-${b.slug}`, "Open terminal", t, () => run("terminal.peek", { terminal: term.address })))
-        .child(button(`rm-deny-${b.slug}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(term.address, false))))
-        .child(button(`rm-allow-${b.slug}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(term.address, true)), true)))
+        .child(button(`rm-deny-${b.slug}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(term.address, false), `perm-${term.address}`)))
+        .child(button(`rm-allow-${b.slug}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(term.address, true), `perm-${term.address}`), true)))
       .child(iconButton(`rm-stop-${b.slug}`, "square", t, (cx) => v.stopRoom(b.slug, cx)).tooltip(`Stop ${b.name}`))));
   }
   rows.push(div().h(12).flex_none());

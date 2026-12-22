@@ -3,13 +3,12 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, Textarea, TextView } from "gpui-base";
-import { exec } from "./win.js";
 import { home, shared, setShared } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as M from "./memory.js";
 import { MEMORY_CAP } from "./bot.js";
-import { ORANGE, CLEAR, ago, ic, picture, button, iconButton, small, pills, label, lookOf } from "./ui.js";
+import { ORANGE, CLEAR, ago, ic, picture, button, iconButton, small, pills, label, lookOf, openPath } from "./ui.js";
 import { picker } from "./pictures.js";
 import { setPicture } from "./create.js";
 import { reviewDialog } from "./nav.js";
@@ -65,7 +64,7 @@ export function memoryTab(v, b, t) {
     .child(div().text_size(11).text_color(facts.length > MEMORY_CAP ? ORANGE : t.dim).tooltip("A session loads the first 200 lines.").child(`${facts.length} / ${MEMORY_CAP} lines`));
   if (tab === "file") return v_flex().flex_1().min_h(0).child(tabs).child(editor(v, t, "MEMORY.md"));
   if (tab === "history") {
-    const rows = v.history ?? [];
+    const all = v.history ?? [], limit = v.historyLimit ?? 60, rows = all.slice(0, limit);
     const out = [];
     let day = "";
     for (const r of rows) {
@@ -76,13 +75,14 @@ export function memoryTab(v, b, t) {
         .child(v_flex().flex_1().min_w(0)
           .child(div().text_size(12.5).child(M.titleOf(r)))
           .child(div().text_size(11.5).text_color(t.dim).truncate().child(`${M.sourceOf(r)} · ${hhmm(r.at)}${r.undone ? " · undone" : ""}`)))
-        .when(!r.undone && r.by !== "kept" && r.by !== "undo" && !secret, (el) => el.child(small(`undo-${r.id}`, "Undo", t, (cx) => v.act(cx, () => M.undo(b, r.id))))));
+        .when(!r.undone && r.by !== "kept" && r.by !== "undo" && !secret, (el) => el.child(small(`undo-${r.id}`, "Undo", t, (cx) => v.act(cx, () => M.undo(b, r.id), `undo-${r.id}`)))));
     }
     return v_flex().flex_1().min_h(0).child(tabs)
       .when(Boolean(v.note), (el) => el.child(div().px(14).pb(6).text_size(12).text_color(t.ansi1).child(v.note)))
       .child(v_flex().id("mem-history").flex_1().min_h(0).overflow_y_scrollbar().px(10).pb(10)
         .when(!rows.length, (el) => el.child(div().px(4).py(8).text_size(12.5).text_color(t.dim).child("No changes yet. Every change to MEMORY.md is kept here for 90 days, and can be undone.")))
-        .children(out));
+        .children(out)
+        .when(all.length > limit, (el) => el.child(small("hist-more", `Show ${Math.min(60, all.length - limit)} more`, t, (cx) => { v.historyLimit = limit + 60; cx.notify(); }))));
   }
   const add = (cx) => { const text = v.memAdd.value().trim(); if (!text) return; v.memAdd.set_value(""); v.act(cx, () => M.addFact(b, text)); };
   return v_flex().flex_1().min_h(0).child(tabs)
@@ -108,7 +108,7 @@ export function memoryTab(v, b, t) {
       .when((v.topics ?? []).length > 0, (el) => el
         .child(div().px(4).pt(12).pb(2).text_size(11).font_semibold().text_color(t.dim).child(`TOPIC FILES · ${v.topics.length} ${v.topics.length === 1 ? "file" : "files"}`))
         .children(v.topics.map((f) => h_flex().id(`topic-${f.name}`).h(28).px(4).gap(8).flex_none().items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click(() => { exec("open", [`${b.home}/memory/${f.name}`]).catch(() => {}); })
+          .on_click(() => openPath(`${b.home}/memory/${f.name}`))
           .child(ic("file-text", 13, t.muted)).child(div().flex_1().truncate().text_size(12.5).child(`memory/${f.name}`)).child(div().text_size(11).text_color(t.dim).child(`${f.lines} lines`))))));
 }
 
@@ -194,7 +194,7 @@ export function settingsTab(v, b, t) {
     .child(label("SKILLS", t))
     .when(!(v.skills ?? []).length, (el) => el.child(hint(`${b.name} has no skills of its own yet. It writes one when you ask it to remember how to do a job.`)))
     .children((v.skills ?? []).map((x) => h_flex().id(`skill-${x.name}`).pt(4).gap(8).items_center().cursor_pointer()
-      .on_click(() => { exec("open", [`${b.home}/.claude/skills/${x.name}/SKILL.md`]).catch(() => {}); })
+      .on_click(() => openPath(`${b.home}/.claude/skills/${x.name}/SKILL.md`))
       .child(ic("sparkles", 13, t.muted)).child(div().flex_none().text_size(12.5).child(x.name)).child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(x.about))))
     .child(label("NOTIFICATIONS", t))
     .child(row("Needs you", onOff("set-n-needs", b.notify?.needs !== false, (on) => meta({ notify: { ...(b.notify ?? {}), needs: on } })), "It asks you something, or an agent of its waits for your approval."))
@@ -204,8 +204,8 @@ export function settingsTab(v, b, t) {
     .child(row("Ask before a new Home Chat", onOff("set-asknew", shared("bots.askNewChat") !== false, (on) => () => setShared("bots.askNewChat", on)), "For all bots. The conversation it replaces stays in the list as a chat of its own."))
     .child(label("FOLDER", t))
     .child(h_flex().gap(6)
-      .child(button("set-folder", "Open folder", t, () => { exec("open", [b.home]).catch(() => {}); }))
-      .child(button("set-export", "Export…", t, (cx) => v.act(cx, async () => { v.said = `Exported to ${(await W.exportBot(b, v.purpose[b.slug] ?? "")).replace(home(), "~")}: its soul, picture, skills, notes and schedules (no memory, items or chats).`; }))))
+      .child(button("set-folder", "Open folder", t, () => openPath(b.home)))
+      .child(button("set-export", "Export…", t, (cx) => v.act(cx, async () => { v.said = `Exported to ${(await W.exportBot(b, v.purpose[b.slug] ?? "")).replace(home(), "~")}: its soul, picture, skills, notes and schedules (no memory, items or chats).`; }, "export"))))
     .child(label("DELETE", t))
     .child(h_flex().child(h_flex().id("set-delete").h(26).px(10).gap(6).items_center().rounded(7).border_1().border_color(t.ansi1).text_size(12).text_color(t.ansi1).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click(() => v.confirm(b, `Delete ${b.name}?`, `Its folder is moved to ${S.removedDir().replace(home(), "~")}, with its soul and memory. Nothing is erased.`, "deleteyes"))

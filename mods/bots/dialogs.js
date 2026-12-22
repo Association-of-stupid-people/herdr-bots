@@ -5,7 +5,6 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { exec } from "./win.js";
 import { home, props, run, shared, setShared, closeOverlay, checking, knownAgents, spaces, panes, terminals, pickFolder, notify } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
@@ -14,7 +13,7 @@ import * as G from "./groups.js";
 import { mail } from "./mail.js";
 import { slugify, templateSoul, proposalSoul } from "./bot.js";
 import { createBot, importExport, EXPORT_PROMPT, nameFromExport } from "./create.js";
-import { CLEAR, MASCOTS, TILES, QUICK, ic, picture, button, iconButton, small, pills, label, lookOf, isDark, dayTime } from "./ui.js";
+import { CLEAR, MASCOTS, TILES, QUICK, ic, picture, button, iconButton, small, pills, label, lookOf, isDark, dayTime, copyWorked, setupCard } from "./ui.js";
 import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
 import { faces } from "./side.js";
 import { picker } from "./pictures.js";
@@ -62,7 +61,11 @@ export function initDialog(v, cx) {
     v.search = InputState.new({ placeholder: "Search templates", value: "" });
     v.search.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
-    cx.spawn(async (cx) => { v.list = (await v.templates()).templates; v.at = v.list[0]?.id ?? null; cx.notify(); });
+    v.loading = true;
+    cx.spawn(async (cx) => {
+      try { v.list = (await v.templates()).templates; v.at = v.list[0]?.id ?? null; }
+      finally { v.loading = false; cx.notify(); }
+    });
     cx.timer.after(400, (cx) => cx.notify()); cx.timer.after(1200, (cx) => cx.notify());
   } else if (role === "ask") {
     v.text = p.lines ? TextareaState.new({ placeholder: p.placeholder ?? "", value: p.value ?? "" }) : InputState.new({ placeholder: p.placeholder ?? "", value: p.value ?? "" });
@@ -83,28 +86,43 @@ export function initDialog(v, cx) {
     v.gFilter = InputState.new({ placeholder: "Filter bots", value: "" });
     v.gFilter.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
+    v.loading = true;
     cx.spawn(async (cx) => {
-      try { v.all = await S.listBots(); for (const b of v.all) v.purpose[b.slug] = await S.purposeOf(b); } catch {}
-      if (p.group) {
-        v.group = (await G.listGroups()).find((g) => g.id === p.group) ?? null;
-        if (v.group) { v.picked = v.group.members.filter((s) => v.all.some((b) => b.slug === s)); v.gName.set_value(v.group.name); v.named = true; }
-      }
+      try {
+        v.all = await S.listBots(); for (const b of v.all) v.purpose[b.slug] = await S.purposeOf(b);
+        if (p.group) {
+          v.group = (await G.listGroups()).find((g) => g.id === p.group) ?? null;
+          if (v.group) { v.picked = v.group.members.filter((s) => v.all.some((b) => b.slug === s)); v.gName.set_value(v.group.name); v.named = true; }
+          else v.note = "This group is gone. Close this and pick another.";
+        }
+      } catch (e) { v.note = `Couldn't read your bots: ${e?.message ?? e}`; }
+      v.loading = false;
       cx.notify();
     });
     cx.timer.after(400, (cx) => cx.notify()); cx.timer.after(1200, (cx) => cx.notify());
   } else if (role === "review") {
     v.tidy = null; v.row = null; v.who = null; // `bot` is the view's own getter
     if (checking()) return;
+    v.loading = true;
     cx.spawn(async (cx) => {
-      v.who = (await S.listBots()).find((b) => b.slug === p.slug) ?? null;
-      if (v.who) { v.tidy = await W.tidyState(v.who); v.row = (await M.history(v.who)).find((r) => r.id === v.tidy?.historyId) ?? null; }
+      try {
+        v.who = (await S.listBots()).find((b) => b.slug === p.slug) ?? null;
+        if (v.who) { v.tidy = await W.tidyState(v.who); v.row = (await M.history(v.who)).find((r) => r.id === v.tidy?.historyId) ?? null; }
+      } catch (e) { v.note = `Couldn't read the tidy-up: ${e?.message ?? e}`; }
+      v.loading = false;
       cx.notify();
     });
   } else if (role === "hand") {
     v.all = []; v.to = p.space?.bot ?? null; v.space = spaces().find((s) => s.active)?.id ?? spaces()[0]?.id ?? null; v.busy = false;
     v.goal = InputState.new({ placeholder: "e.g. get it merged by Friday", value: "" });
     if (checking()) return;
-    cx.spawn(async (cx) => { try { v.all = await S.listBots(); } catch {} if (!v.to) v.to = v.all[0]?.slug ?? null; cx.notify(); });
+    v.loading = true;
+    cx.spawn(async (cx) => {
+      try { v.all = await S.listBots(); } catch (e) { v.note = `Couldn't read your bots: ${e?.message ?? e}`; }
+      v.loading = false;
+      if (!v.to) v.to = v.all[0]?.slug ?? null;
+      cx.notify();
+    });
     cx.timer.after(400, (cx) => cx.notify());
   } else if (role === "importapp") {
     v.folder = null; v.busy = false; v.copied = false;
@@ -221,6 +239,7 @@ function renderNew(v, t) {
       .child(div().pt(6).child(pills("new-perm", S.PERMISSIONS.map(([key, text]) => [key, text]), f.permission, t, (key, cx) => { f.permission = key; cx.notify(); })))
       .child(div().pt(12).text_size(11.5).text_color(t.dim).child(`Folder: ~/.herdr/bots/${name ? slugify(name) : "{name}"}`))
       .when(Boolean(v.note), (el) => el.child(div().pt(10).text_size(12).text_color(t.ansi1).child(v.note)))
+      .children(setupCard(v, t, "new").map((card) => div().pt(10).child(card)))
       .child(h_flex().pt(16).gap(8).items_center()
         .child(h_flex().id("to-templates").h(26).px(6).items_center().rounded(6).cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover))
           .on_click(() => { close(); templatesDialog(); }).child("Template"))
@@ -249,7 +268,8 @@ function renderTemplates(v, t) {
       .child(pills("tpl-cat", CATS, v.category, t, (key, cx) => { v.category = key; cx.notify(); })))
     .child(h_flex().flex_1().min_h(0)
       .child(v_flex().flex_1().min_w(0).h_full().overflow_y_scrollbar().px(10).pb(10).gap(2)
-        .when(!list.length, (el) => el.child(v_flex().p(12).gap(10).items_start()
+        .when(!list.length && Boolean(v.loading), (el) => el.child(div().p(12).text_size(13).text_color(t.muted).child("Loading…")))
+        .when(!list.length && !v.loading, (el) => el.child(v_flex().p(12).gap(10).items_start()
           .child(div().text_size(13).text_color(t.muted).child(typed ? `No templates match “${typed}”` : "No templates here."))
           .when(Boolean(typed), (x) => x.child(h_flex().gap(8)
             .child(button("tpl-blank-for", `Blank bot for “${typed.slice(0, 30)}”`, t, () => { close(); newBotDialog(); }, true))
@@ -361,6 +381,7 @@ function renderGroup(v, t) {
       .child(h_flex().pt(12).pb(5).items_center().child(div().flex_1().text_size(11.5).font_semibold().text_color(t.dim).child("Members")).child(div().text_size(11.5).text_color(t.dim).child(`${picked.length} picked`)))
       .when(v.all.length > 10, (el) => el.child(div().pb(6).child(field(v.gFilter, t, 28)))))
     .child(v_flex().px(14).flex_1().min_h(0).overflow_y_scrollbar().gap(2)
+      .when(Boolean(v.loading), (el) => el.child(div().px(6).py(8).text_size(12.5).text_color(t.muted).child("Loading…")))
       .children(rows.map((b) => {
         const on = v.picked.includes(b.slug);
         return h_flex().id(`group-${b.slug}`).h(44).px(6).gap(10).flex_none().items_center().rounded(8).cursor_pointer().bg(on ? t.selected : CLEAR).hover((s) => s.bg(on ? t.selected : t.hover))
@@ -391,13 +412,18 @@ function renderReview(v, t) {
     ...Object.entries(s.filed ?? {}).map(([file, n]) => `Filed ${n} ${n === 1 ? "line" : "lines"} into ${file}`),
     ...(s.archived ? [`Moved ${s.archived} old ${s.archived === 1 ? "line" : "lines"} to memory/archive.md`] : []),
   ] : [];
-  const undo = (cx) => cx.spawn(async (cx) => {
-    try { await M.undo(b, v.tidy.historyId); v.note = "Undone: MEMORY.md has its lines back."; v.row = { ...v.row, undone: true }; }
-    catch (e) { v.note = String(e?.message ?? e); }
-    cx.notify();
-  });
+  const undo = (cx) => {
+    if (v.busy) return;
+    v.busy = true;
+    cx.spawn(async (cx) => {
+      try { await M.undo(b, v.tidy.historyId); v.note = "Undone: MEMORY.md has its lines back."; v.row = { ...v.row, undone: true }; }
+      catch (e) { v.note = String(e?.message ?? e); }
+      v.busy = false;
+      cx.notify();
+    });
+  };
   return frame("bots-review", t)
-    .child(head("Last night’s tidy-up", t, v.tidy?.last ? `${b?.name ?? ""} · ${dayTime(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : "It hasn’t tidied yet."))
+    .child(head("Last night’s tidy-up", t, v.loading ? "Loading…" : v.tidy?.last ? `${b?.name ?? ""} · ${dayTime(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : "It hasn’t tidied yet."))
     .child(v_flex().px(20).pt(10).gap(14).flex_1().min_h(0).overflow_y_scrollbar()
       .when(Boolean(s), (el) => el.child(group("Learned from chats", (s?.learned ?? []).map(strip))).child(group("Tidied", tidied)))
       .when(Boolean(s) && !(s.learned ?? []).length && !tidied.length, (el) => el.child(div().text_size(12.5).text_color(t.muted).child("Nothing needed changing.")))
@@ -446,10 +472,10 @@ function renderHand(v, t) {
     .child(v_flex().px(20).pt(8).gap(4).flex_1().min_h(0).overflow_y_scrollbar()
       .child(div().pb(2).text_size(11.5).text_color(t.dim).child("Space"))
       .child(pills("hand-space", spaces().slice(0, 12).map((s) => [s.id, s.name]), v.space ?? "", t, (key, cx) => { v.space = key; cx.notify(); }))
-      .child(div().pt(10).pb(2).text_size(11.5).text_color(t.dim).child("Bot"))
+      .child(div().pt(10).pb(2).text_size(11.5).text_color(t.dim).child(v.loading ? "Bot · Loading…" : "Bot"))
       .children(v.all.map((b) => h_flex().id(`hand-${b.slug}`).h(40).px(6).gap(10).flex_none().items_center().rounded(8).cursor_pointer().bg(v.to === b.slug ? t.selected : CLEAR)
         .hover((s) => s.bg(v.to === b.slug ? t.selected : t.hover)).on_click((_e, cx) => { v.to = b.slug; cx.notify(); })
-        .child(picture(lookOf(b), 26)).child(div().flex_1().truncate().child(b.name)).when(v.to === b.slug, (el) => el.child(ic("check", 14, t.accent)))))
+        .child(picture(lookOf(b), 26)).child(div().flex_1().min_w(0).truncate().child(b.name)).when(v.to === b.slug, (el) => el.child(ic("check", 14, t.accent)))))
       .child(div().pt(10).pb(5).text_size(11.5).text_color(t.dim).child("What should it do with this? (optional)"))
       .child(field(v.goal, t))
       .when(Boolean(v.note), (el) => el.child(div().pt(6).text_size(12).text_color(t.ansi1).child(v.note))))
@@ -478,14 +504,21 @@ function renderImport(v, t) {
     .child(v_flex().px(20).pt(10).gap(8).flex_1().min_h(0).overflow_y_scrollbar()
       .child(step(1, "Paste this message into the old bot"))
       .child(div().p(10).rounded(8).bg(t.background).text_size(12).text_color(t.muted).child(EXPORT_PROMPT))
-      .child(h_flex().child(button("import-copy", v.copied ? "Copied" : "Copy message", t, (cx) => { exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", EXPORT_PROMPT]).catch(() => {}); v.copied = true; cx.notify(); })))
+      .child(h_flex().child(button("import-copy", v.copied ? "Copied" : "Copy message", t, (cx) => cx.spawn(async (cx) => { v.copied = await copyWorked(EXPORT_PROMPT); cx.notify(); }))))
       .child(step(2, "Choose the folder it made, and paste its reply"))
       .child(h_flex().gap(8).items_center()
-        .child(button("import-folder", v.folder ? "Change folder…" : "Choose folder…", t, (cx) => cx.spawn(async (cx) => {
-          const from = await pickFolder({ prompt: "Choose the old bot's export folder" });
-          if (from) { v.folder = from; if (!v.iName.value().trim()) v.iName.set_value(nameFromExport(from)); }
-          cx.notify();
-        })))
+        .child(button("import-folder", v.folder ? "Change folder…" : "Choose folder…", t, (cx) => {
+          if (v.picking) return; // one folder dialog at a time
+          v.picking = true;
+          cx.spawn(async (cx) => {
+            try {
+              const from = await pickFolder({ prompt: "Choose the old bot's export folder" });
+              if (from) { v.folder = from; if (!v.iName.value().trim()) v.iName.set_value(nameFromExport(from)); }
+            } catch (e) { v.note = `Couldn't choose a folder: ${e?.message ?? e}`; }
+            v.picking = false;
+            cx.notify();
+          });
+        }))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(v.folder ? v.folder.replace(home(), "~") : "~/Downloads/<its name>-export")))
       .child(div().p(10).rounded(8).border_1().border_color(t.input).bg(t.background).child(Textarea.new(v.iReply).w_full().text_size(12.5)))
       .child(div().pt(2).text_size(11.5).text_color(t.dim).child("Name of the new bot"))
