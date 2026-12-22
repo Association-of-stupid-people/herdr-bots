@@ -346,7 +346,7 @@ async function type(t, text) {
   if (r.code !== 0) throw failed(r, "hc send failed");
 }
 // Ends or interrupts a terminal. A failure matters only while the terminal is still live.
-async function signal(t, how = "kill") {
+export async function signal(t, how = "kill") {
   const r = await exec("hc", [how, t.address]);
   if (r.code !== 0 && terminals().some((x) => x.address === t.address && x.state === "live")) throw new Error(`Couldn't ${how === "kill" ? "stop" : "interrupt"} it: ${why(r, `hc ${how} failed`)}`);
 }
@@ -427,10 +427,13 @@ const squash = (lines) => [].concat(lines).join("").replace(/\s+/g, ""); // a na
 export function trustPrompt(screen) {
   const p = dialogOf(screen);
   if (!p || p.length < 5) return null;
-  const [title, folder] = p, answers = p[p.length - 2], keys = p[p.length - 1];
+  // A wrapped path is drawn with "│ " before each of its lines.
+  const [title] = p, folder = p[1].map((l) => l.replace(/^│\s*/, "")), answers = p[p.length - 2], keys = p[p.length - 1];
   const w = TRUST.find((x) => squash(title) === squash(x.title));
-  if (!w || squash(p.slice(2, -2).flat()) !== squash(w.text) || squash(keys) !== squash(w.keys) || answers.length !== 2) return null;
-  if (folder.length > 6 || !/^([\/~]|[A-Za-z]:[\\/]|\\\\)/.test(folder[0])) return null;
+  // (A terminal that shows no links writes the address out.)
+  const text = squash(p.slice(2, -2).flat()).replace(/Learnmore:https:\/\/code\.claude\.com\/docs\/en\/permissions$/, "Learnmore");
+  if (!w || text !== squash(w.text) || squash(keys) !== squash(w.keys) || answers.length !== 2) return null;
+  if (folder.length > 20 || !/^([\/~]|[A-Za-z]:[\\/]|\\\\)/.test(folder[0])) return null;
   const marked = answers.map((l) => l.startsWith("❯")), named = answers.map((l) => l.replace(/^❯\s*/, "").replace(/^\d\.\s*/, ""));
   const y = named.indexOf(w.yes);
   if (y < 0 || named[1 - y] !== "No, exit" || marked[0] === marked[1]) return null;
@@ -443,13 +446,14 @@ export function asksBypass(screen) {
   return lines.some((l) => /Bypass Permissions mode/.test(l)) && lines.some((l) => /^(❯\s*)?(\d\.\s*)?Yes, I accept$/.test(l)) && /enter to confirm/i.test(lines[lines.length - 1]);
 }
 
-/** What `hc` knows of a terminal: its agent's status message and kind, and the turns it has had. */
+/** What `hc` knows of a terminal: its agent's status message and kind, and the turns it has had. Null: it couldn't say. */
 export async function hcState(address) {
   const r = await exec("hc", ["get", address, "--json"]);
+  if (r.code !== 0) return null;
   try {
     const d = JSON.parse(r.stdout);
     return { msg: String(d.status?.msg ?? ""), kind: String(d.status?.kind ?? ""), turn: Number(d.turn) || 0 };
-  } catch { return { msg: "", kind: "", turn: 0 }; }
+  } catch { return null; }
 }
 /**
  * May what is on its screen be the trust question? It is asked before the first turn, and `hc` reports
@@ -457,21 +461,27 @@ export async function hcState(address) {
  * same words.
  */
 export async function mayAskTrust(address) {
-  const { msg, turn } = await hcState(address);
-  return !turn && (!msg || /^trust this folder$/i.test(msg));
+  const s = await hcState(address);
+  return Boolean(s) && !s.turn && (!s.msg || /^trust this folder$/i.test(s.msg));
 }
 
 const slashes = (p) => String(p ?? "").replace(/\\/g, "/");
 /** True when two paths name the same folder, as written (~, slashes and, on Windows, case aside). */
-export function samePath(a, b) {
-  const norm = (p) => { const s = slashes(p).replace(/^~(?=$|\/)/, () => slashes(home())).replace(/(?<=.)\/+$/, ""); return IS_WINDOWS ? s.toLowerCase() : s; };
-  return Boolean(a) && Boolean(b) && norm(a) === norm(b);
+export const samePath = (a, b) => Boolean(a) && Boolean(b) && normal(a) === normal(b);
+function normal(p, end = true) {
+  let s = slashes(p).replace(/^~(?=$|\/)/, () => slashes(home()));
+  if (end) s = s.replace(/(?<=.)\/+$/, "");
+  return IS_WINDOWS ? s.toLowerCase() : s;
 }
 // Whether the dialog's folder lines are `folder`: a wrapped path may or may not have had a space at the break.
 function shows(lines, folder) {
-  let tries = [""];
-  for (const [i, l] of lines.slice(0, 6).entries()) tries = tries.flatMap((t) => (i ? [t + l, `${t} ${l}`] : [l]));
-  return tries.some((t) => samePath(t, folder));
+  const whole = normal(folder), [first, ...rest] = lines;
+  let read = normal(first, false);
+  for (const line of rest) {
+    const next = IS_WINDOWS ? slashes(line).toLowerCase() : line;
+    read += whole.startsWith(read + next) ? next : ` ${next}`;
+  }
+  return Boolean(folder) && normal(read) === whole;
 }
 
 /**
@@ -480,11 +490,26 @@ function shows(lines, folder) {
  * copy of the mod at a time presses them. Returns true when the question is gone, false when it was
  * pressed at and is still there, null when nothing was pressed.
  */
-export async function trustAt(address, folder) {
-  const dir = `${home()}/.herdr/bots-state`, lock = `${dir}/keys-${String(address).replace(/[^\w.-]/g, "_")}.lock`;
-  await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +2 -exec rmdir {} \\; 2>/dev/null; true', "sh", dir, lock]);
-  if ((await exec("mkdir", [lock])).code !== 0) return null; // another copy is at it
-  try { return await pressTrust(address, folder); }
+export const trustAt = (address, folder) => locked(`keys-${address}`, () => pressTrust(address, folder));
+
+/**
+ * Runs `fn` while no other copy of the mod runs one under `name`; null (and nothing run) when one
+ * does. A lock left behind expires. Throws, with `lock` set, when the lock can't be made at all.
+ */
+export async function locked(name, fn) {
+  const dir = `${home()}/.herdr/bots-state`, lock = `${dir}/${String(name).replace(/[^\w.-]/g, "_")}.lock`;
+  await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +3 -exec rmdir {} \\; 2>/dev/null; true', "sh", dir, lock]);
+  const there = async () => (await exec("test", ["-d", lock])).code === 0;
+  let r = await exec("mkdir", [lock]);
+  if (r.code !== 0) {
+    if (await there()) return null;
+    r = await exec("mkdir", [lock]); // whoever had it may have just finished
+    if (r.code !== 0) {
+      if (await there()) return null;
+      throw Object.assign(new Error(`Herdr can't write in ${dir}: ${why(r, "mkdir failed")}`), { lock: true });
+    }
+  }
+  try { return await fn(); }
   finally { await exec("rmdir", [lock]); }
 }
 
@@ -640,11 +665,16 @@ function step(name, input) {
 
 // What a message from the owner's side is: their words, a schedule firing, an answer on an
 // item, a worker reporting, another bot writing.
-function fromOwner(id, raw, at) {
-  // A long message typed into Claude Code arrives as pasted content; one from another terminal, in an <hc> tag.
-  let text = String(raw ?? "").replace(/^\s*<hc[^>]*>([\s\S]*)<\/hc>\s*$/, "$1")
+// `raw`: the message as it was sent, without the time it was stamped with.
+function fromOwner(id, sent, at) {
+  const raw = String(sent ?? "").replace(/^\s*<hc[^>]*>([\s\S]*)<\/hc>\s*$/, "$1")
     .replace(/^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/, "$2").trim()
     .replace(/^\[Herdr time: [^\]]*\]\s*/, "");
+  const item = readOwner(id, raw, at);
+  return item && { ...item, raw };
+}
+function readOwner(id, raw, at) {
+  let text = raw;
   // What rode along (store.js `addRider`) is not the message; its marks become a caption.
   const rode = CONTEXT.exec(text);
   const marks = rode ? [...rode[1].matchAll(/^\[Herdr mark: ([^\]]*)\]$/gm)].map((m) => m[1]) : [];

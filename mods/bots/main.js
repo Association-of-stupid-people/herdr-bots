@@ -218,16 +218,27 @@ export default class Bots extends View {
         if (t.labels?.worker || t.labels?.run || S.statusAt(t) !== "blocked") continue;
         const chat = t.labels?.chat ?? S.HOME;
         try {
-          if ((await S.hcState(t.address)).kind !== "auth" || this.isSending(b, chat)) continue;
-          const items = await S.transcript(b, chat);
-          const answer = (i) => i.kind === "text" && !i.error;
-          const last = [...items].reverse().find((i) => i.kind === "user" || answer(i));
-          await S.stop(b, chat);
-          for (let i = 0; i < 20 && S.term(b, chat); i++) await exec("sleep", ["0.2"]);
-          if (last?.kind === "user" && !last.tag) await this.sendTo(b, last.text, chat, { owner: true });
-          else if (chat === S.HOME && !items.some(answer)) await this.sendTo(b, await this.greeting(b));
+          if ((await S.hcState(t.address))?.kind !== "auth" || this.isSending(b, chat)) continue;
+          await S.locked(`start-${b.slug}-${chat}`, () => this.restart(b, chat, t));
         } catch (e) { this.failed(`Couldn't start ${b.name} again: `, e, cx); }
       }
+    }
+  }
+  // `t`, the terminal judged stuck: it is ended, and the last turn nothing answered goes again, whatever
+  // it was (the owner's words, a worker's report, an item's answer).
+  async restart(b, chat, t) {
+    if (S.term(b, chat)?.address !== t.address) return; // another copy saw to it
+    const items = await S.transcript(b, chat);
+    const answer = (i) => i.kind === "text" && !i.error;
+    const last = [...items].reverse().find((i) => answer(i) || (i.raw != null && !i.raw.startsWith("[Request interrupted")));
+    const text = last?.raw ?? (chat === S.HOME && !items.some(answer) ? await this.greeting(b) : null);
+    await S.signal(t);
+    for (let i = 0; i < 20 && S.term(b, chat)?.address === t.address; i++) await exec("sleep", ["0.2"]);
+    if (text == null) return;
+    try { await this.sendTo(b, text, chat, { owner: last?.kind === "user" }); }
+    catch (e) {
+      if (!e?.unsure) await Mail.hold(b, text, chat); // it goes with the next flush
+      throw e;
     }
   }
   // A new bot's first message: how to begin, and what it was made to do (`kick`, kept until it answers).
@@ -241,7 +252,13 @@ export default class Bots extends View {
     if (S.driverOf(b) === "claude" && Env.envNow()?.signedIn === false) return; // it could only reach the login screen
     const turn = this.take(`kick-${b.slug}`, HANG.act);
     if (!turn) return;
-    try { await this.sendTo(b, await this.greeting(b)); }
+    try {
+      await S.locked(`start-${b.slug}-${S.HOME}`, async () => {
+        // Another copy may have started it: its terminal, or what it wrote down.
+        if (S.term(b) || JSON.parse((await readTextFile(`${b.home}/bot.json`)) ?? "{}").first === false) return;
+        await this.sendTo(b, await this.greeting(b));
+      });
+    }
     catch (e) { this.failed(`Couldn't start ${b.name}: `, e, cx); }
     finally { turn.done(); }
   }
@@ -1000,6 +1017,11 @@ export default class Bots extends View {
               else if (did === false) { this.trustTries[a] = (this.trustTries[a] ?? 0) + 1; this.trustNext[a] = Date.now() + 4000; }
             }
           } catch (e) {
+            if (e?.lock) { // nothing was tried: said once, and looked at again later
+              this.trustNext[a] = Date.now() + 60000;
+              if (!this.lockSaid) { this.lockSaid = true; this.note = e.message; notify({ title: `Couldn't answer ${b.name}'s trust question`, body: e.message, level: "error" }); cx.notify(); }
+              return;
+            }
             this.trustTries[a] = (this.trustTries[a] ?? 0) + 1;
             if (this.trustTries[a] >= 2) this.note = `Couldn't answer ${b.name}'s trust question: ${e?.message ?? e}`;
           }
@@ -1341,14 +1363,19 @@ export default class Bots extends View {
     const text = this.pending.map((p) => p.text).join("\n");
     cx.spawn(async (cx) => {
       try {
-        const t = S.term(b, chat);
-        if (t) { delete this.asks[t.address]; delete this.firstSeen[t.address]; delete this.startingAt[t.address]; }
-        await S.stop(b, chat);
-        for (let i = 0; i < 20 && S.term(b, chat); i++) await exec("sleep", ["0.2"]);
-        if (this.sel !== b.slug || this.chat !== chat) return;
-        this.pending = [];
-        if (text) this.deliver(b, chat, text, cx);
-        else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, await this.greeting(b));
+        await S.locked(`start-${b.slug}-${chat}`, async () => {
+          const t = S.term(b, chat);
+          if ((t?.address ?? null) !== shown) return; // another copy saw to it
+          if (t) {
+            delete this.asks[t.address]; delete this.firstSeen[t.address]; delete this.startingAt[t.address];
+            await S.signal(t);
+            for (let i = 0; i < 20 && S.term(b, chat)?.address === shown; i++) await exec("sleep", ["0.2"]);
+          }
+          if (this.sel !== b.slug || this.chat !== chat) return;
+          this.pending = [];
+          if (text) this.deliver(b, chat, text, cx);
+          else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, await this.greeting(b));
+        });
       } catch (e) { if (text) this.giveBack(`${b.slug}/${chat}`, text); this.failed("Couldn't start it again: ", e, cx); }
       finally { turn.done(); }
       cx.notify();

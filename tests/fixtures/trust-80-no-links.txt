@@ -1,0 +1,14 @@
+
+────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+
+ │ /tmp/claude-1000/s/759529979533/scratchpad/probe.wTsb/wrap/abcdefgh-abcdefgh
+ │ -abcdefgh-abcdefgh-
+
+ Files here can run code without asking.
+ Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel

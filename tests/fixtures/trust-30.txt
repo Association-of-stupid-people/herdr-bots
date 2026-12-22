@@ -1,0 +1,18 @@
+
+──────────────────────────────
+ Trust this folder?
+
+ │ /tmp/claude-1000/s/7595299
+ │ 79533/scratchpad/probe.wTs
+ │ b/wrap/abcdefgh-abcdefgh-a
+ │ bcdefgh-abcdefgh-
+
+ Files here can run code
+ without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to
+ cancel

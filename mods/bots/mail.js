@@ -17,7 +17,7 @@ const queuePath = (b) => `${stateDir(b)}/mail-queue.jsonl`;
 /** The chat of this bot that stopped at a usage limit, if any: { chat, reset } (set by main.js when it sees one). */
 export const limitedAt = (b, chat) => { const l = (shared("bots.limit") ?? {})[b.slug]; return l && l.chat === chat && (l.reset == null || l.reset + 600000 > Date.now()) ? l : null; };
 
-async function hold(b, text, chat) {
+export async function hold(b, text, chat) {
   await exec("mkdir", ["-p", stateDir(b)]);
   const r = await exec("sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "sh", JSON.stringify({ at: Date.now(), chat, text }), queuePath(b)]);
   if (r.code !== 0) throw new Error(`Couldn't keep a message for ${b.name}: ${r.stderr.trim() || "the queue can't be written"}`);

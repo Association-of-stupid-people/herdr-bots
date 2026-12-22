@@ -61,17 +61,20 @@ test("the look guard reads only", () => {
   const hook = fileURLToPath(new URL("../mods/bots/look-hook.sh", import.meta.url));
   const run = (command) => spawnSync("sh", [hook], { input: JSON.stringify({ tool_input: { command } }), env: { PATH: "/nowhere" }, encoding: "utf8" }).status;
   const shell = (command) => spawnSync("/bin/sh", [hook], { input: JSON.stringify({ tool_input: { command } }), env: { PATH: "/nowhere" } }).status;
-  for (const ok of ["git status", "git log -5 --oneline", "git branch -a", "gh pr view 12 --repo a/b", "git diff HEAD@{1}", "git diff -w",
-    "gh pr view 1 -R github.com/a/b", "gh pr view https://github.com/a/b/pull/1", "gh pr list --repo=a/b"]) assert.equal(shell(ok), 0, ok);
+  for (const ok of ["gh pr view 12 --repo a/b", "gh pr view 1 -R github.com/a/b", "gh pr view https://github.com/a/b/pull/1", "gh pr list --repo=a/b",
+    'gh pr list --search "is:open review-requested:@me"', "gh pr diff 3 --exclude '*.js'", "gh issue list --label=bug -L 5 --json number,title",
+    "gh pr list --search 'author:@me (draft) ~1 !x *'", 'gh issue list --search "Nguyễn Văn A"', "gh run view 7 --log-failed", "gh pr list --author=@me"]) assert.equal(shell(ok), 0, ok);
+  // git has no place in a look, in any form.
+  for (const bad of ["git status", "git log -5 --oneline", "git diff HEAD", "git branch -a", "git -C x log", "git ls-files", "git show HEAD~1", "git diff *=/x/run.sh p1 p2"]) assert.equal(shell(bad), 2, bad);
+  // What the shell would expand after the check.
+  for (const bad of ["gh pr list *.com/a/b", "gh pr list -R a/b *", "gh pr view ?", "gh pr view [ab]", "gh pr view a]", "gh pr view ~/x", "gh pr view a~1", "gh pr view (a)", "gh pr view !x",
+    "gh pr view ^x", "gh pr view =ls", "gh pr list {a,b}", "gh pr list --search 'x' *", "gh pr list --search 'x'*", "gh pr list 'x", 'gh pr list "x', `gh pr list "a'" * "'b"`,
+    "gh pr view Nguyễn"]) assert.equal(shell(bad), 2, bad);
   for (const bad of ["gh pr view 1 -R evil.com/o/r # --hostname github.com", "gh pr list -R a/b -R evil.com/a/b", "gh pr list -dR evil.com/a/b",
     "gh pr view https://evil.com/o/r/pull/1", "gh pr view 1 -cw", "gh pr view https://github.com.evil.com/o/r/pull/1", "gh pr list --repo a/b --repo=evil.com/a/b",
-    "gh pr list -R", "gh pr list -Revil.com/a/b",
-    // JSON escapes that stand for a space or a letter, and ways to read any file on disk.
-    "git diff --no-index\t--output=/tmp/x a b", "git diff\r--output=x", "git diff\f--stat", "git diff\u0009--output=x", "git log \u002d-output=x",
-    "git diff --no-index a b", "git diff --no-ind a b", "git diff /etc/passwd /dev/null", "git diff ~/.ssh/id_rsa x", "git diff ../../x y", "git diff a/../../x y",
-    "git diff .?/x .*/y", "git diff C:/Users/x/secret a"]) assert.equal(shell(bad), 2, bad);
-  for (const ok of ["git diff HEAD..main", "git log main...HEAD --oneline", "git show HEAD~1", "git log --author='Nguyễn Văn A'", "git diff -- src/a.js", "git log -- '*.js'"]) assert.equal(shell(ok), 0, ok);
-  for (const bad of ["git branch new", "git branch -fD x", "git diff '--output=/tmp/x'", 'git log "--outpu=x"', "git diff --ext-di", "gh pr view -w", "git log {--output=x,-p}", "git log; rm x", 'gh pr view "-R" evil.com/a/b']) assert.equal(shell(bad), 2, bad);
+    "gh pr list -R", "gh pr list -Revil.com/a/b", "gh pr view -w", "gh pr view --web=true", "gh pr view -w=true", "gh pr checks 1 --watch", "gh pr checks 1 --watch=true",
+    "gh pr checks 1 -i 5", "gh pr checks 1 --interval=5", "gh pr checks 1 --fail-fast", "gh pr diff 1 --allow-escape-sequences", "gh pr merge 1", "gh alias list",
+    "gh pr view 1\t--web", "gh pr view\r-w", "gh pr view \u002dw", "gh pr list; rm x", 'gh pr view "-R" evil.com/a/b']) assert.equal(shell(bad), 2, bad);
 });
 
 test("the guard's hook command survives a quote in the path and refuses when it can't run", async () => {
@@ -79,8 +82,8 @@ test("the guard's hook command survives a quote in the path and refuses when it 
   await makeBot("scout");
   const S = await mod("bots/store.js"), W = await mod("bots/work.js");
   const [b] = await S.listBots();
-  let settings;
-  fake.commands[join(fake.bin, "claude")] = (args) => { settings = JSON.parse(args[args.indexOf("--settings") + 1]); return { code: 0, stdout: "[]", stderr: "" }; };
+  let settings, allowed;
+  fake.commands[join(fake.bin, "claude")] = (args) => { allowed = args; settings = JSON.parse(args[args.indexOf("--settings") + 1]); return { code: 0, stdout: "[]", stderr: "" }; };
   fake.appHome = join(fake.temp, "it's here");
   await W.lookAround(b);
   const { command } = settings.hooks.PreToolUse[0].hooks[0];
@@ -88,5 +91,6 @@ test("the guard's hook command survives a quote in the path and refuses when it 
   const status = (input) => spawnSync("sh", ["-c", command], { input }).status;
   assert.equal(status("{}"), 2); // no script there: refused, not waved through
   cpSync(new URL("../mods/", import.meta.url), join(fake.appHome, "mods"), { recursive: true });
-  assert.equal(status(JSON.stringify({ tool_input: { command: "git status" } })), 0);
+  assert.equal(status(JSON.stringify({ tool_input: { command: "gh pr list" } })), 0);
+  assert.ok(!allowed.some((a) => a.startsWith("Bash(git")), String(allowed));
 });

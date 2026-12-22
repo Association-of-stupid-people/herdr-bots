@@ -113,7 +113,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 
 - A bot with **Full access** edits files and runs commands without asking. Give it only to bots you trust, with folders you are happy for them to change. The permission levels are in each bot's Settings.
 - Bots never get your secrets from this mod. Do not put API keys in `SOUL.md`, `MEMORY.md` or `tools.json`: those are plain files. The memory guard refuses lines that look like secrets, but it is a guard, not a vault.
-- *Look around* runs read-only (a hook allows only a few `gh` and `git` read commands).
+- *Look around* runs read-only (a hook allows only a few `gh` read commands).
 
 ## Troubleshooting
 

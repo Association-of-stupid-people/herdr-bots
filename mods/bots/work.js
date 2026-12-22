@@ -451,8 +451,8 @@ export async function lookAround(b) {
   await saveSuggestions(b, state);
   const recent = (which, days) => state.list.filter((s) => s.state === which && s.at > Date.now() - days * 86400000).map((s) => `- ${s.title}`);
   const section = (heading, list) => (list.length ? ["", heading, ...list] : []);
-  const git = isAbsolute(await resolve("git")), gh = isAbsolute(await resolve("gh"));
-  const commands = [gh ? "`gh pr view|list|checks|diff`, `gh issue|run view|list`" : "", git ? "`git log|show|diff|status|rev-parse|ls-files`" : ""].filter(Boolean).join(", ");
+  const gh = isAbsolute(await resolve("gh")); // git has no place here: its home is no repository
+  const commands = gh ? "`gh pr view|list|checks|diff`, `gh issue|run view|list`" : "";
   const prompt = [
     `Look around: find what is waiting on your owner and suggest up to ${SUGGEST.perRun} next steps for their Suggestions list.`,
     "",
@@ -472,8 +472,7 @@ export async function lookAround(b) {
     "- link: the thread, issue or pull request it is about, or \"\".",
     "Suggest only things with a concrete next step; if nothing is worth it, reply [].",
   ].join("\n");
-  const allow = ["Read", "Glob", "Grep", ...(gh ? ["Bash(gh pr view:*)", "Bash(gh pr list:*)", "Bash(gh pr checks:*)", "Bash(gh pr diff:*)", "Bash(gh issue view:*)", "Bash(gh issue list:*)", "Bash(gh run view:*)", "Bash(gh run list:*)"] : []),
-    ...(git ? ["Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git branch:*)", "Bash(git rev-parse:*)", "Bash(git ls-files:*)"] : [])];
+  const allow = ["Read", "Glob", "Grep", ...(gh ? ["Bash(gh pr view:*)", "Bash(gh pr list:*)", "Bash(gh pr checks:*)", "Bash(gh pr diff:*)", "Bash(gh issue view:*)", "Bash(gh issue list:*)", "Bash(gh run view:*)", "Bash(gh run list:*)"] : [])];
   const guardHook = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: await guardCommand() }] }] } };
   let found;
   try { found = jsonArray(await runOnce(b, prompt, { allow, settings: guardHook, cwd: b.home })); }

@@ -99,7 +99,8 @@ function windowsStub(command_) {
   const exe = (n) => `${fake.bin.replaceAll("\\", "/")}/${n}.exe`;
   if (command_ === "where.exe") return (args) => (names.includes(args[0]) ? ok(`${exe(args[0])}\r\n`) : undefinedProgram(args[0]));
   const hit = names.find((n) => command_.replaceAll("\\", "/") === exe(n));
-  return hit && ((args, options) => fake.commands[hit]?.(args, options) ?? ok());
+  // hc is found by running --version: it answers that whatever the test's fake hc does otherwise.
+  return hit && ((args, options) => (hit === "hc" && args[0] === "--version" ? ok("hc 1.0.0") : fake.commands[hit]?.(args, options) ?? ok()));
 }
 const undefinedProgram = (name) => ({ code: 1, stdout: "", stderr: `not found: ${name}` });
 

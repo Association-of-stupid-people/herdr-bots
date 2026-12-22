@@ -232,3 +232,30 @@ test("the sidebar's success counts no failed try, and one copy at a time presses
   assert.equal(await S.trustAt("t2", bot.home), true);
   assert.ok(!existsSync(lock));
 });
+
+// Real screens (2.1.355) with a 95-character path, at these widths; "no-links": a terminal without hyperlinks.
+const WRAPPED = "/tmp/claude-1000/s/759529979533/scratchpad/probe.wTsb/wrap/abcdefgh-abcdefgh-abcdefgh-abcdefgh-";
+for (const name of ["80", "80-no-links", "40", "30", "200-no-links"]) {
+  test(`the real question is read and its folder matched: trust-${name}`, async () => {
+    reset();
+    const S = await mod("bots/store.js");
+    const real = readFileSync(new URL(`./fixtures/trust-${name}.txt`, import.meta.url), "utf8");
+    assert.ok(S.trustPrompt(real), name);
+    claude({ t1: { text: real } });
+    assert.equal(await S.trustAt("t1", `${WRAPPED}x`), null);
+    assert.deepEqual(keys, []);
+    assert.equal(await S.trustAt("t1", WRAPPED), false); // pressed: this fake screen does not move
+    assert.equal(keys[0], "t1 down");
+  });
+}
+
+test("an hc that can't say answers nothing", async () => {
+  const { v, cx, bot, S } = await sidebar();
+  claude({ t1: screen(bot.home) });
+  const hc = fake.commands.hc;
+  fake.commands.hc = (args) => (args[0] === "get" ? { code: 1, stdout: "", stderr: "no" } : hc(args));
+  fake.terminals = [term("t1", bot.home, { bot: "scout", chat: "home" })];
+  assert.equal(await S.mayAskTrust("t1"), false);
+  await round(v, cx);
+  assert.deepEqual(keys, []);
+});
