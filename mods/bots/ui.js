@@ -17,7 +17,7 @@ export const TILES = [["Sky", "#b3dbf4"], ["White", "#ffffff"], ["Lavender", "#c
 export const OUTFITS = [["", "No outfit"], ["tie", "Tie"], ["detective", "Detective"], ["hard-hat", "Hard hat"], ["reviewer", "Reviewer"], ["night-shift", "Night shift"],
   ["artist", "Artist"], ["scientist", "Scientist"], ["party", "Party"], ["security", "Security"]];
 
-export const clip = (s, n) => { s = String(s ?? "").replace(/[#*`>_]/g, "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
+export const clip = (s, n) => { s = String(s ?? "").replace(/[#*`>_]/g, "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1).replace(/[\ud800-\udbff]$/, "") + "…" : s; }; // not through an emoji
 export const labelOf = (list, key) => (list.find(([k]) => k === (key ?? "")) ?? [key, key || list[0][1]])[1];
 export const hash = (text) => { let h = 0; for (const c of text) h = (h * 31 + c.charCodeAt(0)) % 9973; return h; };
 export const span = (ms) => { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; };

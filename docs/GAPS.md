@@ -3,7 +3,19 @@
 Written 2026-11-24, after rebuilding the mod against three audits of Orca's source
 (stablyai/orca: `src/renderer/src/components/bots`, `src/shared/bots`, `src/main/bots`).
 
+## Brought over in 0.3.0 (Orca up to 2026-12-22)
+
+Bot folders, Home's item search, *Cancel* on an item row, handing an item on, several questions
+with Skip and one Send, *Delivered* on an answer, rings on folded faces, the usage-limit mark, the
+memory upkeep time, closing quiet chats, rechecking a bare wait, and the guard on closing an item.
+
 ## Not built
+
+- **Folders:** an icon or color of your own, picking several bots at once, and dragging while
+  sorted by anything but *Manual* (the menus work in every sort). The rail (narrow sidebar) lists
+  bots without their folders.
+- ***Delivered*** shows only for an answer handed over at once; one that waited in the queue and
+  went later carries no mark.
 
 - **@bot from an ordinary agent chat, and a Bots section in the command palette.** A mod can't add
   to a terminal's input or to Herdr's palette.

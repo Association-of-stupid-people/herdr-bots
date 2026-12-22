@@ -30,6 +30,7 @@ import { trustFor } from "./trust.js";
 import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog } from "./nav.js";
 import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
 import * as G from "./groups.js";
+import * as F from "./folders.js";
 import { DIALOGS, initDialog, renderDialog, snoozePresets, whenLabel } from "./dialogs.js";
 import { importPackage, chooseZip, clipboardImage } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
@@ -68,6 +69,7 @@ export default class Bots extends View {
     this.workersBy = {}; // slug -> its workers
     this.purpose = {}; // slug -> what it is for
     this.note = null;
+    this.folders = []; // the sidebar's bot folders (folders.js)
     this.problems = []; // bot folders that couldn't be read: [{ slug, error }]
     this.setup = {}; // the setup card: { busy, errors, copied }
     if (DIALOGS.includes(this.role)) {
@@ -368,6 +370,10 @@ export default class Bots extends View {
         }
       }
       try { this.groups = await G.listGroups(); } catch (e) { failed ??= `Couldn't read your groups: ${e?.message ?? e}`; }
+      if (this.role === "sidebar") {
+        try { this.folders = await F.readFolders(); setShared("bots.folderlist", this.folders); }
+        catch (e) { failed ??= e.message; } // the ones read before stay
+      }
     } catch (e) { failed = `Couldn't read your bots: ${e?.message ?? e}`; }
     // What a read said goes once a read works.
     if (failed) this.note = this.readNote = failed;
@@ -581,8 +587,8 @@ export default class Bots extends View {
   // The bot's picture with its mark, and its second line (side.js).
   avatar(b, t, size, ring) { return face(this, b, t, size, ring); }
   line(b, t) {
-    const [text, strong] = lineOf(this, b);
-    return div().truncate().text_color(strong ? t.foreground : b.paused ? t.dim : t.muted).child(text);
+    const [text, strong, color] = lineOf(this, b);
+    return div().truncate().text_color(color ?? (strong ? t.foreground : b.paused ? t.dim : t.muted)).child(text);
   }
 
   // ---- the sidebar section: its state and what its controls do (drawn in side.js) ----
@@ -614,6 +620,25 @@ export default class Bots extends View {
         else if (c === "importapp") importDialog();
         else if (c === "importzip" || c === "importfolder") this.importBot(c === "importzip", cx);
         else if (c === "newgroup") groupDialog();
+        else if (c === "newfolder") this.newFolder(null, cx);
+        else if (verb === "tofolder" && b) this.folderPickMenu(b.slug);
+        else if (verb === "gtofolder" && g) this.folderPickMenu(`g:${g.id}`);
+        else if (verb === "fto" || verb === "fout" || verb === "fnew") {
+          // "<folder>~<entry>", or the entry alone; a group is "g.<id>" (no bot's slug has a dot).
+          const [first, second] = arg.split("~"), key = (second ?? first).replace(/^g\./, "g:");
+          if (verb === "fnew") this.newFolder(key, cx);
+          else this.moveTo(key, verb === "fto" ? first : null, cx);
+        }
+        else if (verb === "frename") this.renameFolder(arg, cx);
+        else if (verb === "fup" || verb === "fdown") this.move(F.folderKey(arg), verb === "fup" ? -1 : 1, cx);
+        else if (verb === "fadd") this.folderAddMenu(arg);
+        else if (verb === "fdelete") {
+          const f = this.folderList().find((x) => x.id === arg);
+          if (f) {
+            this.confirmFor = F.folderKey(f.id);
+            openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title: `Delete ${f.name}?`, detail: "Its bots and groups go back to the list. Nothing else is deleted.", command: { name: "bots.deleteyes", args: {} } } });
+          }
+        }
         else if (verb === "sort") setShared("bots.sort", arg);
         else if (c === "hidepaused") setShared("bots.hidePaused", !shared("bots.hidePaused"));
         else if (c === "hidesleeping") setShared("bots.hideSleeping", !shared("bots.hideSleeping"));
@@ -628,7 +653,7 @@ export default class Bots extends View {
         else if (verb === "pause" && b) this.act(cx, () => S.saveMeta(b, { paused: !b.paused }));
         else if (verb === "copy" && b) copyWorked(b.home);
         else if ((verb === "read" || verb === "unread") && b) setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [b.slug]: verb === "read" ? Date.now() : 0 });
-        else if ((verb === "up" || verb === "down") && b) this.move(b.slug, verb === "up" ? -1 : 1);
+        else if ((verb === "up" || verb === "down") && b) this.move(b.slug, verb === "up" ? -1 : 1, cx);
         else if (verb === "chatopen" && b) openPanel({ slug: b.slug, chat }, b.name);
         else if (verb === "chatdel" && b && chat !== S.HOME) this.act(cx, () => S.removeChat(b, chat));
         else if (verb === "grename" && g) this.startRename(`g:${g.id}`, g.name);
@@ -646,8 +671,9 @@ export default class Bots extends View {
           const key = this.confirmFor;
           this.confirmFor = null;
           const gone = this.bots.find((x) => x.slug === key), group = (this.groups ?? []).find((x) => `g:${x.id}` === key);
-          if (gone) this.act(cx, async () => { await G.botLeft(gone, this.bots); await S.removeBot(gone); if (shared("bots.shown") === gone.slug) { setShared("bots.shown", null); if (viewOpen()) closeView(); } });
-          else if (group) this.act(cx, async () => { await G.removeGroup(group, this.bots); if (shared("bots.room") === group.id) { setShared("bots.room", null); if (viewOpen()) closeView(); } });
+          if (key.startsWith("folder:")) this.editFolders(cx, (list) => list.filter((f) => F.folderKey(f.id) !== key));
+          else if (gone) this.act(cx, async () => { await G.botLeft(gone, this.bots); await S.removeBot(gone); await this.unfile(gone.slug); if (shared("bots.shown") === gone.slug) { setShared("bots.shown", null); if (viewOpen()) closeView(); } });
+          else if (group) this.act(cx, async () => { await G.removeGroup(group, this.bots); await this.unfile(key); if (shared("bots.room") === group.id) { setShared("bots.room", null); if (viewOpen()) closeView(); } });
         }
         } catch (e) { this.failed("That didn't work: ", e, cx); } // the next command is still heard
         cx.notify();
@@ -692,9 +718,9 @@ export default class Bots extends View {
   }
 
   // Bots and groups as the owner arranged or sorted them, without the ones a filter leaves out.
-  entries(snap = snapshot(this)) {
+  entries(snap = snapshot(this), all = false) {
     const last = snap.get("bots.last") ?? {}, order = snap.get("bots.order") ?? [], sort = snap.get("bots.sort") ?? "manual";
-    const hidePaused = snap.get("bots.hidePaused");
+    const hidePaused = !all && snap.get("bots.hidePaused");
     const list = [
       ...this.bots.filter((b) => !(hidePaused && b.paused)).map((b) => ({ kind: "bot", key: b.slug, b, name: String(b.name), at: Math.max(last[b.slug]?.at ?? 0, Date.parse(b.created ?? "") || 0) })),
       ...(this.groups ?? []).map((g) => ({ kind: "group", key: `g:${g.id}`, g, name: String(g.name), at: Math.max(g.latest?.at ?? 0, g.created ?? 0) })),
@@ -761,6 +787,7 @@ export default class Bots extends View {
     const key = this.renaming, name = this.renameInput.value().trim().slice(0, 64);
     if (!key) return;
     this.renaming = null;
+    if (key.startsWith("folder:")) { this.nameFolder(key.slice(7), name.slice(0, F.NAME_MAX), cx); cx.notify(); return; }
     const b = this.bots.find((x) => x.slug === key), g = (this.groups ?? []).find((x) => `g:${x.id}` === key);
     if (!name) { cx.notify(); return; }
     if (b && name !== b.name) {
@@ -772,11 +799,95 @@ export default class Bots extends View {
 
   cancelRename(cx) { this.renaming = null; cx.notify(); }
 
+  // ---- bot folders (folders.js): the list as drawn, and moving what is in it ----
+
+  folderList(snap) { return (snap ? snap.get : shared)("bots.folderlist") ?? this.folders ?? []; }
+  // Folders, then what is in none, each folder with its members. `all`: the paused hidden ones too.
+  tree(snap = snapshot(this), all = false) {
+    return F.arrange(this.entries(snap, all), this.folderList(snap), (snap.get("bots.sort") ?? "manual") === "manual", snap.get("bots.order") ?? []);
+  }
+  rows(snap = snapshot(this)) { return F.visible(this.tree(snap)); }
+  rowHeight(e, snap = snapshot(this)) {
+    if (e.kind === "folder") return ROW + (!e.folder.folded && !e.members.length ? SUB : 0);
+    let nest = 0;
+    if (e.kind === "bot") { try { nest = nestedCount(this, e.b, snap); } catch {} } // its row says what is wrong
+    return ROW + nest * SUB;
+  }
+
+  // Shown at once, then written: `change(list)` returns the new list, and is applied again to the file as it is by then.
+  editFolders(cx, change) {
+    this.folders = change(this.folderList()); setShared("bots.folderlist", this.folders);
+    this.fit(cx); cx?.notify();
+    cx.spawn(async (cx) => {
+      try { this.folders = await F.changeFolders(change); }
+      catch (e) {
+        this.failed("Couldn't save your folders: ", e, cx);
+        try { this.folders = await F.readFolders(); } catch {} // said above; what was read before stays
+      }
+      setShared("bots.folderlist", this.folders); this.fit(cx); cx.notify();
+    });
+  }
+  // A deleted bot or group leaves its folder, so one made later under the same name doesn't turn up there.
+  async unfile(key) {
+    try {
+      if (!(await F.readFolders()).some((f) => f.keys.includes(key))) return;
+      this.folders = await F.changeFolders((list) => F.fileInto(list, key, null)); setShared("bots.folderlist", this.folders);
+    } catch (e) { this.note = e.message; }
+  }
+  freeName(base, but) {
+    const taken = new Set(this.folderList().filter((f) => f.id !== but).map((f) => f.name.toLowerCase()));
+    let name = base;
+    for (let i = 2; taken.has(name.toLowerCase()); i++) name = `${base} ${i}`;
+    return name;
+  }
+  // A new folder goes on top, takes `key` along if it was made for one, and asks for its name in place.
+  newFolder(key, cx) {
+    const id = F.newId(), name = this.freeName("New folder");
+    this.editFolders(cx, (list) => (list.some((f) => f.id === id) ? list : [{ id, name, folded: false, keys: [] }, ...(key ? F.fileInto(list, key, null) : list)])
+      .map((f) => (f.id === id && key ? { ...f, keys: [key] } : f)));
+    this.renameFolder(id, cx);
+  }
+  renameFolder(id, cx) {
+    const f = this.folderList().find((x) => x.id === id);
+    if (!f) return;
+    this.startRename(F.folderKey(id), f.name);
+    cx?.timer.after(60, (cx) => { if (this.renaming === F.folderKey(id)) this.renameInput.focus(); cx.notify(); }); // its row may only now be drawn
+  }
+  nameFolder(id, name, cx) {
+    const f = this.folderList().find((x) => x.id === id);
+    if (!f || !name || name === f.name) return;
+    if (this.freeName(name, id) !== name) { notify({ title: "Another folder already has that name.", level: "warning" }); return; }
+    this.editFolders(cx, (list) => list.map((x) => (x.id === id ? { ...x, name } : x)));
+  }
+  foldFolder(id, folded, cx) { this.editFolders(cx, (list) => list.map((f) => (f.id === id ? { ...f, folded } : f))); }
+
+  // Puts a row somewhere else in the tree (folders.js moveEntry's `to`). `place`: the owner chose where it
+  // stands, so what is shown becomes the manual order. Only filing it elsewhere leaves another sort alone.
+  relocate(key, to, cx, place = true) {
+    const moved = F.moveEntry(this.tree(snapshot(this), true), this.folderList(), key, to);
+    if (!moved) return;
+    if (place || (shared("bots.sort") ?? "manual") === "manual") { setShared("bots.order", moved.order); setShared("bots.sort", "manual"); }
+    if (moved.refiled) this.editFolders(cx, (list) => F.fileInto(list, key, to.folder ?? null));
+    else cx?.notify();
+  }
+  moveTo(key, folder, cx) {
+    if (folder && !this.folderList().some((f) => f.id === folder)) return; // deleted meanwhile
+    this.relocate(key, { folder }, cx, false);
+    if (folder && this.folderList().find((f) => f.id === folder)?.folded) this.foldFolder(folder, false, cx);
+  }
+  // One step up or down among its neighbours: the folder's members, or the folders and loose rows.
+  move(key, by, cx) {
+    const tree = this.tree(), folder = tree.find((r) => r.members?.some((m) => m.key === key));
+    const siblings = folder ? folder.members : tree;
+    const at = siblings.findIndex((x) => x.key === key), next = siblings[at + by];
+    if (at >= 0 && next) this.relocate(key, { folder: folder?.folder.id ?? null, relativeTo: next.key, after: by > 0 }, cx);
+  }
+
   // Dragging a row to another place: in the manual order only, and not while searching.
   dragDown(key, e) {
     if ((shared("bots.sort") ?? "manual") !== "manual" || (this.searching && this.query.value().trim()) || this.renaming || !e?.position) return;
-    const index = this.entries().findIndex((x) => x.key === key);
-    if (index >= 0) this.drag = { key, index, y0: e.position.y, active: false, target: index, at: Date.now() };
+    const index = this.rows().findIndex((x) => x.key === key);
+    if (index >= 0) this.drag = { key, index, y0: e.position.y, active: false, drop: null, at: Date.now() };
   }
   dragMove(e, cx) {
     const d = this.drag;
@@ -785,18 +896,18 @@ export default class Bots extends View {
     if (d.leftAt) { if (e.pressed_button !== "left") return this.dragCancel(cx); d.leftAt = null; }
     const dy = e.position.y - d.y0;
     if (!d.active && Math.abs(dy) < 5) return;
-    const list = this.entries(), heights = list.map((x) => ROW + (x.kind === "bot" ? nestedCount(this, x.b) * SUB : 0));
-    let target = d.index, acc = 0;
-    if (dy > 0) for (let j = d.index + 1; j < list.length; j++) { if (dy > acc + heights[j] / 2) target = j + 1; else break; acc += heights[j]; }
-    else for (let j = d.index - 1; j >= 0; j--) { if (-dy > acc + heights[j] / 2) target = j; else break; acc += heights[j]; }
-    if (!d.active || target !== d.target) { d.active = true; d.target = target; cx.notify(); }
+    const snap = snapshot(this), list = this.rows(snap), heights = list.map((x) => this.rowHeight(x, snap));
+    // Taken by its middle, as it was pressed.
+    const y = heights.slice(0, d.index).reduce((n, h) => n + h, 0) + ROW / 2 + dy;
+    const drop = F.dropAt(list, heights, d.key, y);
+    if (!d.active || JSON.stringify(drop) !== JSON.stringify(d.drop)) { d.active = true; d.drop = drop; cx.notify(); }
   }
   dragUp(cx) {
     const d = this.drag;
     this.drag = null;
     if (!d?.active) return;
     this.dragged = Date.now();
-    if (d.target !== d.index && d.target !== d.index + 1) this.place(d.key, d.target > d.index ? d.target - 1 : d.target);
+    if (d.drop) { if (d.drop.into) this.moveTo(d.key, d.drop.into, cx); else this.relocate(d.key, d.drop, cx); }
     cx.notify();
   }
   dragCancel(cx) { if (this.drag) { this.drag = null; cx.notify(); } }
@@ -807,15 +918,25 @@ export default class Bots extends View {
     if (!inside) { if (d.active) d.leftAt = Date.now(); else this.dragCancel(cx); }
   }
 
-  // Puts one row at a place in the manual order (the first move writes an order for every row).
-  place(key, to) {
-    const keys = this.entries().map((x) => x.key).filter((k) => k !== key);
-    keys.splice(Math.max(0, Math.min(keys.length, to)), 0, key);
-    setShared("bots.order", keys); setShared("bots.sort", "manual");
+  folderMenu(f) {
+    const tree = this.tree(), at = tree.findIndex((r) => r.key === F.folderKey(f.id));
+    menu([["Add bots or groups…", `fadd-${f.id}`], ["Rename folder", `frename-${f.id}`], ["Move up", at > 0 ? `fup-${f.id}` : null],
+      ["Move down", at >= 0 && at < tree.length - 1 ? `fdown-${f.id}` : null], ["Delete folder…", `fdelete-${f.id}`, true]]);
   }
-  move(key, by) {
-    const at = this.entries().findIndex((x) => x.key === key);
-    if (at >= 0) this.place(key, at + by);
+  // Where a bot or group can go.
+  folderPickMenu(key) {
+    const list = this.folderList(), now = list.find((f) => f.keys.includes(key)), arg = key.replace(/^g:/, "g.");
+    menu([["New folder", `fnew-${arg}`], ...(now ? [["No folder", `fout-${arg}`]] : []),
+      ...list.slice(0, 16).map((f) => [`${f === now ? "✓ " : "   "}${f.name}`, f === now ? null : `fto-${f.id}~${arg}`])]);
+  }
+  // What can be put into a folder: the ones not in it, a screenful at a time.
+  folderAddMenu(id) {
+    const f = this.folderList().find((x) => x.id === id);
+    if (!f) return;
+    const rest = this.entries(snapshot(this), true).filter((e) => !f.keys.includes(e.key)).sort((a, b) => a.name.localeCompare(b.name));
+    menu([[rest.length ? `Add to ${f.name}` : "Everything is in this folder", null],
+      ...rest.slice(0, 16).map((e) => [e.name, `fto-${f.id}~${e.key.replace(/^g:/, "g.")}`]),
+      ...(rest.length > 16 ? [["More: use a bot's own “Move to folder”", null]] : [])]);
   }
 
   optionsMenu() {
@@ -827,20 +948,20 @@ export default class Bots extends View {
       [`${on(shared("bots.hideSleeping"))}Hide sleeping workers`, "hidesleeping", false, "Hide a bot's workers that have nothing running."]]);
   }
   addMenu() {
-    menu([["New bot", "new"], ["New group", this.bots.length >= 2 ? "newgroup" : null], ["Browse templates", "templates"], ["Import a bot…", "import"]]);
+    menu([["New bot", "new"], ["New group", this.bots.length >= 2 ? "newgroup" : null], ["New folder", "newfolder"], ["Browse templates", "templates"], ["Import a bot…", "import"]]);
   }
   botMenu(b) {
     const unread = this.unread(b);
     menu([["Rename", `rename-${b.slug}`], ["Bot settings…", `settings-${b.slug}`], [b.paused ? "Resume bot" : "Pause bot", `pause-${b.slug}`],
       ["Hand a space to it…", `hand-${b.slug}`], ["Copy path", `copy-${b.slug}`], [unread ? "Mark read" : "Mark unread", `${unread ? "read" : "unread"}-${b.slug}`],
-      ["Move up", `up-${b.slug}`], ["Move down", `down-${b.slug}`], ["Delete bot…", `delete-${b.slug}`, true]]);
+      ["Move to folder…", `tofolder-${b.slug}`], ["Move up", `up-${b.slug}`], ["Move down", `down-${b.slug}`], ["Delete bot…", `delete-${b.slug}`, true]]);
   }
   chatMenu(b, c) {
     menu([["Open", `chatopen-${b.slug}~${c.id}`], ...(c.id === S.HOME ? [] : [["Delete chat", `chatdel-${b.slug}~${c.id}`, true]])]);
   }
   groupMenu(g) {
     const unread = (g.latest?.at ?? 0) > ((shared("bots.seen") ?? {})[`g:${g.id}`] ?? 0);
-    menu([["Rename", `grename-${g.id}`], ["Manage members…", `gmembers-${g.id}`], [unread ? "Mark read" : "Mark unread", `${unread ? "gread" : "gunread"}-${g.id}`], ["Delete group…", `gdelete-${g.id}`, true]]);
+    menu([["Rename", `grename-${g.id}`], ["Manage members…", `gmembers-${g.id}`], ["Move to folder…", `gtofolder-${g.id}`], [unread ? "Mark read" : "Mark unread", `${unread ? "gread" : "gunread"}-${g.id}`], ["Delete group…", `gdelete-${g.id}`, true]]);
   }
 
   unread(b, snap) {
@@ -889,7 +1010,15 @@ export default class Bots extends View {
     this.item = null; // the open item's number
     this.picked = new Set(); // the numbers of the items picked on Home
     this.more = {}; this.held = {}; this.multi = {}; this.seenWas = {}; // more rows per section; answers not sent yet; what was seen before this visit
-    this.memTab = "knows"; this.pic = {}; this.room = null; this.roomItems = []; this.roomTurns = [];
+    // Search in Home's items: open or not, what is typed, which match the keys are on.
+    this.searchingItems = false; this.itemAt = 0; this.matches = [];
+    this.itemQuery = InputState.new({ placeholder: "Search items…", value: "" });
+    this.itemQuery.on("change", (_e, cx) => { this.itemAt = 0; cx.notify(); });
+    this.itemQuery.on("submit", (_e, cx) => { const n = this.matches[this.itemAt]; if (n != null) this.openTheItem(n, cx); });
+    this.sTidyAt = InputState.new({ placeholder: "HH:MM", value: "" });
+    this.sTidyAt.on("change", (_e, cx) => cx.notify());
+    this.sTidyAt.on("submit", (_e, cx) => this.saveTidyAt(cx));
+    this.skipped = {}; this.memTab = "knows"; this.pic = {}; this.room = null; this.roomItems = []; this.roomTurns = [];
     this.runs = []; this.results = []; this.history = []; this.topics = []; this.offers = []; this.tools = []; this.skills = [];
     this.turns = {}; // turn id -> its steps are shown
     this.autos = []; this.workers = []; this.sugg = { looked: null, list: [] }; this.tidy = null;
@@ -915,7 +1044,7 @@ export default class Bots extends View {
     this.msg.on("submit", (e, cx) => { if (!e?.shift) this.sendMsg(cx); });
     this.msg.on("change", (_e, cx) => cx.notify());
     this.reply = TextareaState.new({ placeholder: "Reply, or add a comment…", value: "" });
-    this.reply.set_auto_grow(1, 6);
+    this.reply.set_auto_grow(1, 12);
     this.reply.on("submit", (e, cx) => { if (!e?.shift) this.answer(this.reply.value().trim(), cx); });
     this.reply.on("change", (_e, cx) => cx.notify());
     this.roomMsg = TextareaState.new({ placeholder: "Message the group, @ to mention a bot", value: "" });
@@ -970,6 +1099,9 @@ export default class Bots extends View {
         else if (c.startsWith("snz-") && picked.length) { const at = snoozePresets(new Date(), true).find((x) => x.key === c.slice(4))?.at; if (at) { this.clearPicks(); this.act(cx, () => S.snoozeItem(mb, picked, at)); } }
         else if (c === "snzpick" && picked.length) { const id = `a${Date.now()}`; this.asked = { id, then: (at, cx) => { this.clearPicks(); this.act(cx, () => S.snoozeItem(mb, picked, at)); } }; snoozeDialog(id, picked.length === 1 ? picked[0].title : `${picked.length} items`); }
         else if (c === "unsnooze" && picked.length) { this.clearPicks(); this.act(cx, () => S.snoozeItem(mb, picked.filter((i) => i.snoozed), null)); }
+        else if (c === "reassign" && picked.length === 1) this.reassignMenu(mb, picked[0]);
+        else if (c === "giveme" && picked.length === 1) this.reassign(mb, picked[0], "owner", cx);
+        else if (c.startsWith("giveto-") && picked.length === 1) this.reassign(mb, picked[0], this.bots.find((x) => x.slug === c.slice(7)), cx);
         // Its group's reply mode, from the Replies menu.
         if (c.startsWith("reply-") && this.group) { const key = c.slice(6); this.act(cx, () => G.setReply(this.group, key === "all" ? { kind: "all" } : key === "mentions" ? { kind: "mentions" } : { kind: "bot", bot: key })); }
         // Where no sidebar section is shown, the header menu's commands come here.
@@ -1283,7 +1415,7 @@ export default class Bots extends View {
     this.room = null; this.group = null;
     if (shared("bots.room")) setShared("bots.room", null);
     // Items changed since the owner last looked at this bot's Home are marked for this visit.
-    if (!same) { const seen = shared("bots.itemsSeen") ?? {}; this.seenWas[slug] = seen[slug] ?? Date.now(); setShared("bots.itemsSeen", { ...seen, [slug]: Date.now() }); this.picked = new Set(); this.more = {}; }
+    if (!same) { const seen = shared("bots.itemsSeen") ?? {}; this.seenWas[slug] = seen[slug] ?? Date.now(); setShared("bots.itemsSeen", { ...seen, [slug]: Date.now() }); this.picked = new Set(); this.more = {}; this.searchingItems = false; this.itemQuery.set_value(""); }
     if (extra.item != null) { this.item = extra.item; this.side = "home"; }
     if (extra.memory) this.memTab = extra.memory;
     const next = chat ?? (same ? this.chat : this.lastChat[slug] ?? S.HOME);
@@ -1300,7 +1432,7 @@ export default class Bots extends View {
       if (!this.bot) { try { this.bots = await S.listBots(); } catch (e) { this.failed("Couldn't read your bots: ", e, cx); } } // one made a moment ago
       const b = this.bot;
       if (!b) return;
-      this.sName.set_value(b.name); this.sFocus.set_value(b.look?.focus ?? "");
+      this.settingsFields(b);
       await this.reloadPanel(cx);
       await this.greet(b, cx);
       this.loadChat(cx);
@@ -1345,7 +1477,7 @@ export default class Bots extends View {
     this.keepReply();
     this.side = side; this.item = null; this.note = null; this.said = null;
     const b = this.bot;
-    if (side === "settings" && b) { this.sName.set_value(b.name); this.sFocus.set_value(b.look?.focus ?? ""); }
+    if (side === "settings" && b) this.settingsFields(b);
     cx.spawn(async (cx) => { await this.show(false); cx.notify(); });
     cx.notify();
   }
@@ -1458,8 +1590,9 @@ export default class Bots extends View {
     });
   }
 
-  // The owner's words on the open item: an answer to the question it shows, else a comment.
-  // With several questions, answers are held until the last one and sent as one comment.
+  // The owner's words on the open item: an answer to the question they are for, else a comment.
+  // Several questions are answered or skipped line by line, and sent as one comment: by Send, or by
+  // itself once no line is left open (not when one takes several picks: more may follow).
   answer(text, cx) {
     const b = this.bot, item = this.openItem;
     if (!b || !item || !text) return;
@@ -1469,15 +1602,28 @@ export default class Bots extends View {
     const q = pending[Math.min(this.askAt ?? 0, Math.max(0, pending.length - 1))];
     delete this.replyDrafts[key];
     if (!q) { this.comment(b, item, text, cx); return; }
-    this.held[key] = { ...held, [q.question]: text };
+    this.fill(b, item, q.question, text, cx);
+  }
+  // One line's answer; null: skipped.
+  fill(b, item, question, text, cx) {
+    const key = `${b.slug}#${item.n}`;
+    this.held[key] = { ...(this.held[key] ?? {}), [question]: text };
     this.askAt = 0; this.hideAsk = false;
-    if (pending.length > 1) { cx.notify(); return; }
-    this.sendAnswers(b, item, cx);
+    const open = item.asks.some((q) => !(q.question in this.held[key]));
+    if (!open && (item.asks.length === 1 || (!item.asks.some((q) => q.multi) && Object.values(this.held[key]).some((a) => a != null)))) this.sendAnswers(b, item, cx);
+    else cx.notify();
+  }
+  // A pick on a line that takes several: held as they are, sent only by Send.
+  pickSeveral(b, item, question, picks) {
+    const key = `${b.slug}#${item.n}`, held = { ...(this.held[key] ?? {}) };
+    if (picks.length) held[question] = picks.join(", "); else delete held[question];
+    this.held[key] = held;
   }
   unhold(key, question) { const held = { ...(this.held[key] ?? {}) }; delete held[question]; this.held[key] = held; this.askAt = 0; }
   sendAnswers(b, item, cx) {
     const key = `${b.slug}#${item.n}`, held = this.held[key] ?? {};
-    const answers = item.asks.filter((q) => q.question in held).map((q) => ({ question: q.question, answer: held[q.question] }));
+    // A skipped line goes too, so the bot stops waiting on it and knows it got no answer.
+    const answers = item.asks.filter((q) => q.question in held).map((q) => ({ question: q.question, answer: held[q.question] ?? "Skipped" }));
     delete this.held[key];
     if (!answers.length) return;
     this.toBottom = true;
@@ -1539,8 +1685,30 @@ export default class Bots extends View {
     this.picked = set; this.lastPick = i.n;
     cx.notify();
   }
+  toggleItemSearch(cx) {
+    this.searchingItems = !this.searchingItems; this.itemAt = 0; this.itemQuery.set_value("");
+    if (this.searchingItems) { this.itemQuery.focus(); cx.timer.after(60, () => { if (this.searchingItems) this.itemQuery.focus(); }); } // its field may only now be drawn
+    cx.notify();
+  }
+  itemSearchKey(e, cx) {
+    if (e.key === "down") this.itemAt = Math.min(Math.max(0, this.matches.length - 1), this.itemAt + 1);
+    else if (e.key === "up") this.itemAt = Math.max(0, this.itemAt - 1);
+    else if (e.key === "escape") this.toggleItemSearch(cx);
+    else return;
+    cx.stop_propagation?.(); cx.notify();
+  }
+  // Memory upkeep's time of day, as typed: kept as HH:MM.
+  saveTidyAt(cx) {
+    const b = this.bot, m = /^(\d{1,2}):(\d{2})$/.exec(this.sTidyAt.value().trim());
+    if (!b) return;
+    if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) { this.note = "Write the time as HH:MM on a 24-hour clock, such as 03:00 or 21:30."; cx.notify(); return; }
+    const at = `${m[1].padStart(2, "0")}:${m[2]}`;
+    this.sTidyAt.set_value(at);
+    this.act(cx, () => S.saveMeta(b, { tidy_at: at }));
+  }
+  settingsFields(b) { this.sName.set_value(b.name); this.sFocus.set_value(b.look?.focus ?? ""); this.sTidyAt.set_value(W.tidyAt?.(b) ?? "03:00"); }
   clearPicks() { this.picked = new Set(); this.lastPick = null; }
-  // The menu on one or several items: where to move them ("move"), when to bring them back ("snooze"), or both ("more").
+  // The menu on one or several items: where to move them ("move") or when to bring them back ("snooze").
   itemMenu(b, items, kind) {
     if (!items.length) return;
     this.menuItems = { slug: b.slug, ns: items.map((i) => i.n) };
@@ -1548,9 +1716,17 @@ export default class Bots extends View {
     const snooze = open ? [...snoozePresets(new Date()).map((x) => [`${kind === "snooze" ? "" : "Snooze: "}${x.label} · ${whenLabel(x.at)}`, `snz-${x.key}`]), [kind === "snooze" ? "Pick a time…" : "Snooze: pick a time…", "snzpick"],
       ...(items.some((i) => i.snoozed) ? [["Unsnooze", "unsnooze"]] : [])] : [];
     if (kind === "snooze") menu(snooze);
-    else if (kind === "more") menu([["Done", "move-done"], ...snooze, ["Cancel…", "move-canceled", true]]);
     else menu([[items.length === 1 ? "Move to" : `Move ${items.length} items to`, null],
-      ...["planned", "working", "waiting", "needs_you", "done", "canceled"].map((st) => [`${items.length === 1 && items[0].status === st ? "✓ " : "   "}${S.STATUS_NAMES[st]}${st === "waiting" || st === "canceled" ? "…" : ""}`, `move-${st}`]), ...snooze]);
+      ...["planned", "working", "waiting", "needs_you", "done", "canceled"].map((st) => [`${items.length === 1 && items[0].status === st ? "✓ " : "   "}${S.STATUS_NAMES[st]}${st === "waiting" || st === "canceled" ? "…" : ""}`, `move-${st}`]), ...snooze, ...(items.length === 1 ? [["Hand to another bot…", "reassign"]] : [])]);
+  }
+  // Who one item can be handed to: another bot, or the owner.
+  reassignMenu(b, item) {
+    const others = this.bots.filter((x) => x.slug !== b.slug).slice(0, 16);
+    menu([["Hand this item to", null], ...others.map((x) => [x.name, `giveto-${x.slug}`]), ...(item.assignee === "owner" ? [] : [["Me: I'll do it", "giveme"]])]);
+  }
+  reassign(b, item, to, cx) {
+    if (!to) return;
+    this.act(cx, async () => { await S.reassignItem(b, item, to); if (this.sel === b.slug && this.item === item.n) this.item = null; }, `reassign-${b.slug}-${item.n}`);
   }
   // Moves items by hand. A cancel asks for its reason first, Waiting for what it waits on; the bot is told once for all of them.
   moveItems(b, items, status, cx) {
@@ -1747,6 +1923,7 @@ export default class Bots extends View {
     cx.spawn(async (cx) => {
       try {
         await S.removeBot(b);
+        await this.unfile(b.slug);
         this.sel = null; this.item = null; this.items = []; this.pending = []; this.msg.set_value("");
         if (shared("bots.shown") === b.slug) setShared("bots.shown", null);
         await this.reload(cx);
@@ -1805,7 +1982,7 @@ export default class Bots extends View {
   // The bots, inside the tab: only where no sidebar shows them.
   renderList(t) {
     const snap = snapshot(this), limit = this.listMax ?? 60; // one look at the terminals, and not every bot
-    const line = (b) => { const [text, strong] = lineOf(this, b, snap); return div().truncate().text_color(strong ? t.foreground : b.paused ? t.dim : t.muted).child(text); };
+    const line = (b) => { const [text, strong, color] = lineOf(this, b, snap); return div().truncate().text_color(color ?? (strong ? t.foreground : b.paused ? t.dim : t.muted)).child(text); };
     return v_flex().w(220).flex_none().h_full().bg(t.chrome).border_r(1).border_color(t.border)
       .child(h_flex().h(40).pl(14).pr(10).flex_none().items_center().justify_between()
         .child(div().text_size(12).font_semibold().text_color(t.muted).child("Bots"))

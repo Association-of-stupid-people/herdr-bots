@@ -12,6 +12,7 @@ import * as R from "./runs.js";
 import { describe, next } from "./cron.js";
 import { ORANGE, CLEAR, QUICK, clip, ago, ic, picture, button, iconButton, small, lookOf, spinner, guard, openPath } from "./ui.js";
 import { whenLabel } from "./dialogs.js";
+import { matchOf } from "./side.js";
 import { soulTab, memoryTab, settingsTab } from "./files.js";
 import { reviewDialog } from "./nav.js";
 
@@ -66,7 +67,11 @@ async function stopWorker(address) {
 
 function homeTab(v, b, t) {
   const all = v.itemsBy[b.slug] ?? [];
-  const items = v.filterNeeds ? all.filter((i) => i.status === "needs_you" && !i.snoozed) : all;
+  // A search looks at every item's title and number, in all sections, folded or not.
+  const q = v.searchingItems ? v.itemQuery.value().trim() : "";
+  const found = q ? all.filter((i) => matchOf(i.title, q) || matchOf(`#${i.n}`, q)) : all;
+  const items = v.filterNeeds ? found.filter((i) => i.status === "needs_you" && !i.snoozed) : found;
+  const matches = [];
   const picked = v.picked ?? new Set();
   const liveItems = new Set((v.workers ?? []).filter(W.workerLive).map((w) => w.item).filter(Boolean));
   const out = [];
@@ -90,7 +95,9 @@ function homeTab(v, b, t) {
         .tooltip(`Select ${i.title}`).on_click((e, cx) => { v.pickItem(b, i, e, cx); })
         .when(on, (el) => el.child(ic("check", 10, "#ffffff")))
       : glyph(i, t, liveItems.has(i.n));
-    const line = h_flex().id(`item-${i.n}`).h(32).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().bg(on ? t.selected : CLEAR).hover((s) => s.bg(on ? t.selected : t.hover))
+    const keyed = Boolean(q) && matches.push(i.n) - 1 === v.itemAt;
+    const line = h_flex().id(`item-${i.n}`).h(32).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().bg(on || keyed ? t.selected : CLEAR).hover((s) => s.bg(on ? t.selected : t.hover))
+      .on_mouse_down("right", () => v.itemMenu(b, [i], "move"))
       .on_hover((inside, cx) => { if (inside) v.hoverItem = i.n; else if (v.hoverItem === i.n) v.hoverItem = null; cx.notify(); })
       .on_click((e, cx) => { if (e?.modifiers?.shift || any) v.pickItem(b, i, e, cx); else v.openTheItem(i.n, cx); })
       .child(mark)
@@ -100,7 +107,7 @@ function homeTab(v, b, t) {
       .when(hover && open && !any, (el) => el
         .child(iconButton(`item-done-${i.n}`, "check", t, (cx) => v.moveItems(b, [i], "done", cx)).tooltip("Done"))
         .child(iconButton(`item-snz-${i.n}`, "clock", t, () => v.itemMenu(b, [i], "snooze")).tooltip("Snooze"))
-        .child(iconButton(`item-more-${i.n}`, "ellipsis", t, () => v.itemMenu(b, [i], "more")).tooltip("More")))
+        .child(iconButton(`item-cancel-${i.n}`, "x", t, (cx) => v.moveItems(b, [i], "canceled", cx)).tooltip("Cancel")))
       .when(!(hover && open && !any), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim)
         .child(i.snoozed ? `until ${whenLabel(i.snoozed)}` : i.mtime ? ago(i.mtime) : "")));
     // Resting the pointer on an open item says what it asks (and the answers offered), or what it waits on.
@@ -108,13 +115,18 @@ function homeTab(v, b, t) {
     return about && !any ? line.tooltip(about) : line;
   };
   // What the bot's agents ask in their terminals comes first: the chat shows the question and its buttons.
-  const asking = v.askers(b).filter((x) => v.asks[x.address] || S.statusAt(x) === "blocked");
+  const asking = q ? [] : v.askers(b).filter((x) => v.asks[x.address] || S.statusAt(x) === "blocked");
   const filterChip = v.filterNeeds ? h_flex().id("flt-chip").h(20).px(7).gap(4).flex_none().items_center().rounded(20).bg(t.selected).text_size(11).cursor_pointer()
     .on_click((_e, cx) => { v.filterNeeds = false; cx.notify(); }).child("Needs you only").child(ic("x", 10, t.muted)) : null;
   out.push(h_flex().h(26).px(8).gap(6).flex_none().items_center()
     .child(div().flex_1().text_size(11).font_semibold().text_color(t.dim).child("ITEMS"))
     .when(Boolean(filterChip), (el) => el.child(filterChip))
+    .child(iconButton("items-search", "search", t, (cx) => v.toggleItemSearch(cx), v.searchingItems ? t.accent : t.muted).tooltip("Search items"))
     .child(iconButton("flt", "filter", t, (cx) => { v.filterNeeds = !v.filterNeeds; cx.notify(); }, v.filterNeeds ? t.accent : t.muted).tooltip("Filter items")));
+  if (v.searchingItems) out.push(h_flex().id("items-searchbox").mx(8).mb(4).h(28).pl(8).pr(4).gap(4).flex_none().items_center().rounded(7).border_1().border_color(t.input)
+    .on_key_down((e, cx) => v.itemSearchKey(e, cx))
+    .child(Input.new(v.itemQuery).h_full().flex_1().text_size(12))
+    .child(iconButton("items-search-close", "x", t, (cx) => v.toggleItemSearch(cx))));
   for (const [key, title] of SECTIONS) {
     try {
     let list = items.filter((i) => sectionOf(i) === key);
@@ -127,7 +139,7 @@ function homeTab(v, b, t) {
       ? h_flex().gap(6).child(small("stale-keep", "Keep", t, (cx) => { v.staleAsk = false; cx.notify(); })).child(small("stale-yes", `Cancel ${list.length}`, t, (cx) => { v.staleAsk = false; v.cancelStale(b, cx); }))
       : small("stale-cancel", "Cancel all", t, (cx) => { v.staleAsk = true; cx.notify(); })) : null));
     // The section's rows slide open and shut: they stay drawn until they have slid away.
-    const folded = v.foldOf(b, key), moving = Date.now() - (v.movedAt?.[key] ?? 0) < 190;
+    const folded = !q && v.foldOf(b, key), moving = Date.now() - (v.movedAt?.[key] ?? 0) < 190;
     if (folded && !moving) continue;
     const inner = [];
     let tall = 0;
@@ -140,7 +152,7 @@ function homeTab(v, b, t) {
       tall += 33;
     }
     // Needs you twenty at a time, Closed fifty, the others five.
-    const page = v.more?.[key] ?? (key === "needs_you" ? PAGE.needs : key === "closed" ? PAGE.closed : PAGE.open);
+    const page = v.more?.[key] ?? (q ? PAGE.closed : key === "needs_you" ? PAGE.needs : key === "closed" ? PAGE.closed : PAGE.open);
     for (const i of list.slice(0, page)) { inner.push(itemRow(i)); tall += 33; }
     if (list.length > page) {
       inner.push(h_flex().id(`more-${key}`).h(26).pl(30).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover))
@@ -152,10 +164,14 @@ function homeTab(v, b, t) {
     out.push(v_flex().id(`sec-rows-${key}`).flex_none().overflow_hidden().gap(1).h(folded ? 0 : tall).transition("height", QUICK).children(inner));
     } catch (e) { broken(`“${title}”`, e); }
   }
-  if (!items.length && !asking.length) out.push(h_flex().px(8).py(10).gap(8).items_center()
+  v.matches = matches;
+  if (q && !items.length) out.push(div().px(8).py(8).flex_none().text_size(12.5).text_color(t.dim).child("No matching items."));
+  if (!q && !items.length && !asking.length) out.push(h_flex().px(8).py(10).gap(8).items_center()
     .child(div().opacity(0.6).child(picture(lookOf(b), 22)))
     .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child(v.filterNeeds ? (all.length ? "Nothing needs you." : "No items match.") : `Items appear here when ${b.name} needs you or takes something on.`)));
 
+  // A search shows items only.
+  if (!q) {
   // Its workers: the agents it handed code work to.
   try {
   const workers = v.workers ?? [];
@@ -182,7 +198,7 @@ function homeTab(v, b, t) {
   const autos = v.autos ?? [], look = W.lookOf(b), lastRun = (name) => [...(v.runs ?? [])].reverse().find((r) => r.name === name && r.outcome !== "started");
   const ran = (r) => (r ? (r.outcome === "failed" ? "Failed" : r.outcome === "skipped" ? "Skipped" : `Ran ${dayTime(r.at)}`) : "");
   const rows = [];
-  if (b.tidy && b.tidy !== "off") rows.push({ key: "tidy", name: "Tidy memory", line: v.running?.[b.slug] === "tidy" ? "Tidying…" : `${b.tidy === "weekly" ? "Once a week" : "Each night"}, after 3 AM${v.tidy?.last ? ` · last ${dayTime(v.tidy.last)}` : ""}`, rank: 2, icon: "archive",
+  if (b.tidy && b.tidy !== "off") rows.push({ key: "tidy", name: "Tidy memory", line: v.running?.[b.slug] === "tidy" ? "Tidying…" : `${b.tidy === "weekly" ? "Once a week" : "Each night"}, after ${W.tidyAtLabel?.(b) ?? "3 AM"}${v.tidy?.last ? ` · last ${dayTime(v.tidy.last)}` : ""}`, rank: 2, icon: "archive",
     run: (cx) => v.background(b, "tidy", cx), more: () => (v.tidy?.historyId ? reviewDialog(b.slug) : null) });
   if (W.LOOK_AROUND && look.on) { const due = W.nextLook(b); rows.push({ key: "look", name: "Look around", line: v.running?.[b.slug] === "look" ? "Looking…" : due ? `Next: ${whenLabel(due)}${look.weekdays ? " · weekdays" : ""}` : "Paused", rank: 2, icon: "eye", run: (cx) => v.background(b, "look", cx) }); }
   for (const a of autos) {
@@ -238,6 +254,7 @@ function homeTab(v, b, t) {
         .child(small(`sg-no-${s.id}`, "Dismiss", t, (cx) => v.act(cx, () => W.resolveSuggestion(b, s.id, false), `sg-${s.id}`)))));
   }
   } catch (e) { broken("the suggestions", e); }
+  }
   const n = picked.size;
   return v_flex().flex_1().min_h(0)
     .child(v_flex().id("home-rows").flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(10).gap(1)
@@ -253,6 +270,59 @@ function homeTab(v, b, t) {
         .child(iconButton("picks-clear", "x", t, (cx) => { v.clearPicks(); cx.notify(); }).tooltip("Clear selection")))));
 }
 
+// ---- an item's questions ----
+
+// One question: its options whole (they wrap), the recommended one first marked. Among several, an
+// answered or skipped one folds to a line that undoes it, and one taking several picks stays open.
+function questionLine(v, b, i, t, q, at, { key, held, several, typing, multi }) {
+  const filled = q.question in held, id = several ? `${at}-` : "";
+  // (A typed answer to one that takes picks folds too, or nothing would show it.)
+  const picks = q.multi && held[q.question] != null && held[q.question].split(", ").every((x) => q.options.some((o) => o.label === x));
+  if (several && filled && !picks) return h_flex().id(`held-${at}`).gap(6).items_start().rounded(6).px(4).py(2).cursor_pointer().hover((s) => s.bg(t.hover))
+    .tooltip("Change").on_click((_e, cx) => { v.unhold(key, q.question); cx.notify(); })
+    .child(div().pt(2).flex_none().child(ic(held[q.question] == null ? "circle-slash" : "check", 12, t.muted)))
+    .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child(`${q.question} → ${held[q.question] ?? "Skipped"}`));
+  const picked = several ? new Set(q.options.map((o) => o.label).filter((l) => ` ${held[q.question] ?? ""},`.includes(` ${l},`))) : multi;
+  const press = (o) => (e, cx) => {
+    if (e?.modifiers?.alt || e?.modifiers?.shift) { v.askAt = pendingAt(i, held, q); v.reply.set_value(o.label); v.reply.focus(); cx.notify(); return; }
+    if (q.multi) {
+      const set = new Set(picked); if (set.has(o.label)) set.delete(o.label); else set.add(o.label);
+      if (several) v.pickSeveral(b, i, q.question, [...set]); else v.multi = { ...(v.multi ?? {}), [key]: set };
+      cx.notify();
+    } else if (several) v.fill(b, i, q.question, o.label, cx);
+    else v.answer(o.label, cx);
+  };
+  return v_flex().gap(8)
+    .when(Boolean(q.context) && !v.hideAsk, (x) => x.child(div().text_size(12.5).text_color(t.muted).child(TextView.markdown(`ask-ctx-${i.n}-${at}`, q.context).selectable())))
+    .child(h_flex().gap(8).items_start().child(div().mt(5).size(8).rounded(8).flex_none().bg(ORANGE)).child(div().flex_1().min_w(0).text_size(13.5).font_medium().child(q.question))
+      .when(several, (x) => x.child(div().id(`ask-skip-${at}`).flex_none().px(4).text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => v.fill(b, i, q.question, null, cx)).child("Skip"))))
+    .when(q.options.length > 0, (x) => x.child(h_flex().flex_wrap().gap(6).children(q.options.map((o, n) => {
+      const best = q.recommended === n, on = picked.has(o.label), col = o.label.length > 28 || Boolean(o.detail);
+      return v_flex().id(`opt-${id}${n}`).max_w_full().px(12).py(col ? 7 : 6).gap(2).rounded(col ? 10 : 18).cursor_pointer().when(col, (y) => y.w_full())
+        .border_1().border_color(on ? t.accent : best ? t.solid : t.input).bg(best && !q.multi ? t.solid : on ? t.selected : CLEAR)
+        .text_size(13).text_color(best && !q.multi ? t.solid_foreground : t.foreground).hover((s) => s.opacity(0.85))
+        // A quick reply answers its question; with Alt or Shift its words go to the box instead.
+        .on_click(press(o))
+        .child(h_flex().gap(6).items_start().when(q.multi, (y) => y.child(div().pt(2).flex_none().child(ic(on ? "check" : "circle", 12, on ? t.accent : t.dim))))
+          .child(div().min_w(0).when(col, (y) => y.flex_1()).child(o.label))
+          .when(best, (y) => y.child(div().flex_none().text_size(11).opacity(0.8).child("★ Recommended"))))
+        .when(Boolean(o.detail), (y) => y.child(div().text_size(12).opacity(0.75).child(o.detail)));
+    }))))
+    .child(h_flex().gap(8)
+      .when(!several && q.multi && multi.size > 0, (x) => x.child(button("ask-multi-send", `Answer with ${multi.size}`, t, (cx) => { const text = [...multi].join(", "); v.multi = { ...(v.multi ?? {}), [key]: new Set() }; v.answer(text, cx); }, true)))
+      .child(small(`ask-type-${at}`, several && typing ? "Typing below" : "Type your answer", t, (cx) => { v.askAt = pendingAt(i, held, q); v.reply.focus(); cx.notify(); })));
+}
+// Where a question stands among those still open: what the reply box answers.
+const pendingAt = (i, held, q) => Math.max(0, i.asks.filter((x) => !(x.question in held)).indexOf(q));
+
+function sendBar(v, b, i, t, held) {
+  const values = Object.values(held), skipped = values.filter((a) => a == null).length, ready = values.length > 0;
+  return h_flex().gap(8).items_center()
+    .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(skipped ? `${values.length - skipped} answered, ${skipped} skipped` : `${values.length} of ${i.asks.length} answered`))
+    .child(button("asks-send", "Send", t, (cx) => { if (ready) v.sendAnswers(b, i, cx); }, true).when(!ready, (el) => el.opacity(0.45)));
+}
+
 // ---- one item, opened ----
 
 function itemTab(v, b, i, t) {
@@ -262,10 +332,11 @@ function itemTab(v, b, i, t) {
   const key = `${b.slug}#${i.n}`, held = v.held?.[key] ?? {}; // question -> the answer not sent yet
   const pending = i.asks.filter((q) => !(q.question in held));
   const step = Math.min(v.askAt ?? 0, Math.max(0, pending.length - 1)), ask = pending[step] ?? null;
-  const wide = (text) => text.length > 28;
   const actor = (a) => (a.by === "owner" ? "You" : a.by === "herdr" ? "Herdr" : b.name);
   const shown = v.earlier?.[key] ?? 12, acts = i.activity;
   const chatTitle = S.chatsOf(b).find((c) => c.id === i.chat)?.title ?? "Home Chat";
+  const isLong = (text) => text.length > 500 || text.split("\n").length > 8;
+  const several = i.asks.length > 1;
   const long = i.description.length > 260 || i.description.split("\n").length > 4;
   const multi = v.multi?.[key] ?? new Set();
   return v_flex().flex_1().min_h(0)
@@ -283,7 +354,7 @@ function itemTab(v, b, i, t) {
         .child(h_flex().id("item-status").h(24).pl(6).pr(8).gap(6).items_center().rounded(7).border_1().border_color(t.input).cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click(() => v.itemMenu(b, [i], "move"))
           .child(glyph(i, t)).child(div().text_size(12.5).text_color(i.status === "needs_you" ? ORANGE : t.foreground).child(S.STATUS_NAMES[i.status])).child(ic("chevron-down", 11, t.dim)))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(`Item ${i.n} · ${chatTitle}${i.mtime ? ` · ${ago(i.mtime)}` : ""}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(`Item ${i.n} · ${i.assignee === "owner" ? "Yours · " : ""}${chatTitle}${i.mtime ? ` · ${ago(i.mtime)}` : ""}`))
         .when(!closed(i), (el) => el.child(iconButton("item-snooze", "clock", t, () => v.itemMenu(b, [i], "snooze")).tooltip("Snooze"))))
       .when(Boolean(i.snoozed), (el) => el.child(h_flex().gap(8).items_center().text_size(12).text_color(t.muted)
         .child(ic("clock", 12, t.muted)).child(div().flex_1().child(`Snoozed until ${whenLabel(i.snoozed)}`)).child(small("item-unsnooze", "Unsnooze", t, (cx) => v.act(cx, () => S.snoozeItem(b, i, null))))))
@@ -296,12 +367,12 @@ function itemTab(v, b, i, t) {
       .when(Boolean(i.description), (el) => el.child(v_flex().gap(2)
         .child(div().text_size(13).when(long && !v.fullText?.[key], (x) => x.max_h(57).overflow_hidden()).child(TextView.markdown(`item-desc-${i.n}`, i.description).selectable()))
         .when(long, (x) => x.child(h_flex().child(small("desc-more", v.fullText?.[key] ? "Show less" : "Show more", t, (cx) => { v.fullText = { ...(v.fullText ?? {}), [key]: !v.fullText?.[key] }; cx.notify(); }))))))
-      .when(Boolean(i.close_note) && closed(i), (el) => el.child(h_flex().gap(8).items_start().child(div().w(84).flex_none().text_size(12).text_color(t.dim).child(i.status === "done" ? "Done:" : "Canceled:")).child(div().flex_1().text_size(13).child(i.close_note))))
+      .when(Boolean(i.close_note) && closed(i), (el) => el.child(h_flex().gap(8).items_start().child(div().w(84).flex_none().text_size(12).text_color(t.dim).child(i.status === "done" ? "Done:" : "Canceled:")).child(div().flex_1().min_w(0).text_size(13).child(i.close_note))))
       .child(h_flex().gap(8).items_center().child(div().w(84).flex_none().text_size(12).text_color(t.dim).child("Chat"))
         .child(h_flex().id("item-chat").h(22).px(7).gap(5).items_center().rounded(6).bg(t.raised).text_size(12).cursor_pointer().on_click((_e, cx) => { v.narrowPanel = false; v.selectChat(i.chat, cx); })
           .child(ic(i.chat === S.HOME ? "house" : "message-square", 11, t.muted)).child(chatTitle)))
-      .when(Boolean(i.done_means), (el) => el.child(h_flex().gap(8).items_start().child(div().w(84).flex_none().text_size(12).text_color(t.dim).child("Done means")).child(div().flex_1().text_size(13).child(i.done_means))))
-      .when(Boolean(i.waiting_on) && i.status === "waiting", (el) => el.child(h_flex().gap(8).items_start().child(div().w(84).flex_none().text_size(12).text_color(t.dim).child("Waiting on")).child(div().flex_1().text_size(13).child(i.waiting_on))))
+      .when(Boolean(i.done_means), (el) => el.child(h_flex().gap(8).items_start().child(div().w(84).flex_none().text_size(12).text_color(t.dim).child("Done means")).child(div().flex_1().min_w(0).text_size(13).child(i.done_means))))
+      .when(Boolean(i.waiting_on) && i.status === "waiting", (el) => el.child(h_flex().gap(8).items_start().child(div().w(84).flex_none().text_size(12).text_color(t.dim).child("Waiting on")).child(div().flex_1().min_w(0).text_size(13).child(i.waiting_on))))
       .when(acts.length > 0, (el) => el.child(v_flex().gap(4)
         .child(div().text_size(12).text_color(t.dim).child("Activity"))
         .when(acts.length > shown, (x) => x.child(h_flex().child(small("act-earlier", "Show earlier", t, (cx) => { v.earlier = { ...(v.earlier ?? {}), [key]: shown + 50 }; cx.notify(); }))))
@@ -312,50 +383,24 @@ function itemTab(v, b, i, t) {
               .child(a.by === "bot" ? picture(lookOf(b), 18) : h_flex().size(18).flex_none().items_center().justify_center().rounded(18).bg(t.raised).child(ic("user-round", 11, t.muted)))
               .child(div().text_size(12).font_semibold().child(a.by === "bot" ? b.name : "You"))
               .when(Boolean(a.at), (x) => x.child(div().text_size(11).text_color(t.dim).child(ago(Date.parse(a.at) || Date.now())))))
-            .child(div().pl(24).text_size(13).child(TextView.markdown(`act-${i.n}-${n}`, a.text).selectable()))
+            .child(div().pl(24).text_size(13).when(isLong(a.text) && !v.fullText?.[`${key}/${a.at}/${n}`], (x) => x.max_h(114).overflow_hidden()).child(TextView.markdown(`act-${i.n}-${n}`, a.text).selectable()))
+            .when(isLong(a.text), (x) => x.child(h_flex().pl(24).child(small(`act-more-${n}`, v.fullText?.[`${key}/${a.at}/${n}`] ? "Show less" : "Show more", t, (cx) => { const at = `${key}/${a.at}/${n}`; v.fullText = { ...(v.fullText ?? {}), [at]: !v.fullText?.[at] }; cx.notify(); }))))
+            .when(Boolean(a.delivered), (x) => x.child(h_flex().pl(24).gap(4).items_center().text_size(11).text_color(t.dim).child(ic("check", 11, t.dim)).child("Delivered to the agent")))
           : h_flex().gap(8).items_start().text_size(12.5).text_color(t.muted)
             .child(div().mt(7).size(4).rounded(4).flex_none().bg(t.dim))
             .child(div().flex_1().child(a.by === "owner" ? `You ${a.text.replace(/^Owner /, "")}` : `${actor(a)}: ${a.text}`))
             .when(Boolean(a.at), (x) => x.child(div().flex_none().text_size(11).text_color(t.dim).child(ago(Date.parse(a.at) || Date.now())))))))))
-      // Answers given to its questions, held until the last one is answered.
-      .when(Object.keys(held).length > 0, (el) => el.child(v_flex().gap(3).children(Object.entries(held).map(([q, a], n) => h_flex().id(`held-${n}`).gap(6).items_start().rounded(6).px(6).py(4).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { v.unhold(key, q); cx.notify(); })
-        .child(div().pt(1).child(ic("check", 12, t.muted))).child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child(`${q} → ${a}`))))
-        .child(h_flex().gap(8).items_center().px(6).child(div().flex_1().text_size(11.5).text_color(t.dim).child(`${Object.keys(held).length} ${Object.keys(held).length === 1 ? "answer" : "answers"} not sent yet`))
-          .when(pending.length > 0, (x) => x.child(small("held-send", "Send anyway", t, (cx) => v.sendAnswers(b, i, cx)))))))
-      // One question at a time; the recommended answer first and filled.
-      .when(Boolean(ask), (el) => el.child(v_flex().p(10).gap(8).rounded(10).border_1().border_color(t.border).bg(t.surface)
-        .when(pending.length > 1, (x) => x.child(h_flex().gap(4).items_center().text_size(11.5).text_color(t.dim)
-          .child(iconButton("ask-prev", "arrow-left", t, (cx) => { v.askAt = Math.max(0, step - 1); cx.notify(); }))
-          .child(`${i.asks.indexOf(ask) + 1} of ${i.asks.length}`)
-          .child(iconButton("ask-next", "chevron-right", t, (cx) => { v.askAt = Math.min(pending.length - 1, step + 1); cx.notify(); }))))
-        .when(Boolean(ask?.context) && !v.hideAsk, (x) => x.child(div().text_size(12.5).text_color(t.muted).child(TextView.markdown(`ask-ctx-${i.n}-${step}`, ask.context).selectable())))
-        .child(h_flex().gap(8).items_start().child(div().pt(4).size(8).rounded(8).flex_none().bg(ORANGE)).child(div().flex_1().text_size(13.5).font_medium().child(ask?.question ?? "")))
-        .when(Boolean(ask?.options.length), (x) => x.child(h_flex().flex_wrap().gap(6).children(ask.options.map((o, n) => {
-          const best = ask.recommended === n, on = multi.has(o.label), col = wide(o.label) || Boolean(o.detail);
-          return v_flex().id(`opt-${n}`).px(12).py(col ? 7 : 6).gap(2).rounded(col ? 10 : 18).cursor_pointer().when(col, (y) => y.w_full())
-            .border_1().border_color(on ? t.accent : best ? t.solid : t.input).bg(best && !ask.multi ? t.solid : on ? t.selected : CLEAR)
-            .text_size(13).text_color(best && !ask.multi ? t.solid_foreground : t.foreground).hover((s) => s.opacity(0.85))
-            // A quick reply answers at once; with Alt or Shift its words go to the box instead.
-            .on_click((e, cx) => {
-              if (ask.multi) { const set = new Set(multi); if (set.has(o.label)) set.delete(o.label); else set.add(o.label); v.multi = { ...(v.multi ?? {}), [key]: set }; cx.notify(); }
-              else if (e?.modifiers?.alt || e?.modifiers?.shift) { v.reply.set_value(o.label); v.reply.focus(); cx.notify(); }
-              else v.answer(o.label, cx);
-            })
-            .child(h_flex().gap(6).items_center().when(ask.multi, (y) => y.child(ic(on ? "check" : "circle", 12, on ? t.accent : t.dim))).child(div().child(o.label))
-              .when(best, (y) => y.child(div().text_size(11).opacity(0.8).child("★ Recommended"))))
-            .when(Boolean(o.detail), (y) => y.child(div().text_size(12).opacity(0.75).child(o.detail)));
-        }))))
-        .child(h_flex().gap(8)
-          .when(Boolean(ask?.multi) && multi.size > 0, (x) => x.child(button("ask-multi-send", `Answer with ${multi.size}`, t, (cx) => { const text = [...multi].join(", "); v.multi = { ...(v.multi ?? {}), [key]: new Set() }; v.answer(text, cx); }, true)))
-          .child(small("ask-type", "Type your answer", t, (cx) => { v.reply.focus(); cx.notify(); }))))))
+      // Its questions: one on its own answers at a press; several show at once, and Send takes what is filled.
+      .when(i.asks.length > 0 && (several || Boolean(ask)), (el) => el.child(v_flex().id("asks").p(10).gap(12).rounded(10).border_1().border_color(t.border).bg(t.surface)
+        .children(i.asks.map((q, at) => questionLine(v, b, i, t, q, at, { key, held, several, typing: q === ask, multi })))
+        .when(several, (x) => x.child(sendBar(v, b, i, t, held))))))
     .child(v_flex().mx(14).mb(10).p(6).gap(4).flex_none().rounded(12).border_1().border_color(t.input).bg(t.surface)
       .on_drop((e, cx) => { const had = v.reply.value(); v.reply.set_value(`${had}${had && !had.endsWith(" ") ? " " : ""}${(e.paths ?? []).slice(0, 10).map((p) => `@${p}`).join(" ")} `); cx.notify(); })
       .when(Boolean(ask), (el) => el.child(h_flex().id("ask-reply").h(22).px(8).gap(6).items_center().rounded(6).bg(t.background).text_size(11.5).text_color(t.muted).cursor_pointer()
         .on_click((_e, cx) => { v.hideAsk = !v.hideAsk; cx.notify(); })
         .child(div().size(6).rounded(6).flex_none().bg(ORANGE)).child(div().flex_1().truncate().child(`Replying to: ${ask?.question ?? ""}`)).child(div().flex_none().text_color(t.dim).child(v.hideAsk ? "Show question" : "Hide question"))))
       .child(h_flex().items_end().gap(4)
-        .child(div().flex_1().px(6).py(2).child(Textarea.new(v.reply).w_full().text_size(13)))
+        .child(div().flex_1().min_w(0).px(6).py(2).child(Textarea.new(v.reply).w_full().text_size(13)))
         .child(h_flex().id("item-send").size(24).flex_none().items_center().justify_center().rounded(24).cursor_pointer()
           .bg(v.reply.value().trim() ? t.solid : t.raised).on_click((_e, cx) => v.answer(v.reply.value().trim(), cx))
           .child(ic("arrow-up", 13, v.reply.value().trim() ? t.solid_foreground : t.dim)))));
@@ -384,7 +429,7 @@ export function side(v, b, t, wide) {
       .child(div().id("head-face").cursor_pointer().on_click((_e, cx) => { v.picking = true; v.tab("settings", cx); }).child(v.avatar(b, t, 36, t.chrome)))
       .child(v_flex().flex_1().min_w(0)
         .child(div().text_size(14).font_semibold().truncate().child(b.name))
-        .child(div().text_size(12).text_color(n ? t.foreground : t.muted).truncate().child(under)))
+        .child(div().text_size(12).text_color(!b.paused && !n && limit ? "#d97706" : n ? t.foreground : t.muted).truncate().child(under)))
       .child(iconButton("head-more", "ellipsis", t, () => v.headMenu(b))))
     // Alone on a narrow view, the panel says what the hidden chat column would have.
     .when(!wide && Boolean(v.note) && v.side === "home", (el) => el.child(div().px(14).pb(6).flex_none().text_size(12).text_color(t.ansi1).child(v.note)))

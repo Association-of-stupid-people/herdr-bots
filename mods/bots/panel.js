@@ -323,7 +323,7 @@ function chat(v, b, t) {
         .child(div().text_size(16).font_semibold().child(v.chat === S.HOME ? b.name : S.chatsOf(b).find((c) => c.id === v.chat)?.title ?? b.name))
         .child(div().max_w(460).text_size(12.5).text_color(t.muted)
           .child(silent ? "Couldn’t finish setting up: its first message got no answer." : v.chat !== S.HOME ? `A side chat: a separate topic with ${b.name}. It knows the same soul and memory.`
-            : v.purpose[b.slug] || `Ask ${b.name} anything. It remembers what matters across chats.`))
+            : clip(v.purpose[b.slug], 240) || `Ask ${b.name} anything. It remembers what matters across chats.`))
         .when(silent, (el) => el.child(button("kick-again", "Try again", t, (cx) => v.retryKickoff(b, cx), true)))
       // The conversation fades in once it has been read.
       : v_flex().id("chat-rows").flex_1().min_h(0).track_scroll(v.scroll).overflow_y_scrollbar().opacity(read || sent ? 1 : 0).transition("opacity", FADE).children(rows))

@@ -1009,7 +1009,7 @@ export async function listItems(b, live = new Set(), listed = null) {
       snoozed, stale, chat: data.chat ? String(data.chat) : HOME,
       assignee: data.assignee === "owner" ? "owner" : "", // handed back: the bot leaves it alone
       links: Array.isArray(data.links) ? data.links.map(String).slice(0, ITEM_LIMITS.links) : [],
-      activity: Array.isArray(data.activity) ? data.activity.filter((a) => a && a.text).map((a) => ({ at: a.at ? String(a.at) : "", text: String(a.text), by: ["bot", "owner", "herdr"].includes(a.by) ? a.by : "" })) : [],
+      activity: Array.isArray(data.activity) ? data.activity.filter((a) => a && a.text).map((a) => ({ at: a.at ? String(a.at) : "", text: String(a.text), by: ["bot", "owner", "herdr"].includes(a.by) ? a.by : "", ...(a.delivered ? { delivered: true } : {}) })) : [],
     };
   }).sort((x, y) => y.n - x.n);
 }
@@ -1067,9 +1067,12 @@ export async function answerItem(b, item, answers) {
     d.snoozed_until = null; delete d.assignee;
     note(d, { by: "owner", text: lines });
   });
-  await tell(b, `[Herdr item #${item.n} answered] ${lines}\n\n${left
+  const sent = await tell(b, `[Herdr item #${item.n} answered] ${lines}\n\n${left
     ? `Your owner answered ${answers.length === 1 ? "one of your questions" : "some of your questions"} on item ${item.n} "${item.title}"; the rest still wait on them, so the item stays Needs you.`
     : `Your owner answered your question on item ${item.n} "${item.title}", and the item is In progress again: carry on with that answer. If your question still stands, set it to Needs you again with only what's left.`}\n${CHECK([item.n])}`, item.chat);
+  // Marked only once it was handed to the agent (not queued, not in doubt). A mark that fails to
+  // save just leaves the answer without "Delivered": it was sent, and saying otherwise would be worse.
+  if (sent !== "held" && sent !== "unsure") await patchItem(b, item, (d) => { const a = [...(d.activity ?? [])].reverse().find((x) => x.by === "owner" && x.text === lines); if (a) a.delivered = true; }).catch(() => {});
 }
 
 /** The owner's comment on an item: recorded on it, then sent to the bot. A reply to a Needs you item moves it to In progress; any comment ends a snooze. */
