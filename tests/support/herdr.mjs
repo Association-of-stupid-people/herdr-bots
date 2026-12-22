@@ -1,9 +1,10 @@
 // A fake of the "herdr" runtime module: everything the mods import from it. State lives in `fake`,
 // calls are counted in `fake.count`, and reset() starts over with a new temp home.
-// Programs really run, but with HOME in the temp folder and a PATH of fake.bin, /usr/bin, /bin,
-// so the machine's own hc and claude are never reached.
+// Programs really run, but with HOME in the temp folder, so the machine's own hc and claude are never
+// reached. They stand on Linux whatever this machine is: `uname` says so, and PATH is fake.bin plus a
+// folder of the system's programs without those in BLOCKED. reset({ real: true }) sees the machine.
 import { spawn } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -13,6 +14,24 @@ export const fake = {};
 const temps = [];
 process.on("exit", () => { for (const dir of temps) try { rmSync(dir, { recursive: true, force: true }); } catch {} });
 
+// What would open a window or a dialog (a test then waits for ever), touch the clipboard, or make a
+// test depend on what the machine has installed. A test that needs one writes its own into fake.bin.
+const BLOCKED = new Set(["osascript", "pbcopy", "pbpaste", "sips", "open", "xdg-open", "gio", "zenity", "kdialog", "xclip", "xsel", "wl-copy", "wl-paste",
+  "magick", "convert", "identify", "screencapture", "security", "defaults", "xcode-select", "say", "caffeinate", "hc", "claude", "opencode"]);
+let tools = null;
+function standIn() {
+  if (tools) return tools;
+  tools = mkdtempSync(join(tmpdir(), "herdr-bots-tools-"));
+  temps.push(tools);
+  for (const dir of ["/usr/bin", "/bin"]) {
+    for (const name of existsSync(dir) ? readdirSync(dir) : []) {
+      if (BLOCKED.has(name)) continue;
+      try { symlinkSync(join(dir, name), join(tools, name)); } catch (e) { if (e.code !== "EEXIST") throw e; }
+    }
+  }
+  return tools;
+}
+
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
 let busy = 0, steps = 0;
 async function tracked(work) {
@@ -21,8 +40,8 @@ async function tracked(work) {
 }
 
 /** Waits until no program or file call of the mod is in flight (its endless waits don't count). */
-// (Windows starts Git's tools 50-200 ms apart, and a first look for what is installed starts dozens.)
-export async function idle(timeout = process.platform === "win32" ? 30000 : 10000) {
+// (Longer off Linux: Windows starts Git's tools 50-200 ms apart, and shared macOS runners are slow.)
+export async function idle(timeout = process.platform === "linux" ? 10000 : 30000) {
   const end = Date.now() + timeout;
   for (let quiet = 0, last = -1; quiet < 5;) {
     await new Promise((r) => setTimeout(r, 2));
@@ -33,7 +52,9 @@ export async function idle(timeout = process.platform === "win32" ? 30000 : 1000
 }
 
 export function reset(options = {}) {
-  const temp = mkdtempSync(join(tmpdir(), "herdr-bots-test-"));
+  let temp = mkdtempSync(join(tmpdir(), "herdr-bots-test-"));
+  // macOS's /var is a link to /private/var, and a program's `pwd` names the latter.
+  if (process.platform !== "win32") temp = realpathSync(temp);
   temps.push(temp);
   const home = join(temp, "home"), appHome = join(temp, "app"), bin = join(temp, "bin");
   for (const dir of [home, appHome, bin]) mkdirSync(dir, { recursive: true });
@@ -43,6 +64,7 @@ export function reset(options = {}) {
     writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${join(temp, "programs.log")}"\n`);
     chmodSync(join(bin, name), 0o755);
   }
+  if (!options.real) { writeFileSync(join(bin, "uname"), "#!/bin/sh\necho Linux\n"); chmodSync(join(bin, "uname"), 0o755); }
   for (const k of Object.keys(fake)) delete fake[k];
   Object.assign(fake, {
     temp, home, appHome, bin,
@@ -85,7 +107,7 @@ export const appHome = () => { count("appHome"); return fake.appHome; };
 
 function programEnv() {
   const own = { HOME: fake.home, SHELL: "/bin/sh", LANG: "C.UTF-8", ...fake.env };
-  if (process.platform !== "win32") return { PATH: [fake.bin, "/usr/bin", "/bin"].join(delimiter), ...own };
+  if (process.platform !== "win32") return { PATH: [fake.bin, ...(fake.real ? ["/usr/bin", "/bin"] : [standIn()])].join(delimiter), ...own };
   // Windows needs its own variables to start anything; the Unix tools are Git's.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "PATH"));
   const git = join(env.ProgramFiles ?? "C:\\Program Files", "Git");

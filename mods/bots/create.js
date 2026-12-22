@@ -160,7 +160,7 @@ async function squareMac(file, out) {
   const dims = (await exec("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file])).stdout;
   const side = sized(Number(/pixelWidth: (\d+)/.exec(dims)?.[1]), Number(/pixelHeight: (\d+)/.exec(dims)?.[1]));
   let r = await exec("sips", ["-s", "format", "png", "-c", String(side), String(side), file, "--out", out]);
-  if (r.code === 0) r = await exec("sips", ["-Z", "512", out]);
+  if (r.code === 0) r = await exec("sips", ["-z", "512", "512", out]);
   if (r.code !== 0) throw new Error(UNREADABLE);
 }
 // ImageMagick: 7 is `magick`, 6 is `convert` and `identify`. [0]: the first frame of a GIF.

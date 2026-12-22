@@ -7,8 +7,18 @@ import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
 
 const tool = (name, script) => { const p = join(fake.bin, name); writeFileSync(p, `#!/bin/sh\n${script}\n`); chmodSync(p, 0o755); return p; };
-// stat as BSD (macOS) has it: no -c, and -f takes a format.
-const bsdStat = () => tool("stat", '[ "$1" = -f ] || { echo "stat: illegal option" >&2; exit 1; }\nf=$2; shift 2\ncase $f in %m) /usr/bin/stat -c %Y "$@" ;; "%m %N") /usr/bin/stat -c "%Y %n" "$@" ;; *) /usr/bin/stat -c %s "$@" ;; esac');
+// stat as GNU (`-c`) or BSD (macOS, `-f`) has it, whichever this machine's own is: written in node.
+const statAs = (flag, size) => () => {
+  const script = join(fake.temp, "stat.cjs");
+  writeFileSync(script, `const [flag, format, ...files] = process.argv.slice(2);
+if (flag !== "${flag}") { console.error("stat: illegal option"); process.exit(1); }
+for (const f of files) {
+  const s = require("node:fs").statSync(f);
+  console.log(format.replace("${size}", s.size).replace(/%[Ym]/, Math.floor(s.mtimeMs / 1000)).replace(/%[nN]/, f));
+}
+`);
+  tool("stat", `exec '${process.execPath}' '${script}' "$@"`);
+};
 
 async function item(slug = "scout") {
   const dir = await makeBot(slug);
@@ -16,7 +26,7 @@ async function item(slug = "scout") {
   return dir;
 }
 
-for (const [name, setup] of [["GNU stat", () => {}], ["BSD stat", bsdStat]]) {
+for (const [name, setup] of [["GNU stat", statAs("-c", "%s")], ["BSD stat", statAs("-f", "%z")]]) {
   test(`JSON folders are read with ${name}`, async () => {
     reset(); setup();
     const S = await mod("bots/store.js");
@@ -162,7 +172,7 @@ test("installTool runs the official installer in an hc terminal", async () => {
 
 test("a claim is marked before it is moved, and never writes over another", async () => {
   reset();
-  tool("mv", 'stat -c %Y "$1" >> "$HOME/moved"; exec /bin/mv "$@"');
+  tool("mv", '{ stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; } >> "$HOME/moved"; exec /bin/mv "$@"');
   const S = await mod("bots/store.js");
   const from = join(fake.home, "a.json"), to = join(fake.home, ".doing-a.json");
   await writeFile(from, "new");

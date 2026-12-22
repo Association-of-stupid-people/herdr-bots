@@ -220,7 +220,8 @@ export async function platform() {
 const winPaths = (s) => String(s ?? "").replace(/^\/([a-zA-Z])\//gm, (_, d) => `${d.toUpperCase()}:/`);
 
 // `pbcopy` where there is none (Linux). Its output is dropped: these keep running to serve the clipboard.
-const PBCOPY = 'command -v pbcopy >/dev/null 2>&1 || pbcopy() { if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy >/dev/null 2>&1; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard >/dev/null 2>&1; elif command -v xsel >/dev/null 2>&1; then xsel -ib >/dev/null 2>&1; else echo "Install wl-clipboard or xclip to copy." >&2; return 127; fi; }\n';
+// macOS's own reads bytes as Mac Roman without a locale, which an app started from the Dock lacks.
+const PBCOPY = 'if command -v pbcopy >/dev/null 2>&1; then export LC_CTYPE=UTF-8; else pbcopy() { if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy >/dev/null 2>&1; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard >/dev/null 2>&1; elif command -v xsel >/dev/null 2>&1; then xsel -ib >/dev/null 2>&1; else echo "Install wl-clipboard or xclip to copy." >&2; return 127; fi; }; fi\n';
 
 export async function exec(command, args = [], options) {
   // on another machine (options.on) the tools are that machine's own

@@ -1,8 +1,7 @@
 // Stuck states, lost updates and failures that must be said.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, utimesSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
@@ -11,7 +10,7 @@ const json = async (p) => JSON.parse(await readFile(p, "utf8"));
 const put = async (p, v) => { mkdirSync(join(p, ".."), { recursive: true }); await writeFile(p, typeof v === "string" ? v : JSON.stringify(v)); };
 const hcOk = () => ({ code: 0, stdout: "{}", stderr: "" });
 const state = (b) => join(fake.home, ".herdr", "bots-state", b.slug);
-const old = (p) => execFileSync("touch", ["-d", "1 hour ago", p]);
+const old = (p) => utimesSync(p, new Date(Date.now() - 3600000), new Date(Date.now() - 3600000));
 async function bots(...slugs) {
   reset();
   const S = await mod("bots/store.js");

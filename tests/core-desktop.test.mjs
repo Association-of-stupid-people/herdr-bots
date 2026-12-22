@@ -10,6 +10,13 @@ import { fake, reset, mod, makeBot } from "./support/harness.mjs";
 
 const tool = (name, script) => { writeFileSync(join(fake.bin, name), `#!/bin/sh\n${script}\n`); chmodSync(join(fake.bin, name), 0o755); };
 
+test("a program that would open a dialog is not there unless a test fakes it", async () => {
+  reset();
+  const { exec, platform } = await mod("bots/win.js");
+  assert.equal(await platform(), "linux");
+  for (const name of ["osascript", "pbpaste", "sips", "open", "zenity", "xclip"]) assert.equal((await exec("sh", ["-c", 'command -v "$1"', "sh", name])).code, 127, name);
+});
+
 test("the clipboard is written with xclip, by copyText and by the UI's pbcopy lines", async () => {
   reset();
   tool("xclip", 'cat > "$HOME/clip"');

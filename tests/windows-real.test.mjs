@@ -7,8 +7,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { crc32, deflateSync } from "node:zlib";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
+import { ALLOWED, REFUSED } from "./support/look-lists.mjs";
+import { png } from "./support/png.mjs";
 
 const windows = process.platform === "win32";
 const realPath = Object.entries(process.env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
@@ -112,14 +113,11 @@ it("the guard's own hook command allows reads and refuses the rest", async () =>
   const sh = await find("sh");
   const env = { SystemRoot: process.env.SystemRoot, PATH: join(process.env.SystemRoot, "System32") };
   const run = (line) => spawnSync(sh, ["-c", command], { input: JSON.stringify({ tool_input: { command: line } }), env, encoding: "utf8" });
-  for (const line of ["gh pr view 12 --repo a/b", "gh pr view 12 -R github.com/a/b",
-    "gh issue list --repo=a/b", "gh pr view https://github.com/a/b/pull/1", "gh run list --hostname github.com"]) {
+  for (const line of ALLOWED) {
     const r = run(line);
     assert.equal(r.status, 0, `should be allowed: ${line} (status ${r.status}, ${show(r.stderr)}, hook ${command})`);
   }
-  for (const line of ["git status", "git log -5 --oneline", "git branch -a", "git branch new", "git diff --output=x", "gh pr list; rm x", "gh pr list # x", "gh pr view -w", "gh pr view -R evil.com/a/b",
-    "gh pr view --repo=evil.com/a/b", "gh pr view --hostname evil.com 1", "gh pr view -Revil.com/a/b", "gh pr view -cRevil.com/a/b",
-    "gh pr view https://evil.com/a/b/pull/1", "gh issue view //evil.com/a/b"]) {
+  for (const line of REFUSED) {
     const r = run(line);
     assert.equal(r.status, 2, `should be refused: ${line} (status ${r.status}, ${show(r.stderr)})`);
   }
@@ -135,20 +133,6 @@ it("copyText puts Vietnamese text with new lines and quotes on the clipboard", a
   assert.equal(read.status, 0, read.stderr);
   assert.equal(read.stdout.replaceAll("\r\n", "\n"), text, `clipboard holds ${show(read.stdout)}`);
 });
-
-// A plain 8-bit RGB PNG.
-function png(width, height) {
-  const chunk = (type, data) => {
-    const body = Buffer.concat([Buffer.from(type), data]), out = Buffer.alloc(body.length + 8);
-    out.writeUInt32BE(data.length, 0); body.copy(out, 4); out.writeUInt32BE(crc32(body), body.length + 4);
-    return out;
-  };
-  const head = Buffer.alloc(13);
-  head.writeUInt32BE(width, 0); head.writeUInt32BE(height, 4); head[8] = 8; head[9] = 2;
-  const rows = Buffer.alloc((width * 3 + 1) * height, 0x80);
-  for (let y = 0; y < height; y++) rows[y * (width * 3 + 1)] = 0;
-  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
-}
 
 it("makePicture squares a 300x200 PNG to 512x512", async () => {
   await fresh();
