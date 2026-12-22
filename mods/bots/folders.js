@@ -4,7 +4,7 @@
 // ("bots.order", a folder in it as "folder:<id>"), which 0.2.0 reads past. A key whose bot is
 // missing or removed is kept and simply not drawn: it may be a folder that can't be read today.
 
-import { home, readTextFile, writeTextFile } from "herdr";
+import { home, readTextFile, writeTextFile, notify } from "herdr";
 import { exec } from "./win.js";
 
 export const NAME_MAX = 55;
@@ -20,7 +20,7 @@ export function parse(raw) {
   if (!Array.isArray(data?.folders)) throw new Error("it holds no list of folders");
   const ids = new Set(), claimed = new Set(), out = [];
   for (const f of data.folders) {
-    if (!f || typeof f.id !== "string" || !/^[a-z0-9]+$/i.test(f.id) || ids.has(f.id)) continue;
+    if (!f || typeof f.id !== "string" || !/^[\w.:-]{1,64}$/.test(f.id) || ids.has(f.id)) continue;
     ids.add(f.id);
     const keys = (Array.isArray(f.keys) ? f.keys : []).filter((k) => typeof k === "string" && k && !claimed.has(k) && claimed.add(k));
     out.push({ ...f, name: String(f.name ?? "").trim().slice(0, NAME_MAX) || "Folder", folded: f.folded === true, keys });
@@ -28,28 +28,40 @@ export function parse(raw) {
   return out;
 }
 
-const broken = (e) => new Error(`Couldn't read your bot folders (${foldersPath()}): ${e?.message ?? e}. Fix the file or delete it.`);
-
-export async function readFolders() {
-  const raw = await readTextFile(foldersPath());
-  try { return parse(raw); } catch (e) { throw broken(e); }
+// The file's text and folders. One that isn't readable is moved aside, never written over, and said.
+async function load() {
+  const path = foldersPath(), raw = await readTextFile(path);
+  try { return { raw, folders: parse(raw) }; }
+  catch (e) {
+    const aside = `${path}.${Date.now()}.bak`;
+    const r = await exec("mv", ["--", path, aside]);
+    if (r.code !== 0 && (await readTextFile(path)) != null) throw new Error(`Couldn't read your bot folders (${path}): ${e?.message ?? e}. Fix the file or delete it.`);
+    if (r.code === 0) notify({ title: `Your bot folders couldn't be read (${e?.message ?? e}). The file is kept as ${aside}; put it back once fixed.`, level: "error" });
+    return { raw: null, folders: [] };
+  }
 }
+
+export const readFolders = async () => (await load()).folders;
 
 /**
  * Changes the file as it is now, so two windows don't undo each other. `change(folders)` returns
- * the new list. A file that can't be read is left alone. Returns what it holds afterwards.
+ * the new list. Written beside it and moved over it, so a crash half way leaves the old file.
+ * Returns what it holds afterwards.
  */
 export async function changeFolders(change) {
   await exec("mkdir", ["-p", dir()]);
   for (let i = 0; ; i++) {
-    const raw = await readTextFile(foldersPath());
-    let now;
-    try { now = parse(raw); } catch (e) { throw broken(e); }
-    const next = change(now);
+    const { raw, folders } = await load();
+    const next = change(folders);
     const text = `${JSON.stringify({ folders: next }, null, 2)}\n`;
     if (text === raw) return next;
-    try { await writeTextFile(foldersPath(), text, raw); return next; }
-    catch (e) { if (i >= 5) throw e; }
+    const tmp = `${foldersPath()}.${newId()}.tmp`;
+    await writeTextFile(tmp, text, null);
+    const same = (await readTextFile(foldersPath())) === raw; // else another window wrote meanwhile
+    const r = same ? await exec("mv", ["-f", "--", tmp, foldersPath()]) : null;
+    if (r?.code === 0) return next;
+    await exec("rm", ["-f", "--", tmp]);
+    if (i >= 5) throw new Error(r?.stderr?.trim() || "the file keeps changing");
   }
 }
 

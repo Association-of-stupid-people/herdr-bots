@@ -87,6 +87,7 @@ export default class Bots extends View {
     if (this.role === "sidebar") {
       setShared("bots.sidebar", shared("layout"));
       cx.timer.every(500, (cx) => this.fit(cx)); // the section grows and shrinks with what it shows
+      cx.timer.every(2000, (cx) => cx.spawn((cx) => this.refreshFolders(cx))); // the file is outside the watched folder
       this.listen(cx);
     }
     this.watchSetup(cx);
@@ -362,6 +363,7 @@ export default class Bots extends View {
           this.workersBy[b.slug] = await W.listWorkers(b, listed);
           this.itemsBy[b.slug] = await S.listItems(b, new Set(this.workersBy[b.slug].filter(W.workerLive).map((w) => w.item).filter(Boolean)), listed);
           this.purpose[b.slug] = await S.purposeOf(b);
+          this.forgetGone(b, listed);
         } catch (e) { failed ??= `Couldn't read ${b.name}: ${e?.message ?? e}`; continue; }
         if (this.leads()) { try { await S.writeDigest(b, this.itemsBy[b.slug], this.workersBy[b.slug]); } catch {} }
         if (this.role === "sidebar") {
@@ -816,16 +818,30 @@ export default class Bots extends View {
 
   // Shown at once, then written: `change(list)` returns the new list, and is applied again to the file as it is by then.
   editFolders(cx, change) {
-    this.folders = change(this.folderList()); setShared("bots.folderlist", this.folders);
+    const before = this.folderList();
+    this.folders = change(before); setShared("bots.folderlist", this.folders);
     this.fit(cx); cx?.notify();
+    this.folderEdits = (this.folderEdits ?? 0) + 1;
+    // In turn: a rename must not reach the file before the folder it names.
+    const saved = (this.folderQueue ?? Promise.resolve()).then(() => F.changeFolders(change));
+    this.folderQueue = saved.catch(() => {});
     cx.spawn(async (cx) => {
-      try { this.folders = await F.changeFolders(change); }
+      try { this.folders = await saved; }
       catch (e) {
         this.failed("Couldn't save your folders: ", e, cx);
-        try { this.folders = await F.readFolders(); } catch {} // said above; what was read before stays
+        try { this.folders = await F.readFolders(); } catch { this.folders = before; } // said above
       }
+      this.folderEdits--;
       setShared("bots.folderlist", this.folders); this.fit(cx); cx.notify();
     });
+  }
+  // What another window changed: one file read, no process.
+  async refreshFolders(cx) {
+    if (this.folderEdits) return;
+    let now;
+    try { now = await F.readFolders(); } catch (e) { this.note = e.message; return; }
+    if (this.folderEdits || JSON.stringify(now) === JSON.stringify(this.folderList())) return;
+    this.folders = now; setShared("bots.folderlist", now); this.fit(cx); cx.notify();
   }
   // A deleted bot or group leaves its folder, so one made later under the same name doesn't turn up there.
   async unfile(key) {
@@ -842,10 +858,21 @@ export default class Bots extends View {
   }
   // A new folder goes on top, takes `key` along if it was made for one, and asks for its name in place.
   newFolder(key, cx) {
-    const id = F.newId(), name = this.freeName("New folder");
+    // The rail draws no folders: named in a dialog, never in a row that isn't there (that would stop all dragging).
+    if ((this.width ?? 999) < 160) {
+      this.ask({ title: "New folder", label: "Name", value: this.freeName("New folder"), ok: "Create", required: true, max: F.NAME_MAX },
+        (name, cx) => this.addFolder(key, this.freeName(String(name).trim().slice(0, F.NAME_MAX) || "New folder"), cx));
+      return;
+    }
+    setShared("bots.folded", false);
+    if (this.searching) { this.searching = false; this.query.set_value(""); }
+    this.renameFolder(this.addFolder(key, this.freeName("New folder"), cx), cx);
+  }
+  addFolder(key, name, cx) {
+    const id = F.newId();
     this.editFolders(cx, (list) => (list.some((f) => f.id === id) ? list : [{ id, name, folded: false, keys: [] }, ...(key ? F.fileInto(list, key, null) : list)])
       .map((f) => (f.id === id && key ? { ...f, keys: [key] } : f)));
-    this.renameFolder(id, cx);
+    return id;
   }
   renameFolder(id, cx) {
     const f = this.folderList().find((x) => x.id === id);
@@ -927,7 +954,8 @@ export default class Bots extends View {
   folderPickMenu(key) {
     const list = this.folderList(), now = list.find((f) => f.keys.includes(key)), arg = key.replace(/^g:/, "g.");
     menu([["New folder", `fnew-${arg}`], ...(now ? [["No folder", `fout-${arg}`]] : []),
-      ...list.slice(0, 16).map((f) => [`${f === now ? "✓ " : "   "}${f.name}`, f === now ? null : `fto-${f.id}~${arg}`])]);
+      ...list.slice(0, 16).map((f) => [`${f === now ? "✓ " : "   "}${f.name}`, f === now ? null : `fto-${f.id}~${arg}`]),
+      ...(list.length > 16 ? [["More: drag onto it, or right-click the folder → Add", null]] : [])]);
   }
   // What can be put into a folder: the ones not in it, a screenful at a time.
   folderAddMenu(id) {
@@ -973,6 +1001,7 @@ export default class Bots extends View {
   // The section is as tall as what it shows (side.js `heightOf`); a bot shown from elsewhere flashes in the list.
   // Its height moves there in a few quick steps, so the lists below it slide instead of jumping.
   fit(cx) {
+    if (this.asked && cx) this.takeAnswer(cx);
     if (this.drag?.leftAt && Date.now() - this.drag.leftAt > 5000) this.dragCancel(cx);
     const block = props()?.block;
     if (!block) return;
@@ -1009,7 +1038,7 @@ export default class Bots extends View {
     this.side = "home"; // the right panel: home | soul | memory | settings
     this.item = null; // the open item's number
     this.picked = new Set(); // the numbers of the items picked on Home
-    this.more = {}; this.held = {}; this.multi = {}; this.seenWas = {}; // more rows per section; answers not sent yet; what was seen before this visit
+    this.more = {}; this.held = {}; this.multi = {}; this.aims = {}; this.seenWas = {}; // more rows per section; answers not sent yet; what was seen before this visit
     // Search in Home's items: open or not, what is typed, which match the keys are on.
     this.searchingItems = false; this.itemAt = 0; this.matches = [];
     this.itemQuery = InputState.new({ placeholder: "Search items…", value: "" });
@@ -1137,9 +1166,7 @@ export default class Bots extends View {
       }
       this.wasOpen = open;
     }
-    // What a dialog this copy opened was answered with.
-    const a = shared("bots.answer");
-    if (a && this.asked && a.id === this.asked.id) { const then = this.asked.then; this.asked = null; setShared("bots.answer", null); then(a.value, cx); }
+    this.takeAnswer(cx);
     const pick = shared("bots.pick");
     if (!pick || pick.n === this.pickN) return;
     const fresh = Date.now() - pick.n < 15000;
@@ -1596,34 +1623,70 @@ export default class Bots extends View {
   answer(text, cx) {
     const b = this.bot, item = this.openItem;
     if (!b || !item || !text) return;
+    const key = `${b.slug}#${item.n}`, { q, gone } = this.target(item, key);
+    if (gone) { // kept in the box: words for one question are never handed to another
+      this.aims[key] = { question: null };
+      this.note = "That question is no longer asked, so nothing was sent. Press send again to post your text as a comment.";
+      cx.notify();
+      return;
+    }
     this.reply.set_value("");
-    const key = `${b.slug}#${item.n}`, held = this.held[key] ?? {};
-    const pending = item.asks.filter((q) => !(q.question in held));
-    const q = pending[Math.min(this.askAt ?? 0, Math.max(0, pending.length - 1))];
-    delete this.replyDrafts[key];
+    delete this.replyDrafts[key]; delete this.aims[key];
     if (!q) { this.comment(b, item, text, cx); return; }
     this.fill(b, item, q.question, text, cx);
+  }
+  // What the reply box answers, by the question's own words: the one chosen (or typed under), else
+  // the first still open. `q` null: a comment; `gone`: the chosen one is no longer asked.
+  target(item, key) {
+    const aim = this.aims[key], held = this.held[key] ?? {};
+    if (aim && (!aim.auto || this.reply.value().trim())) {
+      if (aim.question == null) return { q: null };
+      const q = item.asks.find((x) => x.question === aim.question);
+      if (q) return { q };
+      if (this.reply.value().trim()) return { q: null, gone: true };
+    }
+    delete this.aims[key]; // nothing typed: nothing to keep aimed
+    return { q: item.asks.find((x) => !(x.question in held)) ?? null };
+  }
+  // Words typed under the question shown stay with it, whatever is answered or dropped meanwhile.
+  pin(item, key) {
+    if (this.item !== item.n || this.aims[key] || !this.reply.value().trim()) return;
+    this.aims[key] = { question: this.target(item, key).q?.question ?? null, auto: true };
   }
   // One line's answer; null: skipped.
   fill(b, item, question, text, cx) {
     const key = `${b.slug}#${item.n}`;
-    this.held[key] = { ...(this.held[key] ?? {}), [question]: text };
-    this.askAt = 0; this.hideAsk = false;
-    const open = item.asks.some((q) => !(q.question in this.held[key]));
-    if (!open && (item.asks.length === 1 || (!item.asks.some((q) => q.multi) && Object.values(this.held[key]).some((a) => a != null)))) this.sendAnswers(b, item, cx);
+    this.pin(item, key);
+    const held = (this.held[key] = { ...(this.held[key] ?? {}), [question]: text });
+    if (this.aims[key]?.question === question && !this.reply.value().trim()) delete this.aims[key];
+    this.hideAsk = false;
+    const lines = item.asks.filter((q) => q.question in held);
+    if (lines.length === item.asks.length && (item.asks.length === 1 || (!item.asks.some((q) => q.multi) && lines.some((q) => held[q.question] != null)))) this.sendAnswers(b, item, cx);
     else cx.notify();
   }
   // A pick on a line that takes several: held as they are, sent only by Send.
   pickSeveral(b, item, question, picks) {
-    const key = `${b.slug}#${item.n}`, held = { ...(this.held[key] ?? {}) };
-    if (picks.length) held[question] = picks.join(", "); else delete held[question];
+    const key = `${b.slug}#${item.n}`;
+    this.pin(item, key);
+    const held = { ...(this.held[key] ?? {}) };
+    if (picks.length) held[question] = picks; else delete held[question];
     this.held[key] = held;
   }
-  unhold(key, question) { const held = { ...(this.held[key] ?? {}) }; delete held[question]; this.held[key] = held; this.askAt = 0; }
+  unhold(key, question) { const held = { ...(this.held[key] ?? {}) }; delete held[question]; this.held[key] = held; }
+  // What was typed or picked for an item goes with it: a later item under its number starts empty.
+  forget(key) { for (const m of [this.held, this.multi, this.aims, this.replyDrafts]) delete m?.[key]; }
+  forgetGone(b, listed) {
+    const files = listed?.get(`${b.home}/items`);
+    if (!files || !this.aims) return; // no listing, or not a view
+    const have = new Set([...files.map((f) => f.file), ...(this.itemsBy[b.slug] ?? []).map((i) => `${i.n}.json`)]);
+    for (const m of [this.held, this.multi, this.aims, this.replyDrafts]) {
+      for (const key of Object.keys(m ?? {})) if (key.startsWith(`${b.slug}#`) && !have.has(`${key.slice(b.slug.length + 1)}.json`)) delete m[key];
+    }
+  }
   sendAnswers(b, item, cx) {
     const key = `${b.slug}#${item.n}`, held = this.held[key] ?? {};
     // A skipped line goes too, so the bot stops waiting on it and knows it got no answer.
-    const answers = item.asks.filter((q) => q.question in held).map((q) => ({ question: q.question, answer: held[q.question] ?? "Skipped" }));
+    const answers = item.asks.filter((q) => q.question in held).map((q) => ({ question: q.question, answer: Array.isArray(held[q.question]) ? held[q.question].join(", ") : held[q.question] ?? "Skipped" }));
     delete this.held[key];
     if (!answers.length) return;
     this.toBottom = true;
@@ -1669,7 +1732,7 @@ export default class Bots extends View {
   openTheItem(n, cx) {
     if (n !== this.item) this.swap(cx);
     this.keepReply();
-    this.item = n; this.askAt = 0; this.hideAsk = false; this.note = null;
+    this.item = n; this.hideAsk = false; this.note = null;
     this.reply.set_value(this.replyDrafts[`${this.sel}#${n}`] ?? "");
     cx.notify();
   }
@@ -1721,12 +1784,13 @@ export default class Bots extends View {
   }
   // Who one item can be handed to: another bot, or the owner.
   reassignMenu(b, item) {
-    const others = this.bots.filter((x) => x.slug !== b.slug).slice(0, 16);
-    menu([["Hand this item to", null], ...others.map((x) => [x.name, `giveto-${x.slug}`]), ...(item.assignee === "owner" ? [] : [["Me: I'll do it", "giveme"]])]);
+    const all = this.bots.filter((x) => x.slug !== b.slug);
+    menu([["Hand this item to", null], ...all.slice(0, 16).map((x) => [x.name, `giveto-${x.slug}`]),
+      ...(all.length > 16 ? [[`More: ask ${b.name} in its chat to hand it over`, null]] : []), ...(item.assignee === "owner" ? [] : [["Me: I'll do it", "giveme"]])]);
   }
   reassign(b, item, to, cx) {
     if (!to) return;
-    this.act(cx, async () => { await S.reassignItem(b, item, to); if (this.sel === b.slug && this.item === item.n) this.item = null; }, `reassign-${b.slug}-${item.n}`);
+    this.act(cx, async () => { await S.reassignItem(b, item, to); this.forget(`${b.slug}#${item.n}`); this.clearPicks(); if (this.sel === b.slug && this.item === item.n) this.item = null; }, `reassign-${b.slug}-${item.n}`);
   }
   // Moves items by hand. A cancel asks for its reason first, Waiting for what it waits on; the bot is told once for all of them.
   moveItems(b, items, status, cx) {
@@ -1738,6 +1802,11 @@ export default class Bots extends View {
     else go("", cx);
   }
   // Opens a dialog that asks for some text; `then(value, cx)` runs when it is answered (never when it is cancelled).
+  // What a dialog this copy opened was answered with.
+  takeAnswer(cx) {
+    const a = shared("bots.answer");
+    if (a && this.asked && a.id === this.asked.id) { const then = this.asked.then; this.asked = null; setShared("bots.answer", null); then(a.value, cx); }
+  }
   ask(spec, then) {
     const id = `a${Date.now()}`;
     this.asked = { id, then };
@@ -1953,8 +2022,7 @@ export default class Bots extends View {
     });
   }
 
-  cancelStale(b, cx) {
-    const stale = (this.itemsBy[b.slug] ?? []).filter((i) => i.stale);
+  cancelStale(b, cx, stale = (this.itemsBy[b.slug] ?? []).filter((i) => i.stale)) {
     this.act(cx, () => S.setItemStatus(b, stale, "canceled", `No activity for ${S.staleDays(b)} days.`), `stale-${b.slug}`);
   }
 

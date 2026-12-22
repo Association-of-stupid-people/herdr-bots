@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir } from "node:fs/promises";
 import { fake, mod, texts, walk, byId, fire, renderOps, resetOps, command, makeBot } from "./support/harness.mjs";
 import { view, bot, term, idle } from "./ui-helpers.mjs";
 
@@ -102,13 +102,18 @@ test("a bot is moved in and out by menu and by drag", async () => {
   assert.deepEqual((await saved())[0].keys, ["bot2"]);
 });
 
-test("a file that can't be read is said and left alone; a missing bot is kept", async () => {
+test("a file that can't be read is kept aside and said; a missing bot is kept", async () => {
   const { v, draw } = await sidebar();
-  await mkdir(path().replace(/\/[^/]+$/, ""), { recursive: true });
+  const dir = path().replace(/\/[^/]+$/, "");
+  await mkdir(dir, { recursive: true });
   await writeFile(path(), "{ nonsense");
   await send("newfolder");
-  assert.equal(await readFile(path(), "utf8"), "{ nonsense");
-  assert.ok(fake.log.notify.some((n) => /bot folders/.test(n.title)));
+  const bak = (await readdir(dir)).filter((f) => f.endsWith(".bak"));
+  assert.equal(await readFile(`${dir}/${bak[0]}`, "utf8"), "{ nonsense");
+  assert.ok(fake.log.notify.some((n) => /kept as/.test(n.title)));
+  assert.equal((await saved()).length, 1, "and the new one is saved");
+  assert.ok(!(await readdir(dir)).some((f) => f.endsWith(".tmp")));
+  v.cancelRename({ notify() {} });
   await writeFile(path(), JSON.stringify({ folders: [{ id: "f1", name: "Kept", keys: ["nobody", "bot0"] }] }));
   v.folders = await F.readFolders();
   fake.shared.set("bots.folderlist", v.folders);
@@ -151,4 +156,24 @@ test("Move up works in another sort and keeps what was shown; filing into a fold
   await send("up-bot2");
   assert.equal(fake.shared.get("bots.sort"), "manual");
   assert.deepEqual(v.rows().map((r) => r.key), [`folder:${f.id}`, "bot0", "bot2", "bot1"]);
+});
+
+test("a new folder is never named in a row that isn't drawn; another window's change shows", async () => {
+  const { v, cx, draw } = await sidebar();
+  fake.shared.set("bots.folded", true);
+  await send("newfolder");
+  assert.equal(fake.shared.get("bots.folded"), false);
+  v.cancelRename(cx);
+  v.width = 60;
+  await send("newfolder");
+  assert.equal(v.renaming, null);
+  const dialog = fake.log.openOverlay.at(-1).props;
+  fake.shared.set("bots.answer", { id: dialog.id, value: "Rail" });
+  v.fit(cx);
+  await idle();
+  assert.ok((await saved()).some((f) => f.name === "Rail"));
+  await writeFile(path(), JSON.stringify({ folders: [{ id: "my-old.id:1", name: "Elsewhere", keys: [] }] }));
+  await v.refreshFolders(cx);
+  v.width = 300;
+  assert.ok(texts(draw()).includes("Elsewhere"));
 });
