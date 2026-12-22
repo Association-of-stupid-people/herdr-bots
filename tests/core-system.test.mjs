@@ -47,7 +47,8 @@ test("every call has a time limit, and one the runtime never ends is given up on
   assert.equal(fake.log.exec.at(-1).options.timeout, 30000);
   fake.commands.stuck = () => new Promise(() => {});
   const stuck = exec("stuck", [], { timeout: 10 });
-  sweep(Date.now() + 60000);
+  sweep(Date.now() + 10000);
+  sweep(Date.now() + 16000);
   assert.equal((await stuck).code, 124);
 });
 
@@ -153,4 +154,20 @@ test("installTool runs the official installer in an hc terminal", async () => {
   assert.deepEqual(await E.installTool("claude"), { terminal: "t9" });
   assert.match(argv.at(-1), /claude\.ai\/install\.sh/);
   await assert.rejects(E.installTool("hc"), /comes with Herdr/);
+});
+
+test("a claim is marked before it is moved, and never writes over another", async () => {
+  reset();
+  tool("mv", 'stat -c %Y "$1" >> "$HOME/moved"; exec /bin/mv "$@"');
+  const S = await mod("bots/store.js");
+  const from = join(fake.home, "a.json"), to = join(fake.home, ".doing-a.json");
+  await writeFile(from, "new");
+  const { utimesSync } = await import("node:fs");
+  utimesSync(from, new Date(0), new Date(0));
+  assert.ok(await S.claim(from, to));
+  assert.ok(Date.now() / 1000 - Number((await readFile(join(fake.home, "moved"), "utf8")).trim()) < 60);
+  await writeFile(from, "newer");
+  assert.equal(await S.claim(from, to), false);
+  assert.equal(await readFile(to, "utf8"), "new");
+  assert.equal(await S.claim(join(fake.home, "gone.json"), join(fake.home, ".doing-gone.json")), false);
 });

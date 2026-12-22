@@ -277,6 +277,8 @@ function chat(v, b, t) {
     if (v.asks[a] === "trust") { cards++; rows.push(card(`trust-${a}`, `Let ${who} work in its folder?`,
       `Claude Code asks this once for a new folder. It will be able to read, edit and run files in ${String(x.cwd ?? b.home).replace(home(), "~")}.`, false,
       [button(`trust-no-${a}`, "Not now", t, (cx) => v.answerTrust(a, false, cx)), button(`trust-yes-${a}`, "Trust and start", t, (cx) => v.answerTrust(a, true, cx), true)])); }
+    else if (v.asks[a] === "bypass") { cards++; rows.push(card(`bypass-${a}`, `${who}: Claude Code's Bypass Permissions warning`,
+      "Full access runs Claude Code in Bypass Permissions mode, where it asks before nothing. It warns once and waits for your answer. Herdr doesn't accept it for you: read it in the terminal and choose there.", false, [open])); }
     else if (v.asks[a] === "other" || late) { cards++; rows.push(card(`other-${a}`, v.asks[a] === "other" ? `${who} needs you` : `${who} is taking long to start`,
       v.asks[a] === "other" ? `${S.agentName(S.agentOf(b))} is asking something in its terminal before it starts. Answer it there.`
         : `${S.agentName(S.agentOf(b))} hasn't answered yet. Look at its terminal, or start it again.`, false, [...again, open])); }

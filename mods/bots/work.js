@@ -17,7 +17,7 @@ import { exec, isAbsolute, powershell, IS_WINDOWS } from "./win.js";
 import { need } from "./env.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf,
-  isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, recover, update, HOME, STATUS_NAMES } from "./store.js";
+  isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, recover, update, failed, samePath, HOME, STATUS_NAMES } from "./store.js";
 import { uuid, identity, MEMORY_CAP } from "./bot.js";
 import { mail } from "./mail.js";
 import { parseFacts, keyOf, change, apply, record, log, looksSecret, countFacts } from "./memory.js";
@@ -132,6 +132,15 @@ async function driftOf(repo, folder) {
 
 const SLOW = { timeout: 10 * 60000 }; // a big repository takes a while to check out
 
+const madePath = (b) => `${stateDir(b)}/workers.json`;
+/** Where worker `n` was started by the mod: { folder, project, own }, or null. */
+export async function workerMade(b, n) { try { return JSON.parse((await readTextFile(madePath(b))) ?? "{}")[n] ?? null; } catch { return null; } }
+// A folder that was there already is the project's only when git says they share a repository.
+async function isWorktreeOf(repo, folder) {
+  const common = async (at) => (await exec("git", ["-C", at, "rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout.trim();
+  return samePath(await common(repo), await common(folder));
+}
+
 // Starts a worker: a new worktree of its project (Herdr's own place for them), and the bot's agent in it.
 // `keep(fields)` records where it runs before it starts, so a start cut short can be picked up.
 async function launchWorker(b, w, projects, keep) {
@@ -143,7 +152,7 @@ async function launchWorker(b, w, projects, keep) {
   if (!project) throw new Error(`There is no project "${want}". Use a name from projects.md, or a folder's full path.`);
   await need("claude");
   if ((await exec("test", ["-d", project])).code !== 0) throw new Error(`There is no folder ${project}.`);
-  let folder = project, branch = "", drift = "";
+  let folder = project, branch = "", drift = "", own = true; // own: the project itself, or a worktree of it
   const top = await exec("git", ["-C", project, "rev-parse", "--show-toplevel"]);
   if (top.code === 0) {
     const repo = top.stdout.trim();
@@ -151,11 +160,22 @@ async function launchWorker(b, w, projects, keep) {
     folder = `${await worktreesDir()}/${base(repo)}/${b.slug}-${w.n}`;
     if ((await exec("test", ["-d", folder])).code !== 0) {
       await exec("mkdir", ["-p", folder.replace(/\/[^/]+$/, "")]);
+      // Each step gets the whole of "starting" again: two slow ones outlast it.
+      await keep({ starting: Date.now() });
       let r = await exec("git", ["-C", repo, "worktree", "add", "-b", branch, folder], SLOW);
-      if (r.code !== 0) r = await exec("git", ["-C", repo, "worktree", "add", folder, branch], SLOW); // the branch is there already
+      // Given up on is not failed: git may still be writing, so nothing is run a second time.
+      if (r.code !== 0 && r.code !== 124) { await keep({ starting: Date.now() }); r = await exec("git", ["-C", repo, "worktree", "add", folder, branch], SLOW); } // the branch is there already
+      if (r.code === 124) throw new Error(`Making the worktree took too long; it may still finish in ${folder}. Set "status" to "requested" once it has.`);
       if (r.code !== 0) throw new Error(`Couldn't make a worktree: ${(r.stderr || r.stdout).trim().split("\n").pop()}`);
-    } else { try { drift = await driftOf(repo, folder); } catch {} }
+      own = true;
+    } else {
+      own = await isWorktreeOf(repo, folder);
+      try { drift = await driftOf(repo, folder); } catch {}
+    }
   }
+  // What the mod made for this worker, kept where the bot's own files are not: trust.js goes by it.
+  await exec("mkdir", ["-p", stateDir(b)]);
+  await update(madePath(b), (all) => ({ ...all, [w.n]: { folder, project, own } }), {});
   const session = uuid();
   const made = { folder, branch, session, started: Date.now() };
   await keep(made);
@@ -224,6 +244,8 @@ async function tickWorker(b, w, projects) {
       try { await linkStarted(b, w); } catch {}
     } catch (e) {
       const why = String(e?.message ?? e);
+      // Its terminal may still appear: it stays "starting", and is picked up or given up on later.
+      if (e?.unsure) { await patchNow(path, (d) => { d.error = why; }); return; }
       await patchNow(path, (d) => Object.assign(d, { status: "failed", error: why }));
       await mail(b, `[Herdr worker #${w.n} failed] It couldn't be started. ${why}`);
     }
@@ -257,13 +279,19 @@ async function tickWorker(b, w, projects) {
     try {
       if (t) {
         const r = await exec("hc", ["send", "--", t.address, w.message]);
-        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc send failed");
+        if (r.code !== 0) throw failed(r, "hc send failed");
       } else {
         await need("claude");
         await start([`bot=${b.slug}`, `worker=${w.n}`], w.folder, [await resolve("claude"), ...claudeFlags(b), "--resume", w.session, "--", w.message]);
       }
       if (w.error) await patchNow(path, (d) => { d.error = null; });
     } catch (e) {
+      // It may have arrived: it is not sent again, and the bot is told.
+      if (e?.unsure) {
+        await patchNow(path, (d) => { d.error = `Your message may not have arrived: ${w.message.slice(0, 200)}`; });
+        await mail(b, `[Herdr worker #${w.n} asks] Your message to it may not have arrived (it took too long to send). Check its next report before you send it again.`);
+        return;
+      }
       // It waits in the file and is tried again; the card says why.
       await patchNow(path, (d) => Object.assign(d, { message: d.message ?? w.message, status: w.status, launched: 0, error: `Your message wasn't passed on: ${e?.message ?? e}` }));
     }
@@ -731,7 +759,8 @@ export async function processRequests(b) {
   // A new Home Chat asked for long ago must not end today's conversation.
   await exec("rm", ["-f", `${dir}/.doing-new-chat.json`]);
   for (const { file, data } of await readJsonDir(dir)) {
-    if (file === "new-chat.json") {
+    const name = file.replace(/\.r\d+\.json$/, ".json"); // one that was put back beside a newer one
+    if (name === "new-chat.json") {
       const st = statusOf(b, HOME);
       if (st === "working" || st === "starting" || st === "blocked") continue; // after its turn
       if (!(await claim(`${dir}/${file}`, `${dir}/.doing-${file}`))) continue;
@@ -739,13 +768,13 @@ export async function processRequests(b) {
       did.push({ kind: "newchat" });
     } else {
       if (!(await claim(`${dir}/${file}`, `${dir}/.doing-${file}`))) continue;
-      if (file === "new-bot.json" && String(data.name ?? "").trim()) {
+      if (name === "new-bot.json" && String(data.name ?? "").trim()) {
         const offer = { id: uuid().slice(0, 8), name: String(data.name).trim().slice(0, 60), purpose: String(data.purpose ?? "").trim().slice(0, 200),
           watches: String(data.watches ?? "").trim().slice(0, 300), does: String(data.does ?? "").trim().slice(0, 300), reports: String(data.reports ?? "").trim().slice(0, 300), at: Date.now() };
         await exec("mkdir", ["-p", stateDir(b)]);
         await update(`${stateDir(b)}/offers.json`, (now) => [...now, offer].slice(-5));
         did.push({ kind: "offer", offer });
-      } else if (file === "look-around.json") {
+      } else if (name === "look-around.json") {
         const look = { ...(b.look ?? {}) };
         if (typeof data.on === "boolean") look.on = data.on;
         if (LOOK_PRESETS.some((p) => p[0] === data.every)) look.every = data.every;
