@@ -84,13 +84,13 @@ const latePath = (b) => `${stateDir(b)}/requests-late.json`;
 const LATE_FOR = 24 * 3600000, LATE_EVERY = 5 * 60000;
 async function late(b) { try { return JSON.parse((await readTextFile(latePath(b))) ?? "[]"); } catch { return []; } }
 
-// The answer in the turn that read the mail at `at`: its last words before the next thing it was told
-// (one that arrived while it worked, with nothing said yet, doesn't end it).
+// The answer in the turn that read the mail at `at`: its last words before the next turn began.
+// What arrived while it worked (`queued`) began none.
 function answerAfter(items, at) {
   let said = null;
   for (const i of items.slice(at + 1)) {
     if (i.kind === "text" && !i.error) said = i;
-    else if (said && !["step", "item", "limit", "error", "text"].includes(i.kind)) break;
+    else if (!i.queued && !["step", "item", "limit", "error", "text"].includes(i.kind)) break;
   }
   return said;
 }

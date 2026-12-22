@@ -17,7 +17,7 @@ process.on("exit", () => { for (const dir of temps) try { rmSync(dir, { recursiv
 // What would open a window or a dialog (a test then waits for ever), touch the clipboard, or make a
 // test depend on what the machine has installed. A test that needs one writes its own into fake.bin.
 const BLOCKED = new Set(["osascript", "pbcopy", "pbpaste", "sips", "open", "xdg-open", "gio", "zenity", "kdialog", "xclip", "xsel", "wl-copy", "wl-paste",
-  "magick", "convert", "identify", "screencapture", "security", "defaults", "xcode-select", "say", "caffeinate", "hc", "claude", "opencode"]);
+  "gh", "magick", "convert", "identify", "screencapture", "security", "defaults", "xcode-select", "say", "caffeinate", "hc", "claude", "opencode"]);
 let tools = null;
 function standIn() {
   if (tools) return tools;

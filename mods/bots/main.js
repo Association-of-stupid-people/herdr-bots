@@ -16,7 +16,7 @@ import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { exec } from "./win.js";
 import { home, appHome, theme, panes, spaces, focused, run, readTextFile, watchFolder, checking, nextCommand, props, shared, setShared, knownAgents, layout, terminals, openOverlay, closeOverlay, notify, pickFolder } from "herdr";
-import { root, slugify, soulStarter, MEMORY_STARTER, kickoff, templateSoul } from "./bot.js";
+import { root, uuid, slugify, soulStarter, MEMORY_STARTER, kickoff, templateSoul } from "./bot.js";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
@@ -402,6 +402,7 @@ export default class Bots extends View {
   // Every half minute: what bots asked of the app, schedules and their runs, mail, workers, the
   // journal, usage limits, idle agents, and the runs a bot makes on its own (tidying its memory; Look around, when it is on).
   async keepGoing(cx, turn) {
+    const budget = { left: C.CLOSE_AT_ONCE }; // chats closed in this pass, over all bots
     const lost = () => turn && !turn.mine(); // a later upkeep took over: two would send mail and start runs twice
     const awake = !(this.settleUntil > Date.now());
     const projects = this.projects();
@@ -434,7 +435,7 @@ export default class Bots extends View {
         const back = await C.guardCloses(b, items);
         await W.journal(b, items.filter((i) => !back.includes(i.n)));
         await C.checkBacks(b, items, workers);
-        await C.closeChats(b, items, workers);
+        await C.closeChats(b, items, workers, budget);
       } catch (e) { this.couldNot(b, `Herdr couldn't look after its items and chats: ${e?.message ?? e}`); }
       try { await this.continueLimited(b); } catch (e) { this.couldNot(b, `It couldn't continue after its usage limit: ${e?.message ?? e}`); }
       // The liveliest step of a working chat, for its row.
@@ -459,6 +460,8 @@ export default class Bots extends View {
         else if (!busy && (await W.tidyDue(b))) this.background(b, "tidy", cx); // never while one of its conversations runs a turn
       } catch {}
     }
+    const gone = C.CLOSE_AT_ONCE - budget.left;
+    if (gone) notify({ title: `Closed ${gone} finished or quiet ${gone === 1 ? "chat" : "chats"}`, body: "To open one again: its bot's ⋯ menu, Reopen a closed chat…" });
   }
 
   // Tells the owner that something a bot does on its own did not finish (its third notification switch).
@@ -1031,6 +1034,7 @@ export default class Bots extends View {
     // What was typed, kept with what it was typed for: "slug/chat" (with what was sent from there and
     // not yet seen), a room's id, "slug#item", "slug/soul" or "slug/memory".
     this.lastChat = {}; // slug -> the chat last shown for it
+    this.viewId = uuid(); this.drafted = new Set(); // what this view tells care.js it holds
     this.drafts = {}; this.waiting = {}; this.roomDrafts = {}; this.replyDrafts = {}; this.fileDrafts = {};
     this.startingAt = {}; // terminal -> since when its agent hasn't reported
     this.agents = ["claude"]; // the agents installed here that a bot can run on
@@ -1122,6 +1126,7 @@ export default class Bots extends View {
 
   // Four times a second: picks from the sidebar, and stepping aside when the person goes elsewhere.
   quick(cx) {
+    if (Date.now() - (this.publishedAt ?? 0) > 20000) this.publishView();
     if (this.noteText && !this.note) { this.noteText = null; cx.notify(); }
     const justOpened = this.inView && !this.wasOpen;
     if (this.inView) {
@@ -1326,10 +1331,19 @@ export default class Bots extends View {
   }
   // Chats that hold typed or unseen words, and the one each view has selected: care.js closes neither.
   noteDraft(key, has) {
-    const all = shared("bots.drafts") ?? {};
-    if (Boolean(all[key]) === Boolean(has)) return;
-    const { [key]: _was, ...rest } = all;
-    setShared("bots.drafts", has ? { ...rest, [key]: true } : rest);
+    if (this.drafted.has(key) === Boolean(has)) return;
+    if (has) this.drafted.add(key); else this.drafted.delete(key);
+    this.publishView();
+  }
+  // Each view has its own entry, renewed while it lives, so none speaks over another.
+  publishView() {
+    const now = Date.now(), others = Object.entries(shared("bots.views") ?? {}).filter(([, v]) => now - v.at < C.VIEW_GONE);
+    this.publishedAt = now;
+    setShared("bots.views", { ...Object.fromEntries(others), [this.viewId]: { at: now, chat: this.viewing ?? null, drafts: [...this.drafted] } });
+  }
+  lookAt(slug, chat) {
+    const b = this.bots.find((x) => x.slug === slug);
+    if (b) S.lookedAt(b, chat).catch((e) => { this.note = `Couldn't update ${b.name}: ${e?.message ?? e}`; });
   }
   // What is typed and sent stays with its own bot and chat.
   stash() {
@@ -1337,6 +1351,7 @@ export default class Bots extends View {
     const key = `${this.sel}/${this.chat}`;
     this.drafts[key] = this.msg.value(); this.waiting[key] = this.pending;
     this.lastChat[this.sel] = this.chat;
+    this.lookAt(this.sel, this.chat);
     this.noteDraft(key, this.msg.value().trim() || this.pending.length);
     this.keepReply();
   }
@@ -1346,7 +1361,8 @@ export default class Bots extends View {
     for (const p of this.pending) p.after = this.loadSeq ?? 0;
     this.goneAt = null; this.chatLimit = null;
     this.noteDraft(key, false);
-    setShared("bots.chats", { ...(shared("bots.chats") ?? {}), [this.inView ? "view" : "tab"]: key });
+    this.viewing = key; this.publishView();
+    this.lookAt(this.sel, this.chat);
   }
   keepReply() { if (this.sel && this.item != null) this.replyDrafts[`${this.sel}#${this.item}`] = this.reply.value(); }
   keepRoomDraft() { if (this.room) this.roomDrafts[this.room] = this.roomMsg.value(); }

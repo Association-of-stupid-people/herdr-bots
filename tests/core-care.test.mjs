@@ -37,7 +37,7 @@ test("a bot can't close an item with a live worker, a wait or an open pull reque
   const C = await mod("bots/care.js");
   for (const n of [1, 2, 3, 4]) await item(b, n, n === 3 ? { links: ["https://github.com/a/b/pull/7"] } : {});
   await put(join(b.home, "workers", "1.json"), { n: 1, item: 1, title: "W", status: "running" });
-  await put(join(b.home, "workers", "2.json"), { n: 2, item: 3, title: "P", status: "finished", pr: { url: "https://github.com/a/b/pull/7", state: "open" } });
+  await put(join(b.home, "workers", "2.json"), { n: 2, item: 3, title: "P", status: "finished", pr: { url: "https://github.com/a/b/pull/7", state: "open", at: Date.now() } });
   await put(join(b.home, "automations", "ci.json"), { name: "CI check", item: 2, at: iso(Date.now() + 3600000), prompt: "look" });
   assert.deepEqual(await C.guardCloses(b, await S.listItems(b)), []);
   for (const n of [1, 2, 3, 4]) await item(b, n, { status: "done", close_note: "x", ...(n === 3 ? { links: ["https://github.com/a/b/pull/7"] } : {}) });
@@ -56,7 +56,7 @@ test("an item handed on is in one place, even when the app closed half way", asy
   await item(a, 1, { chat: "c1" });
   await item(b, 1, {});
   assert.deepEqual(await S.reassignItem(a, (await S.listItems(a))[0], b), { slug: "doer", n: 2 });
-  assert.deepEqual(readdirSync(join(a.home, "items")), []);
+  assert.equal((await itemAt(a, 1)).moved_to, "doer");
   assert.equal((await itemAt(b, 2)).title, "T1");
   assert.match(said(), /Item 2 "T1" is yours now/);
   // Cut short: once before the copy was written, once after.
@@ -65,7 +65,7 @@ test("an item handed on is in one place, even when the app closed half way", asy
   await item(b, 3, { handoff: { id: "y" } });
   for (const f of [".moving-5.json", ".moving-6.json"]) age(join(a.home, "items", f), 1);
   await S.recoverMoves(a, [a, b]);
-  assert.deepEqual(readdirSync(join(a.home, "items")), ["5.json"]);
+  assert.deepEqual(readdirSync(join(a.home, "items")).sort(), ["1.json", "5.json", "6.json"]);
 });
 
 test("an item goes back to the owner, by a bot's request too; a live worker holds it", async () => {
@@ -109,8 +109,8 @@ test("side chats close when finished or quiet, never while they owe something, a
   await item(b, 1, { status: "done", chat: "done" });
   await item(b, 2, { status: "needs_you", chat: "asked" });
   await put(state(b, "mail-queue.jsonl"), `${JSON.stringify({ chat: "mail", text: "x" })}\n`);
-  fake.shared.set("bots.drafts", { "scout/draft": true });
-  fake.shared.set("bots.chats", { view: "scout/selected" });
+  await put(join(fake.home, ".herdr", "bots-state", "chats-since"), String(Date.now() - 60 * 86400000));
+  fake.shared.set("bots.views", { one: { at: Date.now(), chat: "scout/selected", drafts: ["scout/draft"] } });
   assert.deepEqual((await C.closeChats(b, await S.listItems(b))).sort(), ["done", "quiet"]);
   assert.deepEqual(S.closedChats(b).map((c) => c.session).sort(), ["s-done", "s-quiet"]);
   await S.reopenChat(b, "quiet");
@@ -176,9 +176,15 @@ test("a tidy-up that files too many lines files the first 20 and keeps the rest"
   await put(join(b.home, "MEMORY.md"), `# Memory\n\n${lines.join("\n")}\n`);
   await S_chat(b);
   const reply = ["BEGIN MEMORY.md", "# Memory", "END MEMORY.md", "BEGIN memory/old.md", "# Old", ...lines, "END memory/old.md"].join("\n");
-  writeFileSync(join(fake.bin, "claude"), `#!/bin/sh\ncat <<'END'\n${reply}\nEND\n`);
-  chmodSync(join(fake.bin, "claude"), 0o755);
+  // Windows finds claude.exe (the harness's where.exe) and Git's sh runs it by its "#!" line.
+  for (const name of ["claude", "claude.exe"]) {
+    writeFileSync(join(fake.bin, name), `#!/bin/sh\ncat > "$HOME/stdin.txt"\ncat <<'END'\n${reply}\nEND\n`);
+    chmodSync(join(fake.bin, name), 0o755);
+  }
   await W.tidyUp(b);
+  // The prompt is too long for a Windows command line: it goes in on stdin.
+  assert.match(await readFile(join(fake.home, "stdin.txt"), "utf8"), /^Tidy-up:[\s\S]*fact number 23/);
+  assert.ok(fake.log.exec.every((c) => c.args.every((a) => String(a).length < 8000)));
   const left = await readFile(join(b.home, "MEMORY.md"), "utf8"), filed = await readFile(join(b.home, "memory", "old.md"), "utf8");
   assert.equal(filed.split("fact number").length - 1, 20);
   assert.equal(left.split("fact number").length - 1, 4);
@@ -250,7 +256,7 @@ test("the view remembers each bot's chat, marks drafts and offers closed chats",
   view.pick("asker", cx, "c1"); await idle();
   view.msg.set_value("half typed");
   view.pick("doer", cx); await idle();
-  assert.deepEqual(fake.shared.get("bots.drafts"), { "asker/c1": true });
+  assert.deepEqual(Object.values(fake.shared.get("bots.views"))[0].drafts, ["asker/c1"]);
   view.pick("asker", cx); await idle();
   assert.equal(view.chat, "c1");
   view.headMenu(view.bot);

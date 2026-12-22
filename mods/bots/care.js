@@ -2,15 +2,18 @@
 // chats that are finished or quiet, and side-chat turns that failed (Orca: bot-item-close-guard.ts,
 // bot-item-waiting-check-back.ts, bot-finished-chat-close.ts, bot-side-chat-failure-alert.ts).
 //
-// State, outside the bot's home: open-items.json (the status each open item had), waiting.json
-// (since when each Waiting item waits), failed-turns.json (the failures already told).
+// State, outside the bot's home: open-items.json (the status each open item had), owner-closed.json
+// (what the owner closed, store.js), refused.json (closes put back), waiting.json (since when each
+// Waiting item waits), failed-turns.json (the failures already told). Beside the bots' state:
+// chats-since (when this Herdr first closed chats: older ones get their seven days from then).
 
-import { exec } from "./win.js";
-import { readTextFile, shared } from "herdr";
-import { put, update, stateDir, readJsonDir, patchItem, chatsOf, closeChat, statusOf, term, driverOf, sessionFile, transcript, unanswered, isoNow, STATUS_NAMES } from "./store.js";
+import { exec, isAbsolute } from "./win.js";
+import { home, readTextFile, shared } from "herdr";
+import { put, update, stateDir, readJsonDir, listDirs, listItems, resolve, patchItem, chatsOf, closeChat, statusOf, term, driverOf, sessionFile, transcript, unanswered, isoNow, STATUS_NAMES } from "./store.js";
 import { listWorkers, workerLive, prOf } from "./work.js";
 import { listAutomations } from "./runs.js";
 import { mail } from "./mail.js";
+import { quiet } from "./bot.js";
 
 const DAY = 86400000;
 const closed = (i) => i.status === "done" || i.status === "canceled";
@@ -33,49 +36,80 @@ function waitsFor(autos, i) {
 const PR_LINK = /^https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/i;
 const isOpen = (pr) => pr?.state === "open" || pr?.state === "draft";
 
-// What still runs for an item, as lines to tell the bot.
+// What still runs for an item: { why: lines to tell the bot, ids: which blockers, unchecked: pull requests nothing is known of }.
 async function blockersOf(b, i) {
   const workers = (await listWorkers(b)).filter((w) => w.item === i.n);
-  const lines = workers.filter(workerLive).map((w) => `- worker ${w.n} "${w.title}" is ${w.status}`);
-  lines.push(...waitsFor(await listAutomations(b), i).map((a) => `- the wait "${a.name}" (automations/${a.file}) has not run`));
+  const why = [], ids = [], unchecked = [];
+  const block = (id, line) => { ids.push(id); why.push(line); };
+  for (const w of workers.filter(workerLive)) block(`worker ${w.n}`, `- worker ${w.n} "${w.title}" is ${w.status}`);
+  for (const a of waitsFor(await listAutomations(b), i)) block(a.file, `- the wait "${a.name}" (automations/${a.file}) has not run`);
   const prs = new Map(); // url -> what was last seen of it
   for (const w of workers) if (w.pr?.url) prs.set(w.pr.url, w.pr);
   for (const link of i.links.filter((l) => PR_LINK.test(l))) if (!prs.has(link)) prs.set(link, null);
   for (const [url, known] of [...prs].slice(0, 10)) {
     let now = known;
-    if (!known || isOpen(known)) { try { now = (await prOf(b.home, url)) ?? known; } catch {} }
-    if (isOpen(now)) lines.push(`- pull request ${url} is ${now.state}`);
+    if (!known?.state || isOpen(known)) {
+      let got = null;
+      try { got = await prOf(b.home, url); } catch {}
+      if (got) now = got;
+      // Nothing known of it, or "open" as of over a day ago with no gh to ask again: it doesn't block.
+      else if (!known?.state || (Date.now() - (known.at ?? 0) > DAY && !isAbsolute(await resolve("gh")))) { unchecked.push(url); continue; }
+    }
+    if (isOpen(now)) block(url, `- pull request ${url} is ${now.state}`);
   }
-  return lines;
+  return { why, ids, unchecked };
 }
+
+const TELL = 2; // how often a bot is told why before the item is left to its owner
+const noted = (d, text) => { d.activity = [...(Array.isArray(d.activity) ? d.activity : []), { at: isoNow(), by: "herdr", text }]; };
 
 /**
  * A bot closes an item by editing its file, so the refusal comes after: one it closed with a live
- * worker, a wait or an open pull request goes back to what it was, and the bot is told why. The
- * owner closes what they like. `items`: listItems(). Returns the numbers put back.
+ * worker, a wait or an open pull request goes back to what it was, and the bot is told why, twice
+ * at most for the same blockers; then it goes back silently and is Needs you, once. What the owner
+ * closed stays closed. `items`: listItems(). Returns the numbers put back.
  */
 export async function guardCloses(b, items = []) {
   const path = `${stateDir(b)}/open-items.json`;
   const was = await json(path, null);
   if (!items.length && was == null) return [];
-  const now = { ...(was ?? {}) }, back = [];
+  const owner = await json(`${stateDir(b)}/owner-closed.json`, {});
+  const refused = await json(`${stateDir(b)}/refused.json`, {});
+  const now = { ...(was ?? {}) }, back = [], reopened = [], counts = new Map(); // n -> its new count, or null
   for (const i of items) {
-    if (!closed(i)) { now[i.n] = i.status; continue; }
+    if (!closed(i)) {
+      now[i.n] = i.status;
+      // Changed after the owner closed it: open again. (What was read before that close is older.)
+      if (owner[i.n] && i.mtime > owner[i.n]) reopened.push(i.n);
+      continue;
+    }
     const before = now[i.n];
     delete now[i.n];
-    const last = i.activity[i.activity.length - 1];
-    if (!before || (last?.by === "owner" && /^(marked this done|canceled this)/.test(last.text))) continue;
-    const why = await blockersOf(b, i);
-    if (!why.length) continue;
+    if (!before || owner[i.n]) { if (refused[i.n]) counts.set(i.n, null); continue; }
+    const { why, ids, unchecked } = await blockersOf(b, i);
+    const couldnt = unchecked.map((u) => `- pull request ${u} couldn't be checked (needs gh, signed in)`);
+    if (!why.length) {
+      if (refused[i.n]) counts.set(i.n, null);
+      if (couldnt.length) await patchItem(b, i, (d) => noted(d, `Closed, but ${unchecked.join(", ")} couldn't be checked (needs gh, signed in).`));
+      continue;
+    }
+    // Another blocker than it was told about starts the count again.
+    const had = refused[i.n]?.ids.some((id) => ids.includes(id)) ? refused[i.n] : { count: 0, ids: [] };
+    const count = had.count + 1, to = count === TELL + 1 ? "needs_you" : before;
     let reverted = false;
     await patchItem(b, i, (d) => {
       if (!["done", "canceled"].includes(d.status)) return;
-      d.status = before; d.close_note = null; reverted = true;
-      d.activity = [...(Array.isArray(d.activity) ? d.activity : []), { at: isoNow(), by: "herdr", text: `Not closed: it still has work open. Back to ${STATUS_NAMES[before]}.` }];
+      d.status = to; d.close_note = null; reverted = true;
+      if (count <= TELL) noted(d, `Not closed: it still has work open. Back to ${STATUS_NAMES[to]}.${couldnt.length ? ` ${unchecked.join(", ")} couldn't be checked.` : ""}`);
+      else if (count === TELL + 1) { d.ask = null; noted(d, `It keeps being closed with work still open: ${why.concat(couldnt).map((l) => l.slice(2)).join("; ")}. Yours to close or to leave.`); }
     });
-    now[i.n] = before; back.push(i.n);
-    if (reverted) await mail(b, `[Herdr from Herdr · status] Item ${i.n} "${i.title}" can't be closed yet, so it is ${STATUS_NAMES[before]} again:\n${why.join("\n")}\nWait for this to finish, or stop it first (a worker: "status": "stop"; a wait: delete its file; a pull request that isn't yours: take it off links). If it should be closed anyway, only your owner can: ask them with Needs you.`, i.chat);
+    now[i.n] = to; back.push(i.n);
+    if (!reverted) continue;
+    counts.set(i.n, { count, ids });
+    if (count <= TELL) await mail(b, `[Herdr from Herdr · status] Item ${i.n} "${i.title}" can't be closed yet, so it is ${STATUS_NAMES[to]} again:\n${why.concat(couldnt).join("\n")}\nWait for this to finish, or stop it first (a worker: "status": "stop"; a wait: delete its file; a pull request that isn't yours: take it off links). If it should be closed anyway, only your owner can: ask them with Needs you.`, i.chat);
   }
+  if (counts.size) await update(`${stateDir(b)}/refused.json`, (all) => Object.fromEntries(Object.entries({ ...all, ...Object.fromEntries(counts) }).filter(([, v]) => v)), {});
+  if (reopened.length) await update(`${stateDir(b)}/owner-closed.json`, (all) => Object.fromEntries(Object.entries(all).filter(([n]) => !reopened.includes(Number(n)))), {});
   await keep(b, path, was, now);
   return back;
 }
@@ -115,55 +149,81 @@ export async function checkBacks(b, items = [], workers = []) {
 const QUIET_AFTER = 7 * DAY, AGAIN = 10 * 60000;
 const nextLook = new Map(); // "slug/chat" -> not looked at again before this
 
-// The chats a view has selected, and those with something typed or sent and not yet seen (main.js).
-const selected = (key) => Object.values(shared("bots.chats") ?? {}).includes(key) || Boolean((shared("bots.drafts") ?? {})[key]);
+/** A view that hasn't said it is there for this long is gone (main.js says so every 20 s). */
+export const VIEW_GONE = 3 * 60000;
+/** At most this many chats are closed in one pass, over all bots. */
+export const CLOSE_AT_ONCE = 5;
 
-// Whether a chat owes nothing to anyone: no turn, question, held mail, peer request or unanswered message.
-async function owesNothing(b, c, items, workers) {
+// The chats some view has selected, or holds something typed or sent and not yet seen for (main.js).
+const selected = (key) => Object.values(shared("bots.views") ?? {}).some((v) => Date.now() - v.at < VIEW_GONE && (v.chat === key || v.drafts.includes(key)));
+// Whether a reply's last lines ask something: the owner may still answer.
+const asks = (text) => quiet(text).text.trim().split("\n").slice(-6).some((l) => /[?？][\s"'”’)\]*_`]*$/.test(l));
+
+// Whether a chat owes nothing to anyone: no turn, question, open item, held mail, peer request or unanswered message.
+async function owesNothing(b, c, workers) {
   const st = statusOf(b, c.id);
   if (st && st !== "idle" && st !== "done") return false; // working, starting, or asking in its terminal
-  const mine = items.filter((i) => i.chat === c.id);
+  // Its items as they are now; one that can't be read may be this chat's, and open.
+  const dir = `${b.home}/items`, listed = await listDirs([dir]);
+  if (!listed || (await readJsonDir(dir, listed)).length < listed.get(dir).filter((f) => !f.file.startsWith(".")).length) return false;
+  const mine = (await listItems(b, new Set(), listed)).filter((i) => i.chat === c.id);
   if (mine.some((i) => !closed(i)) || workers.some((w) => workerLive(w) && mine.some((i) => i.n === w.item))) return false;
   const queue = ((await readTextFile(`${stateDir(b)}/mail-queue.jsonl`)) ?? "").split("\n").filter(Boolean);
   if (queue.some((l) => l.includes(`"chat":"${c.id}"`))) return false;
   if ((await json(`${stateDir(b)}/requests.json`, [])).some((r) => r.chat === c.id)) return false;
   if (await unanswered(b, c.id)) return false;
-  // Something said to it that it never answered.
+  // Something said to it that it never answered, or a question it put to the owner.
   const last = [...(await transcript(b, c.id))].reverse().find((i) => !["step", "item", "note"].includes(i.kind));
-  return !last || last.kind === "text" || last.kind === "error";
+  return !last || (last.kind === "text" && !asks(last.text)) || last.kind === "error";
 }
 
-// When the chat last did anything: its conversation's file, else when it was made or reopened.
-async function activeAt(b, c) {
-  let at = Math.max(Date.parse(c.created ?? "") || 0, c.reopenedAt ?? 0);
+// When the chat last did anything: `from`, or later, what its conversation shows.
+async function activeAt(b, c, from) {
   if (driverOf(b) === "claude") {
     const file = await sessionFile(c.session);
-    if (file) at = Math.max(at, Number((await exec("sh", ["-c", 'stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"', "sh", file])).stdout.trim()) * 1000 || Date.now());
-  } else at = Math.max(at, ...(await transcript(b, c.id)).map((i) => i.at || 0));
-  return at;
+    return file ? Math.max(from, Number((await exec("sh", ["-c", 'stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"', "sh", file])).stdout.trim()) * 1000 || Date.now()) : from;
+  }
+  return Math.max(from, ...(await transcript(b, c.id)).map((i) => i.at || 0));
+}
+
+// When this Herdr first looked for chats to close: written once.
+async function firstRun() {
+  const dir = `${home()}/.herdr/bots-state`, path = `${dir}/chats-since`;
+  const had = Number(await readTextFile(path));
+  if (had) return had;
+  await exec("mkdir", ["-p", dir]);
+  const now = Date.now();
+  await put(path, String(now));
+  return now;
 }
 
 /**
  * Closes side chats that owe nothing: one whose items are all closed, at once; any other after
- * seven quiet days. Closed is not removed (store.js `closeChat`). A chat of an agent whose
- * conversation is only its screen is left alone: it couldn't be opened again. Returns the ids.
+ * seven quiet days. A chat that was there before the first run counts from that run. Closed is not
+ * removed (store.js `closeChat`). A chat of an agent whose conversation is only its screen is left
+ * alone: it couldn't be opened again. `budget.left`: how many may still close. Returns the ids.
  */
-export async function closeChats(b, items = [], workers = []) {
+export async function closeChats(b, items = [], workers = [], budget = { left: CLOSE_AT_ONCE }) {
+  const since = await firstRun();
   const side = chatsOf(b).slice(1);
   if (!side.length || driverOf(b) === "screen") return [];
   const out = [];
   for (const c of side) {
-    const key = `${b.slug}/${c.id}`, mine = items.filter((i) => i.chat === c.id);
-    const finished = mine.length > 0 && mine.every(closed) && Math.max(...mine.map((i) => i.mtime)) > (c.reopenedAt ?? 0);
-    const young = Date.now() - Math.max(Date.parse(c.created ?? "") || 0, c.reopenedAt ?? 0) < QUIET_AFTER;
-    if ((!finished && young) || Date.now() < (nextLook.get(key) ?? 0) || selected(key)) continue;
-    nextLook.set(key, Date.now() + AGAIN);
+    if (budget.left <= 0) break;
+    const key = `${b.slug}/${c.id}`, at_ = `${b.home}/${c.id}`, mine = items.filter((i) => i.chat === c.id);
+    const made = Date.parse(c.created ?? "") || 0;
+    const start = Math.max(c.reopenedAt ?? 0, made <= since ? since : 0); // nothing before this counts
+    const finished = mine.length > 0 && mine.every(closed) && Math.max(...mine.map((i) => i.mtime)) > start;
+    const from = Math.max(made, start, c.touchedAt ?? 0);
+    if ((!finished && Date.now() - from < QUIET_AFTER) || Date.now() < (nextLook.get(at_) ?? 0) || selected(key)) continue;
+    nextLook.set(at_, Date.now() + AGAIN);
     if (!finished) {
-      const at = await activeAt(b, c);
-      if (Date.now() - at < QUIET_AFTER) { nextLook.set(key, Math.min(at + QUIET_AFTER, Date.now() + DAY)); continue; }
+      const at = await activeAt(b, c, from);
+      if (Date.now() - at < QUIET_AFTER) { nextLook.set(at_, Math.min(at + QUIET_AFTER, Date.now() + DAY)); continue; }
     }
-    if (!(await owesNothing(b, c, items, workers)) || selected(key) || term(b, c.id)?.status === "working") continue;
+    if (!(await owesNothing(b, c, workers)) || selected(key) || term(b, c.id)?.status === "working") continue;
     await closeChat(b, c.id);
+    budget.left--;
     out.push(c.id);
   }
   return out;

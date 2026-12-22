@@ -212,10 +212,18 @@ async function follow(g, started, bots) {
   }
 }
 
-// "@A @B /compact keep the plan": the names before it, and the command they get. Null: an ordinary message.
-function compactOf(text) {
-  const m = /^\s*((?:@[^\n]*?[\s,:])?)(\/compact(?:[ \t]+[^\n]*)?)\s*$/i.exec(String(text));
-  return m && { names: m[1], command: m[2].trim() };
+// "@A, @B: /compact keep the plan": member names, separators and then the command, nothing else.
+// Returns the names and the command they get; null: an ordinary message.
+function compactOf(text, members) {
+  const names = [...members.map((b) => b.name), "everyone"].sort((a, b) => b.length - a.length);
+  const all = String(text).trim();
+  let rest = all;
+  while (rest.startsWith("@")) {
+    const name = names.find((n) => rest.slice(1).toLowerCase().startsWith(n.toLowerCase()) && !/[\p{L}\p{N}_]/u.test(rest[n.length + 1] ?? ""));
+    if (!name) return null;
+    rest = rest.slice(name.length + 1).replace(/^[\s,:]*/, "");
+  }
+  return /^\/compact(?:[ \t]+[^\n]*)?$/i.test(rest) ? { names: all.slice(0, all.length - rest.length), command: rest } : null;
 }
 // Claude Code's own command, typed bare into each named member's conversation for this room. It
 // gets no reply, so no turn is followed; a member at work is left alone.
@@ -245,7 +253,7 @@ async function compactPost(g, text, compact, bots) {
  * the words to show when a mention is wrong.
  */
 export async function post(g, text, bots) {
-  const compact = compactOf(text);
+  const compact = compactOf(text, g.members.map((s) => bots.find((b) => b.slug === s)).filter(Boolean));
   if (compact) return compactPost(g, text, compact, bots);
   const to = addressed(g, text, bots);
   if (to.error) throw new Error(to.error);

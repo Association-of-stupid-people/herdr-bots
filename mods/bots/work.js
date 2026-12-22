@@ -14,7 +14,7 @@
 // The prompts and limits follow Orca's (stablyai/orca, MIT): worker-dispatch-preamble.ts,
 // bot-look-around-*.ts, bot-memory-tidy-up*.ts, bot-memory-journal.ts.
 
-import { exec, isAbsolute, powershell, IS_WINDOWS } from "./win.js";
+import { exec, isAbsolute, argvOf, powershell, IS_WINDOWS } from "./win.js";
 import { need } from "./env.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
@@ -336,13 +336,19 @@ class LimitStop extends Error { constructor(limit) { super("It stopped at the us
  */
 async function runOnce(b, prompt, opts = {}) {
   if (driverOf(b) !== "claude") throw new Error("This needs a bot that runs on Claude Code.");
-  const args = ["-p", prompt, "--append-system-prompt", identity(b.name), ...(b.model ? ["--model", b.model] : []), ...(b.effort ? ["--effort", b.effort] : [])];
+  // A tidy-up's prompt is tens of thousands of characters, more than a command line holds (Windows:
+  // 32,767): it goes to stdin from a file. (Git's sh must not take an argument for a path.)
+  const args = ["-p", ...(opts.input ? [] : [prompt]), "--append-system-prompt", identity(b.name), ...(b.model ? ["--model", b.model] : []), ...(b.effort ? ["--effort", b.effort] : [])];
   if (opts.bare) args.push("--strict-mcp-config", "--settings", JSON.stringify({ disableAllHooks: true }), "--disallowedTools", "Bash", "Read", "Glob", "Grep", ...NO_WRITES);
   else args.push("--allowedTools", ...opts.allow, "--disallowedTools", ...NO_WRITES, ...(opts.settings ? ["--settings", JSON.stringify(opts.settings)] : []));
   await need("claude");
   const claude = await resolve("claude");
   const awake = (await exec("sh", ["-c", "command -v caffeinate"])).stdout.trim();
-  const r = await exec(awake || claude, [...(awake ? ["-i", claude] : []), ...args], { cwd: opts.cwd, timeout: RUN_LIMIT });
+  const argv = [...(awake ? [awake, "-i"] : []), ...argvOf(claude), ...args];
+  if (opts.input) await put(opts.input, prompt);
+  const r = opts.input ? await exec("sh", ["-c", 'export MSYS2_ARG_CONV_EXCL="*"; exec "$@" < "$0"', opts.input, ...argv], { cwd: opts.cwd, timeout: RUN_LIMIT })
+    : await exec(awake || claude, [...(awake ? ["-i", claude] : []), ...args], { cwd: opts.cwd, timeout: RUN_LIMIT });
+  if (opts.input) await exec("rm", ["-f", "--", opts.input]);
   const limit = limitOf(r.stdout.trim().split("\n").pop() ?? "") ?? limitOf((r.stderr ?? "").trim().split("\n").pop() ?? "");
   if (limit) throw new LimitStop(limit);
   if (r.code === 124) throw new Error("It took too long and was stopped.");
@@ -696,7 +702,7 @@ export async function tidyUp(b) {
   };
   await exec("mkdir", ["-p", stateDir(b), `${b.home}/memory`]);
   let reply;
-  try { reply = await runOnce(b, prompt, { bare: true, cwd: stateDir(b) }); } catch (e) { return fail(String(e?.message ?? e), e); }
+  try { reply = await runOnce(b, prompt, { bare: true, cwd: stateDir(b), input: `${stateDir(b)}/tidy-prompt.txt` }); } catch (e) { return fail(String(e?.message ?? e), e); }
   const draft = draftOf(reply);
   if (!draft) return fail("Its reply had no MEMORY.md block.");
   const checked = checkDraft(before, draft);
