@@ -8,3 +8,4 @@
 *.ps1 text eol=crlf
 *.webp binary
 *.png binary
+*.txt text eol=lf
