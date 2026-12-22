@@ -4,7 +4,7 @@ A mod for the [Herdr](https://herdr.dev) desktop app that brings [Orca](https://
 
 - A bot is Claude Code (or OpenCode, or another agent) kept running in the background, with its own folder in `~/.herdr/bots/<slug>/`.
 - Each bot has a Home (items board, automations, workers), a Soul, a Memory and Settings, as in Orca.
-- Bots can look around your projects (read-only), tidy their memory, run on a schedule, hand work to workers and talk to each other in group rooms.
+- Bots can tidy their memory, run on a schedule, hand work to workers and talk to each other in group rooms.
 - Templates and mascots come from Orca (MIT, see [License](#license)).
 
 <p align="center">
@@ -21,7 +21,7 @@ The bot in these pictures ("Scout") is a made-up demo bot.
 | --- | --- |
 | **Home**: items board by status, and automations<br><img src="docs/screenshots/home.png" width="440"> | **An item**: activity, the bot's question, a reply box<br><img src="docs/screenshots/item.png" width="440"> |
 | **Soul**: who the bot is and how it talks<br><img src="docs/screenshots/soul.png" width="440"> | **Memory**: one line per fact, editable<br><img src="docs/screenshots/memory.png" width="440"> |
-| **Settings**: agent, model, permissions, Look around, memory upkeep<br><img src="docs/screenshots/settings.png" width="440"> | **Templates**: Orca's bot templates, ready to start from<br><img src="docs/screenshots/templates.png" width="440"> |
+| **Settings**: agent, model, permissions, memory upkeep<br><img src="docs/screenshots/settings.png" width="440"> | **Templates**: Orca's bot templates, ready to start from<br><img src="docs/screenshots/templates.png" width="440"> |
 
 ## What is in this repo
 
@@ -98,7 +98,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 1. In the sidebar's **Bots** section press **+**, pick a template or start from blank, give it a name and an agent.
 2. Open it: its view covers the work area, with the chat in the middle and Home / Soul / Memory / Settings on the right.
 3. Claude Code asks "trust this folder?" the first time it starts in a folder. The mod answers it for the bot's own folder, and for a worker in a project you have open as a space. For any other folder it shows a **Trust and start** card, and you answer.
-4. Use **Settings** for the model, effort, permissions, *Look around* and *Memory upkeep* (both **off** until you turn them on, because each run uses your plan).
+4. Use **Settings** for the model, effort, permissions, *Memory upkeep* (**off** until you turn it on, because each run uses your plan).
 
 ## Where things live
 
@@ -113,7 +113,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 
 - A bot with **Full access** edits files and runs commands without asking. Give it only to bots you trust, with folders you are happy for them to change. The permission levels are in each bot's Settings.
 - Bots never get your secrets from this mod. Do not put API keys in `SOUL.md`, `MEMORY.md` or `tools.json`: those are plain files. The memory guard refuses lines that look like secrets, but it is a guard, not a vault.
-- *Look around* runs read-only (a hook allows only a few `gh` read commands).
+- *Look around* is switched off in 0.2.0, until its read-only guard has had another security check.
 
 ## Troubleshooting
 
@@ -148,6 +148,8 @@ Thư mục không do installer đặt vào, và layout khác với bản đi kè
 **Tạo bot đầu tiên:** bấm **+** ở mục Bots, chọn template (hoặc để trống), đặt tên và agent. Lần đầu chạy trong một thư mục, Claude Code hỏi "trust this folder?": mod tự trả lời cho thư mục riêng của bot, và cho worker trong project bạn đang mở thành space. Với thư mục khác, mod hiện thẻ **Trust and start** và bạn tự bấm.
 
 **Gỡ:** `./install.sh --uninstall` (Windows: `.\install.cmd -Uninstall`) (bot của bạn trong `~/.herdr/bots` được giữ nguyên).
+
+**Look around:** đang tắt hoàn toàn trong 0.2.0, cho đến khi lớp chặn "chỉ đọc" của nó được kiểm tra bảo mật lại.
 
 **Lưu ý an toàn:** bot đặt quyền **Full access** sẽ sửa file và chạy lệnh mà không hỏi, chỉ cấp cho bot bạn tin. Đừng ghi API key vào `SOUL.md`, `MEMORY.md` hay `tools.json`.
 

@@ -236,11 +236,14 @@ export default class Bots extends View {
     const items = await S.transcript(b, chat);
     const answer = (i) => i.kind === "text" && !i.error;
     const last = [...items].reverse().find((i) => answer(i) || (i.raw != null && !i.raw.startsWith("[Request interrupted")));
-    const text = last?.raw ?? (chat === S.HOME && !items.some(answer) ? await this.greeting(b) : null);
+    // What it was started with, when the conversation doesn't show it yet.
+    const kept = await S.unanswered(b, chat);
+    const text = kept?.message ?? last?.raw ?? (chat === S.HOME && !items.some(answer) ? await this.greeting(b) : null);
     await S.signal(t);
     for (let i = 0; i < 20 && S.term(b, chat)?.address === t.address; i++) await exec("sleep", ["0.2"]);
     if (text == null) return;
-    try { await this.sendTo(b, text, chat, { owner: last?.kind === "user" }); }
+    if (b.paused) { await Mail.hold(b, text, chat); return; }
+    try { await this.sendTo(b, text, chat, { owner: kept ? kept.owner : last?.kind === "user" }); }
     catch (e) {
       if (!e?.unsure) await Mail.hold(b, text, chat); // it goes with the next flush
       throw e;
@@ -261,7 +264,12 @@ export default class Bots extends View {
       const held = null === await S.locked(`start-${b.slug}-${S.HOME}`, async () => {
         // Another copy may have started it: its terminal, or what it wrote down.
         if (S.term(b) || JSON.parse((await readTextFile(`${b.home}/bot.json`)) ?? "{}").first === false) return false;
-        await this.sendTo(b, await this.greeting(b));
+        try { await this.sendTo(b, await this.greeting(b)); }
+        catch (e) {
+          // It may be running: not given again by itself (Try again still can).
+          if (e?.unsure) await S.saveMeta(b, { first: false });
+          throw e;
+        }
         return true;
       });
       // A lock left by an app that closed expires by itself: looked at again until it has (slow()).
@@ -380,7 +388,7 @@ export default class Bots extends View {
   }
 
   // Every half minute: what bots asked of the app, schedules and their runs, mail, workers, the
-  // journal, usage limits, idle agents, and the two runs a bot makes on its own (Look around, tidying its memory).
+  // journal, usage limits, idle agents, and the runs a bot makes on its own (tidying its memory; Look around, when it is on).
   async keepGoing(cx, turn) {
     const lost = () => turn && !turn.mine(); // a later upkeep took over: two would send mail and start runs twice
     const awake = !(this.settleUntil > Date.now());
@@ -444,13 +452,17 @@ export default class Bots extends View {
     if (!l) return;
     if (l.reset == null || Date.now() < l.reset) return;
     if (!l.continued && !b.paused) {
-      setShared("bots.limit", { ...all, [b.slug]: { ...l, continued: true } });
-      await this.sendTo(b, "[Herdr limit]\nContinue where you left off.", l.chat);
+      // Marked once it is sent (or may be): a send that failed is tried again.
+      const mark = () => setShared("bots.limit", { ...(shared("bots.limit") ?? {}), [b.slug]: { ...l, continued: true } });
+      try { await this.sendTo(b, "[Herdr limit]\nContinue where you left off.", l.chat); }
+      catch (e) { if (e?.unsure) mark(); throw e; }
+      mark();
     } else if (Date.now() > l.reset + 600000) { const { [b.slug]: _gone, ...rest } = all; setShared("bots.limit", rest); }
   }
 
   // Look around or a tidy-up: a run of its own, once at a time per bot, whichever copy asks.
   background(b, kind, cx) {
+    if (kind === "look" && !W.LOOK_AROUND) return;
     const turn = this.take(`bg-${b.slug}`, HANG.background);
     if (!turn) return;
     this.running[b.slug] = kind;
@@ -1113,7 +1125,7 @@ export default class Bots extends View {
     const now = Date.now(), name = S.agentName(S.agentOf(b));
     if (!this.pending.length) { this.goneAt = null; return; }
     // A slash command is Claude Code's own: once sent it shows nowhere in the conversation.
-    this.pending = this.pending.filter((p) => !(p.sent && /^\/[a-z][\w:-]*(\s|$)/i.test(p.text)));
+    this.pending = this.pending.filter((p) => !(p.sent && S.isCommand(p.text)));
     // Any other agent's chat is its screen: what was typed to it shows there.
     if (S.driverOf(b) === "screen") this.pending = this.pending.filter((p) => !p.sent);
     // While it is still being sent (starting an agent takes a while), only a very long wait counts.
@@ -1395,7 +1407,12 @@ export default class Bots extends View {
           if (this.sel !== b.slug || this.chat !== chat) return;
           this.pending = [];
           if (text) this.deliver(b, chat, text, cx);
-          else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, await this.greeting(b));
+          else {
+            // Nothing of the owner's waits: what it was started with (mail, a schedule, a command), else the greeting.
+            const kept = await S.unanswered(b, chat);
+            if (kept) await this.sendTo(b, kept.message, chat, { owner: kept.owner });
+            else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, await this.greeting(b));
+          }
         });
       } catch (e) { if (text) this.giveBack(`${b.slug}/${chat}`, text); this.failed("Couldn't start it again: ", e, cx); }
       finally { turn.done(); }
@@ -1427,7 +1444,12 @@ export default class Bots extends View {
     if (!answers.length) return;
     this.toBottom = true;
     cx.spawn(async (cx) => {
-      try { await S.answerItem(b, item, answers); } catch (e) { this.held[key] = held; this.failed("Not sent. ", e, cx); }
+      try { await S.answerItem(b, item, answers); }
+      catch (e) {
+        // It may have arrived: nothing is handed back.
+        if (!e?.unsure) this.held[key] = held;
+        this.failed(e?.unsure ? "" : "Not sent. ", e, cx);
+      }
       await this.reload(cx);
     });
     cx.notify();
@@ -1435,6 +1457,7 @@ export default class Bots extends View {
   comment(b, item, text, cx) {
     cx.spawn(async (cx) => {
       try { await S.commentItem(b, item, text); } catch (e) {
+        if (e?.unsure) { this.failed("", e, cx); await this.reload(cx); return; }
         const key = `${b.slug}#${item.n}`;
         if (this.sel === b.slug && this.item === item.n) this.reply.set_value(text); else this.replyDrafts[key] = text;
         this.failed("Not sent. ", e, cx);

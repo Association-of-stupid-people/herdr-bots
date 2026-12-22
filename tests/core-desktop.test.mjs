@@ -87,17 +87,14 @@ test("the look guard reads only", () => {
 test("the guard's hook command survives a quote in the path and refuses when it can't run", async () => {
   reset();
   await makeBot("scout");
-  const S = await mod("bots/store.js"), W = await mod("bots/work.js");
-  const [b] = await S.listBots();
-  let settings, allowed;
-  fake.commands[join(fake.bin, "claude")] = (args) => { allowed = args; settings = JSON.parse(args[args.indexOf("--settings") + 1]); return { code: 0, stdout: "[]", stderr: "" }; };
+  const W = await mod("bots/work.js");
   fake.appHome = join(fake.temp, "it's here");
-  await W.lookAround(b);
-  const { command } = settings.hooks.PreToolUse[0].hooks[0];
+  // The look itself is off in this version: its command is asked for directly.
+  const command = await W.guardCommand();
   const { cpSync } = process.getBuiltinModule("node:fs");
   const status = (input) => spawnSync("sh", ["-c", command], { input }).status;
   assert.equal(status("{}"), 2); // no script there: refused, not waved through
   cpSync(new URL("../mods/", import.meta.url), join(fake.appHome, "mods"), { recursive: true });
   assert.equal(status(JSON.stringify({ tool_input: { command: "gh pr list" } })), 0);
-  assert.ok(!allowed.some((a) => a.startsWith("Bash(git")), String(allowed));
+  assert.ok(!W.lookAllow(true).some((a) => a.startsWith("Bash(git")), String(W.lookAllow(true)));
 });

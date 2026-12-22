@@ -26,6 +26,13 @@ export async function hold(b, text, chat) {
 /** Tells a bot something from Herdr. Returns "sent" or "held". */
 export async function mail(b, text, chat = HOME, opts = {}) {
   if (b.paused || limitedAt(b, chat)) { await hold(b, text, chat); return "held"; }
+  // Behind what already waits for this chat: it goes after that, now if it can.
+  const waiting = async () => (await rowsOf(b)).some((r) => r.chat === chat);
+  if (await waiting()) {
+    await hold(b, text, chat);
+    await flush(b);
+    return (await waiting()) ? "held" : "sent";
+  }
   try { await send(b, text, chat); return "sent"; } catch (e) {
     if (e?.unsure) { if (opts.loud) throw e; unsure(b); return "unsure"; }
     await hold(b, text, chat);
@@ -37,6 +44,8 @@ export async function mail(b, text, chat = HOME, opts = {}) {
 // Given up on, maybe delivered: never sent again by itself.
 const unsure = (b) => notify({ title: `A message to ${b.name} may not have arrived. Check its chat.`, level: "warning", action: { name: `bots.open-${b.slug}` } });
 setMailer((b, text, chat) => mail(b, text, chat, { loud: true }));
+const parseRows = (raw) => (raw ?? "").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+const rowsOf = async (b) => parseRows(await readTextFile(queuePath(b)));
 
 /** How many messages wait for the bot. */
 export async function held(b) {
@@ -47,22 +56,22 @@ export async function held(b) {
 export async function flush(b) {
   if (b.paused) return;
   const path = queuePath(b);
-  const parse = (raw) => (raw ?? "").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   const text = (rows) => rows.map((r) => `${JSON.stringify(r)}\n`).join("");
+  const stuck = new Set(); // chats that can't take theirs now: the others' still go
   for (;;) {
     const raw = await readTextFile(path);
-    const rows = parse(raw);
-    const at = rows.findIndex((r) => !limitedAt(b, r.chat));
+    const rows = parseRows(raw);
+    const at = rows.findIndex((r) => !stuck.has(r.chat) && !limitedAt(b, r.chat));
     if (at < 0) return;
     // One at a time: what isn't sent yet is still in the file if the app closes.
     const [row] = rows.splice(at, 1);
     try { await writeTextFile(path, text(rows), raw); } catch { return; }
     try { await send(b, row.text, row.chat); }
     catch (e) {
-      if (e?.unsure) { unsure(b); return; }
+      stuck.add(row.chat);
+      if (e?.unsure) { unsure(b); continue; }
       const now = await readTextFile(path);
-      try { await writeTextFile(path, text([row, ...parse(now)]), now); } catch { await hold(b, row.text, row.chat); }
-      return; // still can't: they wait
+      try { await writeTextFile(path, text([row, ...parseRows(now)]), now); } catch { await hold(b, row.text, row.chat); }
     }
   }
 }
@@ -112,27 +121,34 @@ export async function settleRequests(b, bots) {
   const list = await requests(b);
   if (!list.length || driverOf(b) !== "claude") return;
   const over = []; // [request, who to tell or null, what]
+  const queue = await rowsOf(b), still = [];
   for (const r of list) {
     const asker = bots.find((x) => x.slug === r.from);
-    const st = statusOf(b, r.chat);
-    const age = Date.now() - r.at;
     if (!asker) { over.push([r, null]); continue; }
+    // Still waiting to be delivered (paused, a usage limit, not ready): it hasn't failed to start.
+    if (queue.some((x) => x.chat === r.chat && x.text.includes(`[Herdr from ${r.fromName} · ${r.type}]`))) { still.push(r); continue; }
+    // A chat removed since: its mail went to the Home Chat.
+    const chat = chatsOf(b).some((c) => c.id === r.chat) ? r.chat : HOME;
+    const st = statusOf(b, chat);
+    const age = Date.now() - (r.waited ?? r.at);
     if (b.paused || st === "working" || st === "starting" || st === "blocked" || age < 15000) continue;
-    const session = chatsOf(b).find((c) => c.id === r.chat)?.session;
+    const session = chatsOf(b).find((c) => c.id === chat)?.session;
     const items = session ? await claudeTranscript(session, 200) : [];
     const at = items.findIndex((i) => i.kind === "mail" && i.from === r.fromName && i.at >= r.at - 60000);
     if (at < 0) { // the mail never became a turn
-      if (!term(b, r.chat) && age > 180000) over.push([r, asker, `[Herdr from Herdr · status] ${b.name}'s turn did not start, so it has not read your ${r.type}${r.subject ? ` "${r.subject}"` : ""}. Do it yourself, or tell your owner that ${b.name} couldn't take it.`]);
+      if (!term(b, chat) && age > 180000) over.push([r, asker, `[Herdr from Herdr · status] ${b.name}'s turn did not start, so it has not read your ${r.type}${r.subject ? ` "${r.subject}"` : ""}. Do it yourself, or tell your owner that ${b.name} couldn't take it.`]);
       continue;
     }
     const said = [...items.slice(at + 1)].reverse().find((i) => i.kind === "text");
     over.push([r, asker, said ? `[Herdr from ${b.name} · answer] ${r.subject ? `Re: ${r.subject}\n` : ""}${said.text}`
       : `[Herdr from Herdr · status] ${b.name} ended its turn without answering your ${r.type}${r.subject ? ` "${r.subject}"` : ""}, so do it yourself or tell your owner that ${b.name} couldn't take it.`]);
   }
+  // The wait in the queue doesn't count against its turn.
+  const same = (x, y) => x.from === y.from && x.at === y.at && x.chat === y.chat && x.subject === y.subject;
+  if (still.length) await update(requestsPath(b), (now) => now.map((x) => (still.some((r) => same(x, r)) ? { ...x, waited: Date.now() } : x)));
   if (!over.length) return;
   // Taken off the list before it is told, as the file is now: a request that arrived meanwhile
   // stays, another copy of the mod doesn't answer too, and a crash doesn't answer twice.
-  const same = (x, y) => x.from === y.from && x.at === y.at && x.chat === y.chat && x.subject === y.subject;
   let mine = [];
   await update(requestsPath(b), (now) => {
     mine = over.filter(([r]) => now.some((x) => same(x, r)));

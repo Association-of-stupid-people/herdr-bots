@@ -185,7 +185,7 @@ test("a message sent mid-turn is in the conversation, once, and is not handed ba
   const real = (await readFile(new URL("./fixtures/queued-command.jsonl", import.meta.url), "utf8")).trim().split("\n");
   const q = JSON.parse(real.find((l) => l.includes("queued_command")));
   const extra = [
-    { ...q, uuid: "b1", timestamp: "2026-12-22T17:00:00.000Z", attachment: { ...q.attachment, prompt: [{ type: "text", text: "in blocks" }] } },
+    { ...q, uuid: "b1", timestamp: "2026-12-22T17:00:00.000Z", attachment: { ...q.attachment, source_uuid: "u1", delivery_id: "d1", prompt: [{ type: "text", text: "in blocks" }] } },
     // the same one again as a user line, and a queued thing that is no message
     { type: "user", uuid: "u1", timestamp: "2026-12-22T17:00:01.000Z", message: { role: "user", content: "in blocks" } },
     { ...q, uuid: "t1", attachment: { ...q.attachment, commandMode: "task-notification", prompt: "a task ended" } },

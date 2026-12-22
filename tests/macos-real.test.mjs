@@ -84,21 +84,14 @@ it("a bot is exported and imported again", async () => {
 
 it("the guard's own hook command allows reads and refuses the rest", async () => {
   await fresh();
-  const S = await mod("bots/store.js"), W = await mod("bots/work.js");
-  await makeBot("scout");
+  const W = await mod("bots/work.js");
   // A quote, a space and Vietnamese letters where the hook script lives.
   fake.appHome = join(fake.temp, "ứng dụng's");
   mkdirSync(join(fake.appHome, "mods", "bots"), { recursive: true });
   cpSync(new URL("../mods/bots/look-hook.sh", import.meta.url), join(fake.appHome, "mods", "bots", "look-hook.sh"));
-  let settings;
-  fake.commands[join(fake.bin, "claude")] = (args) => {
-    if (args[0] !== "--version") settings = JSON.parse(args[args.indexOf("--settings") + 1]);
-    return { code: 0, stdout: "[]", stderr: "" };
-  };
-  const [bot] = await S.listBots();
-  await W.lookAround(bot);
-  const command = settings?.hooks.PreToolUse[0].hooks[0].command;
-  assert.ok(command, `no hook command; settings: ${show(settings)}`);
+  // The look itself is off in this version: its command is asked for directly.
+  const command = await W.guardCommand();
+  assert.ok(command, "no hook command");
   const run = (line) => spawnSync("/bin/sh", ["-c", command], { input: JSON.stringify({ tool_input: { command: line } }), env: { PATH: "/bin" }, encoding: "utf8", timeout: 10000 });
   for (const line of ALLOWED) {
     const r = run(line);

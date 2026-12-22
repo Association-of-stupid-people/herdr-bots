@@ -6,6 +6,7 @@
 //                      the bot what it reported, and passes the bot's follow-ups on.
 //   requests/*.json    written by the bot to ask the app for something only it can do:
 //                      propose a new bot, change Look around, start a new Home Chat.
+//                      (Look around is off in this version: LOOK_AROUND in bot.js.)
 //   Look around        a separate read-only run of the bot that suggests next steps.
 //   Tidy-up            a run without tools that drafts a tidier MEMORY.md from the bot's chats;
 //                      this mod checks the draft and applies what fits, and it can be undone.
@@ -16,9 +17,10 @@
 import { exec, isAbsolute, powershell, IS_WINDOWS } from "./win.js";
 import { need } from "./env.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
-import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf,
+import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
   isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, recover, update, failed, samePath, HOME, STATUS_NAMES } from "./store.js";
-import { uuid, identity, MEMORY_CAP } from "./bot.js";
+import { uuid, identity, MEMORY_CAP, LOOK_AROUND } from "./bot.js";
+export { LOOK_AROUND };
 import { mail } from "./mail.js";
 import { parseFacts, keyOf, change, apply, record, log, looksSecret, countFacts } from "./memory.js";
 
@@ -401,7 +403,7 @@ async function saveSuggestions(b, state) {
 /** When the bot next looks around by itself (ms), or null when it won't. */
 export function nextLook(b, from = Date.now()) {
   const l = lookOf(b);
-  if (!l.on || b.paused) return null;
+  if (!LOOK_AROUND || !l.on || b.paused) return null;
   for (let day = 0; day < 8; day++) {
     const d = new Date(from); d.setDate(d.getDate() + day);
     if (l.weekdays && (d.getDay() === 0 || d.getDay() === 6)) continue;
@@ -417,7 +419,7 @@ export function nextLook(b, from = Date.now()) {
  */
 export async function lookDue(b) {
   const l = lookOf(b);
-  if (!l.on || b.paused || driverOf(b) !== "claude") return false;
+  if (!LOOK_AROUND || !l.on || b.paused || driverOf(b) !== "claude") return false;
   const now = new Date();
   if (l.weekdays && (now.getDay() === 0 || now.getDay() === 6)) return false;
   const state = await suggestions(b);
@@ -431,9 +433,12 @@ export async function lookDue(b) {
   return !(state.started && Date.now() - state.started < 3600000);
 }
 
+/** What a look may use without asking: reading files, and with gh its read commands. */
+export const lookAllow = (gh) => ["Read", "Glob", "Grep", ...(gh ? ["pr view", "pr list", "pr checks", "pr diff", "issue view", "issue list", "run view", "run list"].map((c) => `Bash(gh ${c}:*)`) : [])];
+
 // The hook that guards a look. Claude Code lets a tool run when its hook fails any other way than
 // with 2, so a guard that can't start refuses too. On Windows sh need not be on PATH.
-async function guardCommand() {
+export async function guardCommand() {
   const sh = IS_WINDOWS ? quoted(await resolve("sh")) : "sh";
   return `${sh} ${quoted(`${appHome()}/mods/bots/look-hook.sh`)} || exit 2`;
 }
@@ -444,6 +449,7 @@ async function guardCommand() {
  * Returns { added, open }. A failed look only records the failure; ten in a row turn Look around off.
  */
 export async function lookAround(b) {
+  if (!LOOK_AROUND) throw new Error("Look around isn't available in this version.");
   let state = await suggestions(b);
   const startedAt = Date.now();
   // The time is taken before the run, so a look that fails is not tried again until the next one is due.
@@ -472,7 +478,7 @@ export async function lookAround(b) {
     "- link: the thread, issue or pull request it is about, or \"\".",
     "Suggest only things with a concrete next step; if nothing is worth it, reply [].",
   ].join("\n");
-  const allow = ["Read", "Glob", "Grep", ...(gh ? ["Bash(gh pr view:*)", "Bash(gh pr list:*)", "Bash(gh pr checks:*)", "Bash(gh pr diff:*)", "Bash(gh issue view:*)", "Bash(gh issue list:*)", "Bash(gh run view:*)", "Bash(gh run list:*)"] : [])];
+  const allow = lookAllow(gh);
   const guardHook = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: await guardCommand() }] }] } };
   let found;
   try { found = jsonArray(await runOnce(b, prompt, { allow, settings: guardHook, cwd: b.home })); }
@@ -773,6 +779,14 @@ export async function processRequests(b) {
         await exec("mkdir", ["-p", stateDir(b)]);
         await update(`${stateDir(b)}/offers.json`, (now) => [...now, offer].slice(-5));
         did.push({ kind: "offer", offer });
+      } else if (name === "look-around.json" && !LOOK_AROUND) {
+        // Taken off the disk, its settings left as they were; the bot hears once, with its next message.
+        const told = `${stateDir(b)}/look-off`;
+        if ((await readTextFile(told)) == null) {
+          await exec("mkdir", ["-p", stateDir(b)]);
+          await put(told, "tell\n");
+        }
+        did.push({ kind: "look-off" });
       } else if (name === "look-around.json") {
         const look = { ...(b.look ?? {}) };
         if (typeof data.on === "boolean") look.on = data.on;
@@ -786,6 +800,15 @@ export async function processRequests(b) {
   }
   return did;
 }
+
+// What a bot is told after it asked for a look that this version doesn't have (see processRequests).
+addRider(async (b, chat) => {
+  if (chat !== HOME) return "";
+  const path = `${stateDir(b)}/look-off`, raw = await readTextFile(path);
+  if (raw?.trim() !== "tell") return "";
+  try { await writeTextFile(path, "told\n", raw); } catch { return ""; }
+  return "[Herdr] Look around isn't available in this version, so the request you left in requests/look-around.json changed nothing. Tell your owner if they asked for it.";
+});
 
 // ---- sharing ----
 

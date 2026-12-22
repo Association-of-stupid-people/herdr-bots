@@ -212,6 +212,7 @@ export async function start(labels, cwd, argv) {
   if (IS_WINDOWS && /(^(claude|opencode)$)|\.(cmd|bat)$/i.test(argv[0]) && argv.some((a) => /[\r\n]/.test(a))) throw new Error(CMD_REFUSED);
   const r = await exec("hc", ["run", "--bg", "--json", "--no-parent", ...labels.flatMap((l) => ["--label", l]), "--cwd", cwd, "--", ...argv], { timeout: 60000 });
   if (r.code !== 0) throw failed(r, "hc run failed");
+  try { return JSON.parse(r.stdout).address; } catch { return null; }
 }
 
 const files = new Map(); // Claude session id -> its file, once it exists
@@ -312,20 +313,21 @@ async function launchClaude(b, chat, prompt) {
   const resume = Boolean(await sessionFile(session));
   // Kept before the start: one given up on may still run, and its conversation must not be lost.
   await saveSession(b, chat, session);
-  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name),
+  const address = await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name),
     ...(resume ? ["--resume", session] : ["--session-id", session]), ...(prompt ? ["--", prompt] : [])]);
   await saveSession(b, chat, session, { first: false });
+  return address;
 }
 
 // OpenCode: one run per message. It reads AGENTS.md, which is written before each run.
 async function runOpencode(b, chat, text) {
-  if (term(b, chat)) throw new Error(`${b.name} is still working. Send this when it has finished.`);
   await brief(b);
   const session = sessionOf(b, chat);
   await saveSession(b, chat, session);
-  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("opencode"), "run", "-s", session, "--title", `${b.name} · ${chatOf(b, chat).title}`,
+  const address = await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("opencode"), "run", "-s", session, "--title", `${b.name} · ${chatOf(b, chat).title}`,
     ...(b.model ? ["-m", b.model] : []), ...(b.permission === "full" ? ["--auto"] : []), text.startsWith("-") ? ` ${text}` : text]);
   await saveSession(b, chat, session, { first: false });
+  return address;
 }
 
 // Any other agent: started as Herdr starts it, with AGENTS.md as its brief; the message is typed once it is up.
@@ -366,24 +368,89 @@ const riders = [];
 export const addRider = (fn) => { riders.push(fn); };
 export const CONTEXT = /^<herdr_context>\n([\s\S]*?)\n<\/herdr_context>\n?/;
 
+// Messages to one chat go one at a time, in the order they were sent.
+const lanes = new Map();
+function inLane(key, fn) {
+  const run = (lanes.get(key) ?? Promise.resolve()).then(() => fn(), () => fn());
+  const tail = run.then(() => {}, () => {});
+  lanes.set(key, tail);
+  tail.then(() => { if (lanes.get(key) === tail) lanes.delete(key); });
+  return run;
+}
+const SLASH = /^\/[a-z][\w:-]*(\s|$)/i;
+/** True for a slash command of the agent's own ("/compact"), not a path that starts a message. */
+export const isCommand = (text) => SLASH.test(text);
+
 /**
- * Sends a message to one of the bot's chats, starting its agent when it isn't running. It carries
- * the time it was sent. `opts.owner`: the owner typed it in the chat (false for what Herdr sends).
+ * Sends a message to one of the bot's chats, starting its agent when it isn't running: the one
+ * place that delivers. It carries the time it was sent. `opts.owner`: the owner typed it in the
+ * chat (false for what Herdr sends). A message sent before (Try again, the mail queue) may come
+ * with its old time and context: they are taken off, and what rode along then goes once more.
+ * Throws with `unsure` when it may have arrived, `busy` when another window is starting the chat.
  */
-export async function send(b, message, chat = HOME, opts = {}) {
-  // Before anything is written or started: is what it takes there? (NotReady says what to do.)
-  const agent = driverOf(b) === "screen" ? agentOf(b) : driverOf(b);
-  await need(term(b, chat) && agent !== "opencode" ? null : agent, others.get(agent)?.run[0] ?? agent);
-  let context = "";
-  for (const fn of riders) {
-    try { const more = await fn(b, chat, { ...opts, launching: !term(b, chat) }); if (more) context += `${context ? "\n\n" : ""}${more}`; } catch {}
+export function send(b, message, chat = HOME, opts = {}) {
+  return inLane(`${b.home}\n${chat}`, async () => {
+    // A side chat that was removed: the Home Chat, its label and its session alike.
+    if (chat !== HOME) {
+      let meta = null;
+      try { meta = JSON.parse((await readTextFile(`${b.home}/bot.json`)) ?? "null"); } catch {}
+      if (meta && !allChats({ ...b, ...meta }).some((c) => c.id === chat)) return send(b, message, HOME, opts);
+    }
+    // Before anything is written or started: is what it takes there? (NotReady says what to do.)
+    const agent = driverOf(b) === "screen" ? agentOf(b) : driverOf(b);
+    await need(term(b, chat) && agent !== "opencode" ? null : agent, others.get(agent)?.run[0] ?? agent);
+    if (agent !== "opencode" && term(b, chat)) return deliver(b, message, chat, opts);
+    // Starting it: one window at a time, until its terminal shows. (The lock expires by itself.)
+    for (let i = 0; ; i++) {
+      const sent = await locked(`send-${b.slug}-${chat}`, async () => {
+        // Another window may have just started it: its conversation is the one to use.
+        try {
+          const meta = JSON.parse((await readTextFile(`${b.home}/bot.json`)) ?? "{}");
+          for (const key of ["session", "chats", "rooms"]) if (meta[key] !== undefined) b[key] = meta[key];
+        } catch {}
+        await deliver(b, message, chat, opts);
+        return true;
+      });
+      if (sent) return;
+      if (i >= 10) throw Object.assign(new Error(`${b.name} is being started by another window. Send this again in a moment.`), { busy: true });
+      await exec("sleep", ["0.3"]);
+    }
+  });
+}
+
+async function deliver(b, message, chat, opts) {
+  let body = String(message).replace(/^\[Herdr time: [^\]]*\]\s*/, "");
+  const rode = CONTEXT.exec(body);
+  if (rode) body = body.slice(rode[0].length);
+  // A command is only one bare: with anything in front, Claude Code reads it as text.
+  const command = Boolean(opts.owner) && isCommand(body);
+  const running = term(b, chat);
+  let context = rode?.[1] ?? "";
+  for (const fn of command ? [] : riders) {
+    try {
+      const more = await fn(b, chat, { ...opts, launching: !running });
+      if (more && !context.includes(more)) context += `${context ? "\n\n" : ""}${more}`;
+    } catch {}
   }
-  const text = `${stamp()}\n${context ? `<herdr_context>\n${context}\n</herdr_context>\n` : ""}${message}`;
+  const carried = `${context ? `<herdr_context>\n${context}\n</herdr_context>\n` : ""}${body}`;
+  const text = command ? body : `${stamp()}\n${carried}`;
   const driver = driverOf(b);
-  if (driver === "opencode") return runOpencode(b, chat, text);
-  const t = term(b, chat);
-  if (!t) return driver === "claude" ? launchClaude(b, chat, text) : launchScreen(b, chat, text);
-  await type(t, text);
+  if (driver !== "opencode" && running) return type(running, text);
+  if (driver === "opencode" && running) throw new Error(`${b.name} is still working. Send this when it has finished.`);
+  // Kept until a turn logs it: if the agent never gets that far, Try again sends this.
+  await exec("mkdir", ["-p", stateDir(b)]);
+  await put(keptPath(b, chat), JSON.stringify({ at: Date.now(), message: carried, owner: Boolean(opts.owner) }) + "\n");
+  const address = await (driver === "claude" ? launchClaude : driver === "opencode" ? runOpencode : launchScreen)(b, chat, text);
+  for (let i = 0; address && i < 25 && !terminals().some((t) => t.address === address); i++) await exec("sleep", ["0.2"]);
+}
+
+const keptPath = (b, chat) => `${stateDir(b)}/launch-${String(chat).replace(/[^\w.-]/g, "_")}.json`;
+/** What the chat was last started with, when no turn has logged it since: { at, message, owner }, else null. */
+export async function unanswered(b, chat = HOME) {
+  let kept = null;
+  try { kept = JSON.parse((await readTextFile(keptPath(b, chat))) ?? "null"); } catch {}
+  if (!kept) return null;
+  return (await transcript(b, chat)).some((i) => i.raw != null && i.at >= kept.at - 5000) ? null : kept;
 }
 
 /** What a terminal shows now (its last lines), or "". */
@@ -744,13 +811,13 @@ export async function claudeTranscript(session, last = 400) {
   const r = await exec("sh", ["-c", `grep -v '"type":"api-request' "$1" | grep -E '"type":"(user|assistant|queued_command)"' | tail -n ${Number(last) || 400}`, "sh", path]);
   const items = [];
   const textOf = (content) => (typeof content === "string" ? content : (content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n"));
-  // One message can be logged both ways: the same words from the other kind of line, moments apart, are it.
-  const heard = [];
-  const owner = (id, text, at, queued) => {
-    const twin = heard.findIndex((h) => h.queued !== queued && h.text === text && Math.abs(h.at - at) < 60000);
-    if (twin >= 0) { heard.splice(twin, 1); return; }
-    heard.push({ text, at, queued });
-    const item = fromOwner(id, text, at);
+  // One delivery can be logged both ways: its lines name each other. The same words sent twice are two.
+  const heard = new Set();
+  const owner = (ids, text, at) => {
+    const same = ids.filter(Boolean), twin = same.some((id) => heard.has(id));
+    for (const id of same) heard.add(id);
+    if (twin) return;
+    const item = fromOwner(ids[0], text, at);
     if (item) items.push(item);
   };
   for (const line of r.stdout.split("\n")) {
@@ -758,10 +825,10 @@ export async function claudeTranscript(session, last = 400) {
     try { d = JSON.parse(line); } catch { continue; }
     const m = d.message, a = d.attachment, at = Date.parse(d.timestamp) || 0;
     if (d.isSidechain || d.isMeta) continue;
-    if (a?.type === "queued_command" && a.commandMode === "prompt" && !a.isMeta) owner(d.uuid, textOf(a.prompt), at, true);
+    if (a?.type === "queued_command" && a.commandMode === "prompt" && !a.isMeta) owner([d.uuid, a.source_uuid, a.delivery_id], textOf(a.prompt), at);
     if (!m) continue;
     if (d.type === "user") {
-      owner(d.uuid, textOf(m.content), at, false);
+      owner([d.uuid, d.source_uuid, d.delivery_id], textOf(m.content), at);
     } else if (d.type === "assistant") {
       (m.content ?? []).forEach((c, n) => {
         // A reply that is only NO_REPLY tells nobody; nor does what Claude Code says by itself when a stopped chat resumes.
@@ -1012,10 +1079,12 @@ export async function setItemStatus(b, items, status, note_ = "") {
   const ns = list.map((i) => i.n);
   // One message per chat that made the items (the Home Chat for most).
   const chats = [...new Set(list.map((i) => i.chat))];
+  let untold = null; // one that can't be told doesn't lose the rest
   for (const chat of chats) {
     const mine = list.filter((i) => i.chat === chat);
-    await tell(b, `[Herdr items: ${status} ${mine.map((i) => i.n).join(",")}]\nYour owner changed ${mine.length === 1 ? `item ${mine[0].n} "${mine[0].title}"` : `${mine.length} items`}:\n${lines.filter((l) => mine.some((i) => l.startsWith(`- item ${i.n} `))).join("\n")}\n${next}\n${CHECK(ns)}`, chat);
+    await tell(b, `[Herdr items: ${status} ${mine.map((i) => i.n).join(",")}]\nYour owner changed ${mine.length === 1 ? `item ${mine[0].n} "${mine[0].title}"` : `${mine.length} items`}:\n${lines.filter((l) => mine.some((i) => l.startsWith(`- item ${i.n} `))).join("\n")}\n${next}\n${CHECK(ns)}`, chat).catch((e) => { untold ??= e; });
   }
+  if (untold) throw untold;
 }
 
 /** Hides items until a time (ms), or brings them back (null). Their status stays, and the bot is not told. */

@@ -114,7 +114,7 @@ test("claimed files left behind are recovered", async () => {
   await M.deliverOutbox(a, [a, b]);
   const did = await W.processRequests(a);
   await R.runDue(a);
-  assert.equal(did[0].kind, "look");
+  assert.equal(did[0].kind, "look-off");
   for (const p of [sending, doing, ran]) assert.ok(!existsSync(p), p);
   // One just claimed by another copy is left alone.
   await put(sending, { to: "Doer", body: "again" });

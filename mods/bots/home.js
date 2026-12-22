@@ -184,7 +184,7 @@ function homeTab(v, b, t) {
   const rows = [];
   if (b.tidy && b.tidy !== "off") rows.push({ key: "tidy", name: "Tidy memory", line: v.running?.[b.slug] === "tidy" ? "Tidying…" : `${b.tidy === "weekly" ? "Once a week" : "Each night"}, after 3 AM${v.tidy?.last ? ` · last ${dayTime(v.tidy.last)}` : ""}`, rank: 2, icon: "archive",
     run: (cx) => v.background(b, "tidy", cx), more: () => (v.tidy?.historyId ? reviewDialog(b.slug) : null) });
-  if (look.on) { const due = W.nextLook(b); rows.push({ key: "look", name: "Look around", line: v.running?.[b.slug] === "look" ? "Looking…" : due ? `Next: ${whenLabel(due)}${look.weekdays ? " · weekdays" : ""}` : "Paused", rank: 2, icon: "eye", run: (cx) => v.background(b, "look", cx) }); }
+  if (W.LOOK_AROUND && look.on) { const due = W.nextLook(b); rows.push({ key: "look", name: "Look around", line: v.running?.[b.slug] === "look" ? "Looking…" : due ? `Next: ${whenLabel(due)}${look.weekdays ? " · weekdays" : ""}` : "Paused", rank: 2, icon: "eye", run: (cx) => v.background(b, "look", cx) }); }
   for (const a of autos) {
     const last = lastRun(a.name), at = a.at ?? (a.enabled && a.valid ? next(a.cron, Date.now()) : null);
     const state = !a.valid ? "invalid" : !a.enabled ? "paused" : last?.outcome === "failed" ? "failed" : "on";
@@ -219,15 +219,15 @@ function homeTab(v, b, t) {
   try {
   const open = (v.sugg?.list ?? []).filter((s) => s.state === "open");
   const looking = v.running?.[b.slug] === "look";
-  if (open.length || looking || v.sugg?.looked) {
+  if (open.length || (W.LOOK_AROUND && (looking || v.sugg?.looked))) {
     const fresh = open.filter((s) => !s.seen).length;
     out.push(h_flex().h(30).px(8).mt(6).gap(6).flex_none().items_center()
       .child(div().text_size(12).font_semibold().text_color(t.muted).child("Suggestions"))
       .when(fresh > 0, (el) => el.child(div().text_size(11).text_color(t.foreground).child(`${open.length} · ${fresh} new`)))
-      .child(div().flex_1().text_size(11).text_color(t.dim).truncate().child(looking ? "Looking…" : v.sugg?.looked ? `Looked ${dayTime(v.sugg.looked)}` : ""))
-      .child(looking ? spinner(12, t.working)
-        : iconButton("sugg-look", "refresh-cw", t, (cx) => (b.paused ? v.tell("Turn the bot on to look around.", cx) : v.background(b, "look", cx))).tooltip("Look now")));
-    if (!open.length && !looking) out.push(div().px(8).pb(4).text_size(12).text_color(t.dim).child(v.sugg?.lastFailure ? `The last look didn't finish: ${v.sugg.lastFailure}` : "Nothing to suggest now."));
+      .child(div().flex_1().text_size(11).text_color(t.dim).truncate().child(!W.LOOK_AROUND ? "" : looking ? "Looking…" : v.sugg?.looked ? `Looked ${dayTime(v.sugg.looked)}` : ""))
+      .when(W.LOOK_AROUND, (el) => el.child(looking ? spinner(12, t.working)
+        : iconButton("sugg-look", "refresh-cw", t, (cx) => (b.paused ? v.tell("Turn the bot on to look around.", cx) : v.background(b, "look", cx))).tooltip("Look now"))));
+    if (W.LOOK_AROUND && !open.length && !looking) out.push(div().px(8).pb(4).text_size(12).text_color(t.dim).child(v.sugg?.lastFailure ? `The last look didn't finish: ${v.sugg.lastFailure}` : "Nothing to suggest now."));
     for (const s of open) out.push(v_flex().id(`sg-${s.id}`).px(8).py(6).gap(4).flex_none().rounded(6).hover((x) => x.bg(t.hover))
       .child(h_flex().gap(8).items_start().child(div().pt(2).child(ic("lightbulb", 14, t.muted)))
         .child(v_flex().flex_1().min_w(0)

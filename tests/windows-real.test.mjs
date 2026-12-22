@@ -92,23 +92,14 @@ it("the guard's own hook command allows reads and refuses the rest", async () =>
   const { find } = await fresh();
   hcHere();
   claudeHere();
-  const S = await mod("bots/store.js"), W = await mod("bots/work.js");
-  await makeBot("scout");
+  const W = await mod("bots/work.js");
   // A quote, a space and Vietnamese letters where the hook script lives.
   fake.appHome = join(fake.temp, "ứng dụng's");
   mkdirSync(join(fake.appHome, "mods", "bots"), { recursive: true });
   cpSync(new URL("../mods/bots/look-hook.sh", import.meta.url), join(fake.appHome, "mods", "bots", "look-hook.sh"));
-  const claude = await find("claude");
-  let settings;
-  fake.commands[claude] = (args) => {
-    if (args[0] !== "--version") settings = JSON.parse(args[args.indexOf("--settings") + 1]);
-    return { code: 0, stdout: "[]", stderr: "" };
-  };
-  const [bot] = await S.listBots();
-  assert.ok(bot, "the bot made on disk was not listed");
-  await W.lookAround(bot);
-  const command = settings?.hooks.PreToolUse[0].hooks[0].command;
-  assert.ok(command, `no hook command; settings: ${show(settings)}`);
+  // The look itself is off in this version: its command is asked for directly.
+  const command = await W.guardCommand();
+  assert.ok(command, "no hook command");
   // As Claude Code runs a hook: by Git's sh, here with nothing of Git on PATH.
   const sh = await find("sh");
   const env = { SystemRoot: process.env.SystemRoot, PATH: join(process.env.SystemRoot, "System32") };
