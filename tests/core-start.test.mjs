@@ -171,3 +171,65 @@ test("a lock folder that can't be written is said once", async () => {
   assert.match(v.note, /can't write in/);
   assert.deepEqual(v.trustTries, {});
 });
+
+// Lines of a real 2.1.355 transcript: a follow-up sent while a tool ran is logged as a queued_command.
+const logged = async (session, lines) => {
+  const dir = join(fake.home, ".claude", "projects", "p");
+  mkdirSync(dir, { recursive: true });
+  await writeFile(join(dir, `${session}.jsonl`), lines.join("\n") + "\n");
+};
+
+test("a message sent mid-turn is in the conversation, once, and is not handed back", async () => {
+  const { v, cx, b } = await shown("view", { first: false, session: "33333333-3333-3333-3333-333333333333" });
+  const S = await mod("bots/store.js");
+  const real = (await readFile(new URL("./fixtures/queued-command.jsonl", import.meta.url), "utf8")).trim().split("\n");
+  const q = JSON.parse(real.find((l) => l.includes("queued_command")));
+  const extra = [
+    { ...q, uuid: "b1", timestamp: "2026-12-22T17:00:00.000Z", attachment: { ...q.attachment, prompt: [{ type: "text", text: "in blocks" }] } },
+    // the same one again as a user line, and a queued thing that is no message
+    { type: "user", uuid: "u1", timestamp: "2026-12-22T17:00:01.000Z", message: { role: "user", content: "in blocks" } },
+    { ...q, uuid: "t1", attachment: { ...q.attachment, commandMode: "task-notification", prompt: "a task ended" } },
+  ].map((x) => JSON.stringify(x));
+  await logged(b.session, [...real, ...extra]);
+  const items = await S.claudeTranscript(b.session);
+  const said = items.filter((i) => i.kind === "user").map((i) => i.text);
+  assert.equal(said.filter((t) => t.includes("follow-up while you work")).length, 1, said.join(" | "));
+  assert.equal(said.filter((t) => t === "in blocks").length, 1);
+  assert.ok(!said.join().includes("task ended"));
+  v.pending = [{ text: "in blocks", at: Date.parse("2026-12-22T17:00:00.000Z"), sent: 1, seen: new Set() }];
+  v.seeSent(items);
+  assert.equal(v.pending.length, 0);
+});
+
+test("a slash command is not handed back; a path that starts a message still is", async () => {
+  const { v, cx } = await shown("view", { first: false });
+  const long = Date.now() - 3600000;
+  v.pending = ["/compact", "/model opus", "/etc/hosts is wrong"].map((text) => ({ text, at: long, sent: long, seen: new Set() }));
+  v.settleSent(v.bot, "idle", cx);
+  assert.equal(v.msg.value(), "/etc/hosts is wrong");
+});
+
+test("a greeting held back by a left-over lock is said, and given once the lock expires", async () => {
+  const { v, cx, b, sent } = await shown("view");
+  const lock = join(fake.home, ".herdr", "bots-state", "start-scout-home.lock");
+  mkdirSync(lock, { recursive: true });
+  await v.greet(b, cx);
+  assert.equal(sent.length, 0);
+  assert.match(v.note, /already being started/);
+  await utimes(lock, new Date(0), new Date(0));
+  v.greetAgain.at = 0;
+  v.slow(cx);
+  await idle();
+  assert.equal(sent.length, 1);
+});
+
+test("the line about a missing program goes as soon as setup finds it", async () => {
+  const { v, cx } = await shown("view", { first: false });
+  env.state = { missing: ["claude"], signedIn: true, tools: { claude: { required: true, ok: false } } };
+  v.failed("Couldn't send: ", Object.assign(new Error("Claude Code isn't installed."), { tool: "claude" }));
+  v.afterSetup(cx);
+  assert.match(v.note, /isn't installed/);
+  env.state = setup(true);
+  v.afterSetup(cx);
+  assert.equal(v.note, null);
+});

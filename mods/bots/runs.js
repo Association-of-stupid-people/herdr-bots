@@ -32,8 +32,8 @@ const SHOWN = { results: 10, chars: 4000, each: 400 };
 const two = (n) => String(n).padStart(2, "0");
 const clock = (ms) => { const d = new Date(ms); const h = d.getHours(); return `${h % 12 || 12}:${two(d.getMinutes())} ${h < 12 ? "AM" : "PM"}`; };
 
-export async function listAutomations(b) {
-  const found = await readJsonDir(`${b.home}/automations`);
+export async function listAutomations(b, listed = null) {
+  const found = await readJsonDir(`${b.home}/automations`, listed);
   return found.map(({ file, data }) => {
     // Either a schedule (`cron`) or one time (`at`, local): the latter is removed once it ran.
     const at = data.at ? Date.parse(String(data.at)) : NaN;
@@ -177,10 +177,11 @@ const schedulePath = (b) => `${stateDir(b)}/schedule.json`;
  * runs are skipped and recorded, not caught up later; one missed past the grace window is
  * recorded as missed. One-time runs wait for a paused bot and then run, however late.
  */
-export async function runDue(b) {
+// `files`: false when its automations folder is known to be empty, so nothing is started to look.
+export async function runDue(b, files = true) {
   const failed = [];
-  await recover(`${b.home}/automations`, "ran");
-  const all = (await listAutomations(b)).filter((a) => a.enabled && a.valid && a.prompt.trim());
+  if (files) await recover(`${b.home}/automations`, "ran");
+  const all = files ? (await listAutomations(b)).filter((a) => a.enabled && a.valid && a.prompt.trim()) : [];
   if (!b.paused) {
     for (const a of all.filter((x) => x.at != null && x.at <= Date.now())) {
       const file = `${b.home}/automations/${a.file}`, claimed = `${b.home}/automations/.ran-${a.file}`;
@@ -194,14 +195,14 @@ export async function runDue(b) {
     }
   }
   const autos = all.filter((a) => a.at == null);
-  await exec("mkdir", ["-p", stateDir(b)]);
   const path = schedulePath(b);
   let raw = await readTextFile(path);
   if (raw == null) { // moved here from the bot's own folder, where the bot could rewrite it
     const old = await readTextFile(`${b.home}/automations/.state.json`);
-    if (old != null) { await put(path, old); raw = old; await exec("rm", ["-f", `${b.home}/automations/.state.json`]); }
+    if (old != null) { await exec("mkdir", ["-p", stateDir(b)]); await put(path, old); raw = old; await exec("rm", ["-f", `${b.home}/automations/.state.json`]); }
   }
-  if (!autos.length && raw == null) return failed;
+  if (!autos.length && raw == null) return failed; // nothing scheduled: nothing is started for it
+  if (raw == null) await exec("mkdir", ["-p", stateDir(b)]);
   let state = {};
   try { state = JSON.parse(raw ?? "{}"); } catch {}
   const now = Date.now(), due = [], skipped = [], nextState = {};

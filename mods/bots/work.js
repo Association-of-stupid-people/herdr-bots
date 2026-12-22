@@ -62,8 +62,8 @@ export async function writeProjects(bots, list) {
 // ---- workers ----
 
 /** The bot's workers, newest first: what it asked for and where each stands. */
-export async function listWorkers(b) {
-  const found = await readJsonDir(`${b.home}/workers`);
+export async function listWorkers(b, listed = null) {
+  const found = await readJsonDir(`${b.home}/workers`, listed);
   return found.map(({ file, raw, data }) => ({
     file, raw, n: Number(data.n) || Number(file.replace(/\D+/g, "")) || 0,
     title: String(data.title ?? "").trim() || String(data.spec ?? "").split("\n")[0].slice(0, 60) || "Worker",

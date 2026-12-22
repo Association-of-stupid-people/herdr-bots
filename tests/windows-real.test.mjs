@@ -112,12 +112,12 @@ it("the guard's own hook command allows reads and refuses the rest", async () =>
   const sh = await find("sh");
   const env = { SystemRoot: process.env.SystemRoot, PATH: join(process.env.SystemRoot, "System32") };
   const run = (line) => spawnSync(sh, ["-c", command], { input: JSON.stringify({ tool_input: { command: line } }), env, encoding: "utf8" });
-  for (const line of ["git status", "git log -5 --oneline", "git branch -a", "gh pr view 12 --repo a/b", "gh pr view 12 -R github.com/a/b",
+  for (const line of ["gh pr view 12 --repo a/b", "gh pr view 12 -R github.com/a/b",
     "gh issue list --repo=a/b", "gh pr view https://github.com/a/b/pull/1", "gh run list --hostname github.com"]) {
     const r = run(line);
     assert.equal(r.status, 0, `should be allowed: ${line} (status ${r.status}, ${show(r.stderr)}, hook ${command})`);
   }
-  for (const line of ["git branch new", "git diff --output=x", "git log; rm x", "git status # x", "gh pr view -w", "gh pr view -R evil.com/a/b",
+  for (const line of ["git status", "git log -5 --oneline", "git branch -a", "git branch new", "git diff --output=x", "gh pr list; rm x", "gh pr list # x", "gh pr view -w", "gh pr view -R evil.com/a/b",
     "gh pr view --repo=evil.com/a/b", "gh pr view --hostname evil.com 1", "gh pr view -Revil.com/a/b", "gh pr view -cRevil.com/a/b",
     "gh pr view https://evil.com/a/b/pull/1", "gh issue view //evil.com/a/b"]) {
     const r = run(line);

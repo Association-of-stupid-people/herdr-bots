@@ -740,19 +740,28 @@ export async function claudeTranscript(session, last = 400) {
   const path = await sessionFile(session);
   if (!path) return [];
   // Claude's file also holds whole API requests (hundreds of KB a turn): keep only the turns.
-  const r = await exec("sh", ["-c", `grep -v '"type":"api-request' "$1" | grep -E '"type":"(user|assistant)"' | tail -n ${Number(last) || 400}`, "sh", path]);
+  // A message sent while it works is no user line but a "queued_command" attachment.
+  const r = await exec("sh", ["-c", `grep -v '"type":"api-request' "$1" | grep -E '"type":"(user|assistant|queued_command)"' | tail -n ${Number(last) || 400}`, "sh", path]);
   const items = [];
+  const textOf = (content) => (typeof content === "string" ? content : (content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n"));
+  // One message can be logged both ways: the same words from the other kind of line, moments apart, are it.
+  const heard = [];
+  const owner = (id, text, at, queued) => {
+    const twin = heard.findIndex((h) => h.queued !== queued && h.text === text && Math.abs(h.at - at) < 60000);
+    if (twin >= 0) { heard.splice(twin, 1); return; }
+    heard.push({ text, at, queued });
+    const item = fromOwner(id, text, at);
+    if (item) items.push(item);
+  };
   for (const line of r.stdout.split("\n")) {
     let d;
     try { d = JSON.parse(line); } catch { continue; }
-    const m = d.message;
-    if (!m || d.isSidechain || d.isMeta) continue;
-    const at = Date.parse(d.timestamp) || 0;
+    const m = d.message, a = d.attachment, at = Date.parse(d.timestamp) || 0;
+    if (d.isSidechain || d.isMeta) continue;
+    if (a?.type === "queued_command" && a.commandMode === "prompt" && !a.isMeta) owner(d.uuid, textOf(a.prompt), at, true);
+    if (!m) continue;
     if (d.type === "user") {
-      const text = typeof m.content === "string" ? m.content
-        : (m.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
-      const item = fromOwner(d.uuid, text, at);
-      if (item) items.push(item);
+      owner(d.uuid, textOf(m.content), at, false);
     } else if (d.type === "assistant") {
       (m.content ?? []).forEach((c, n) => {
         // A reply that is only NO_REPLY tells nobody; nor does what Claude Code says by itself when a stopped chat resumes.
@@ -813,21 +822,38 @@ export async function transcript(b, chat = HOME) {
 // ---- items: the bot's task board, items/<n>.json, written by the bot ----
 
 const lastDirs = new Map();
-// Every *.json file in a folder: [{ file, raw, data, mtime }], skipping ones that don't hold a JSON object.
-export async function readJsonDir(dir) {
+/**
+ * The *.json files (dot files too) of several folders, in one process however many there are: on
+ * Windows each one costs, so nothing is started per folder or per file. A Map of folder ->
+ * [{ file, mtime }], or null when they couldn't be listed just now.
+ */
+export async function listDirs(dirs) {
   // GNU stat first (Linux and Git Bash): its `-f` prints file system facts before failing. BSD stat rejects -c silently.
-  const r = await exec("sh", ["-c", 'for f in "$1"/*.json; do [ -f "$f" ] && { m=$(stat -c %Y "$f" 2>/dev/null) || m=$(stat -f %m "$f" 2>/dev/null); case $m in ""|*[!0-9]*) m=0;; esac; printf "\\n@@FILE %s %s\\n" "$m" "$(basename "$f")"; cat "$f"; }; done; true', "sh", dir]);
-  if (r.code !== 0) return lastDirs.get(dir) ?? []; // it couldn't be read just now: as it was
-  const out = [];
-  for (const chunk of r.stdout.split("\n@@FILE ").slice(1)) {
-    const nl = chunk.indexOf("\n");
-    const head = chunk.slice(0, nl), raw = chunk.slice(nl + 1);
-    const sp = head.indexOf(" ");
-    try {
-      const data = JSON.parse(raw);
-      if (data && typeof data === "object" && !Array.isArray(data)) out.push({ file: head.slice(sp + 1), mtime: Number(head.slice(0, sp)) * 1000, raw, data });
-    } catch {}
+  const r = await exec("sh", ["-c", 'for d do for f in "$d"/*.json "$d"/.*.json; do [ -f "$f" ] && set -- "$@" "$f"; done; shift; done; [ $# = 0 ] || stat -c "%Y %n" "$@" 2>/dev/null || stat -f "%m %N" "$@" 2>/dev/null; true', "sh", ...dirs]);
+  if (r.code !== 0) return null;
+  const out = new Map(dirs.map((d) => [d, []]));
+  // Git's sh may write a folder another way than it was given (slashes, the drive letter's case).
+  const known = new Map(dirs.map((d) => [normal(d), out.get(d)]));
+  for (const line of r.stdout.split("\n")) {
+    const m = /^(\d+) (.+)\/([^/]+)$/.exec(line.trimEnd());
+    const list = m && known.get(normal(m[2]));
+    if (list && !list.some((x) => x.file === m[3])) list.push({ file: m[3], mtime: Number(m[1]) * 1000 });
   }
+  return out;
+}
+// Every *.json file in a folder: [{ file, raw, data, mtime }], skipping ones that don't hold a JSON object.
+// `listed`: what listDirs already found, for several folders at once.
+export async function readJsonDir(dir, listed = null) {
+  const files = (listed?.get(dir) ? listed : await listDirs([dir]))?.get(dir);
+  if (!files) return lastDirs.get(dir) ?? []; // it couldn't be read just now: as it was
+  const read = await Promise.all(files.filter((f) => !f.file.startsWith(".")).sort((a, b) => (a.file < b.file ? -1 : 1)).map(async ({ file, mtime }) => {
+    try {
+      const raw = await readTextFile(`${dir}/${file}`);
+      const data = JSON.parse(raw);
+      return data && typeof data === "object" && !Array.isArray(data) ? { file, mtime, raw, data } : null;
+    } catch { return null; }
+  }));
+  const out = read.filter(Boolean);
   lastDirs.set(dir, out);
   return out;
 }
@@ -857,8 +883,8 @@ function askOf(a) {
 }
 
 /** The bot's items, newest first. `live`: the numbers of the items a worker is running for now. */
-export async function listItems(b, live = new Set()) {
-  const found = await readJsonDir(`${b.home}/items`);
+export async function listItems(b, live = new Set(), listed = null) {
+  const found = await readJsonDir(`${b.home}/items`, listed);
   const now = Date.now(), days = staleDays(b);
   return found.map(({ file, data, mtime }) => {
     const raw = String(data.status ?? "planned").replace("-", "_");

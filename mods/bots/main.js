@@ -120,6 +120,7 @@ export default class Bots extends View {
   failed(prefix, e, cx) {
     const text = `${prefix}${e?.message ?? e}`;
     this.said?.delete(text); this.note = text;
+    if (e?.tool) this.missing = { tool: e.tool, text }; // the line goes when setup finds it (afterSetup)
     if (e?.tool && cx) this.checkSetup(cx, true);
   }
 
@@ -190,6 +191,10 @@ export default class Bots extends View {
   afterSetup(cx) {
     const env = Env.envNow();
     if (!env || checking()) return;
+    if (this.missing && env.tools?.[this.missing.tool]?.ok) {
+      if (this.noteText === this.missing.text) { this.note = null; cx.notify(); }
+      this.missing = null;
+    }
     const broken = setupProblems(this).length > 0, mended = this.wasBroken && !broken;
     this.wasBroken = broken;
     if (mended && this.role === "panel" && this.bot && (!this.inView || viewOpen())) {
@@ -253,11 +258,15 @@ export default class Bots extends View {
     const turn = this.take(`kick-${b.slug}`, HANG.act);
     if (!turn) return;
     try {
-      await S.locked(`start-${b.slug}-${S.HOME}`, async () => {
+      const held = null === await S.locked(`start-${b.slug}-${S.HOME}`, async () => {
         // Another copy may have started it: its terminal, or what it wrote down.
-        if (S.term(b) || JSON.parse((await readTextFile(`${b.home}/bot.json`)) ?? "{}").first === false) return;
+        if (S.term(b) || JSON.parse((await readTextFile(`${b.home}/bot.json`)) ?? "{}").first === false) return false;
         await this.sendTo(b, await this.greeting(b));
+        return true;
       });
+      // A lock left by an app that closed expires by itself: looked at again until it has (slow()).
+      this.greetAgain = held ? { slug: b.slug, at: Date.now() + 30000 } : null;
+      if (held) this.note = `${b.name} is already being started. If nothing happens, Herdr tries again in a few minutes.`;
     }
     catch (e) { this.failed(`Couldn't start ${b.name}: `, e, cx); }
     finally { turn.done(); }
@@ -330,16 +339,18 @@ export default class Bots extends View {
       if (this.reloading !== r) return; // it hung, and a newer read took over
       this.bots = bots;
       this.problems = S.listBots.problems ?? [];
+      // Every bot's folders are listed at once: a process for each would add up on Windows.
+      const listed = await S.listDirs(this.bots.flatMap((b) => ["workers", "items", "automations"].map((f) => `${b.home}/${f}`)));
       for (const b of this.bots) {
         try {
-          this.workersBy[b.slug] = await W.listWorkers(b);
-          this.itemsBy[b.slug] = await S.listItems(b, new Set(this.workersBy[b.slug].filter(W.workerLive).map((w) => w.item).filter(Boolean)));
+          this.workersBy[b.slug] = await W.listWorkers(b, listed);
+          this.itemsBy[b.slug] = await S.listItems(b, new Set(this.workersBy[b.slug].filter(W.workerLive).map((w) => w.item).filter(Boolean)), listed);
           this.purpose[b.slug] = await S.purposeOf(b);
         } catch (e) { failed ??= `Couldn't read ${b.name}: ${e?.message ?? e}`; continue; }
         if (this.leads()) { try { await S.writeDigest(b, this.itemsBy[b.slug], this.workersBy[b.slug]); } catch {} }
         if (this.role === "sidebar") {
           try { this.suggBy[b.slug] = (await W.suggestions(b)).list.filter((x) => x.state === "open" && !x.seen).length; } catch {}
-          try { this.waitsBy[b.slug] = (await R.listAutomations(b)).filter((a) => a.enabled && a.at != null).sort((x, y) => x.at - y.at)[0] ?? null; } catch {}
+          try { this.waitsBy[b.slug] = (await R.listAutomations(b, listed)).filter((a) => a.enabled && a.at != null).sort((x, y) => x.at - y.at)[0] ?? null; } catch {}
         }
       }
       try { this.groups = await G.listGroups(); } catch (e) { failed ??= `Couldn't read your groups: ${e?.message ?? e}`; }
@@ -376,13 +387,15 @@ export default class Bots extends View {
     const projects = this.projects();
     try { await S.writeRoster(this.bots); await W.writeProjects(this.bots, projects); } catch {}
     for (const g of this.groups ?? []) { if (lost()) return; try { await G.tick(g, this.bots); } catch {} }
+    // One look at every folder the steps below empty: an empty one costs no process of its own.
+    const listed = await S.listDirs(this.bots.flatMap((b) => ["requests", "automations", "outbox", "workers"].map((f) => `${b.home}/${f}`)));
     for (const b of this.bots) {
       if (lost()) return;
-      const open = { name: `bots.open-${b.slug}` };
+      const open = { name: `bots.open-${b.slug}` }, holds = (folder) => listed?.get(`${b.home}/${folder}`)?.length !== 0;
       try {
-        for (const d of await W.processRequests(b)) if (d.kind === "offer") notify({ title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
+        for (const d of holds("requests") ? await W.processRequests(b) : []) if (d.kind === "offer") notify({ title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
       } catch {}
-      if (awake) { try { for (const f of await R.runDue(b)) this.couldNot(b, f.text); } catch {} }
+      if (awake) { try { for (const f of await R.runDue(b, holds("automations"))) this.couldNot(b, f.text); } catch {} }
       try {
         for (const r of await R.tickRuns(b)) {
           if (r.outcome === "failed") this.couldNot(b, r.text);
@@ -390,10 +403,10 @@ export default class Bots extends View {
           setShared("bots.last", { ...(shared("bots.last") ?? {}), [b.slug]: { text: clip(`${r.name} ${r.outcome === "failed" ? "couldn't finish" : "finished"}: ${r.text}`, 60), at: Date.now() } });
         }
       } catch {}
-      try { await Mail.deliverOutbox(b, this.bots); } catch {}
+      try { if (holds("outbox")) await Mail.deliverOutbox(b, this.bots); } catch {}
       try { await Mail.settleRequests(b, this.bots); } catch {}
       try { await Mail.flush(b); } catch {}
-      try { await W.tickWorkers(b, projects); } catch {}
+      try { if (holds("workers")) await W.tickWorkers(b, projects); } catch {}
       try { await W.journal(b, this.itemsBy[b.slug] ?? []); } catch {}
       try { await this.continueLimited(b); } catch (e) { this.couldNot(b, `It couldn't continue after its usage limit: ${e?.message ?? e}`); }
       // The liveliest step of a working chat, for its row.
@@ -1039,6 +1052,12 @@ export default class Bots extends View {
 
   // Every second and a half: what the shown bot's agents ask in their terminals, and its conversation.
   slow(cx) {
+    const again = this.greetAgain;
+    if (again && Date.now() >= again.at && this.sel === again.slug && this.bot) {
+      this.greetAgain = null;
+      const b = this.bot;
+      cx.spawn(async (cx) => { await this.greet(b, cx); this.loadChat(cx); cx.notify(); });
+    }
     if (this.room) { this.slowRoom(cx); return; }
     const b = this.bot;
     if (!b) return;
@@ -1093,6 +1112,8 @@ export default class Bots extends View {
   settleSent(b, st, cx) {
     const now = Date.now(), name = S.agentName(S.agentOf(b));
     if (!this.pending.length) { this.goneAt = null; return; }
+    // A slash command is Claude Code's own: once sent it shows nowhere in the conversation.
+    this.pending = this.pending.filter((p) => !(p.sent && /^\/[a-z][\w:-]*(\s|$)/i.test(p.text)));
     // Any other agent's chat is its screen: what was typed to it shows there.
     if (S.driverOf(b) === "screen") this.pending = this.pending.filter((p) => !p.sent);
     // While it is still being sent (starting an agent takes a while), only a very long wait counts.

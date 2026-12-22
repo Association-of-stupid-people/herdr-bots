@@ -21,7 +21,8 @@ async function tracked(work) {
 }
 
 /** Waits until no program or file call of the mod is in flight (its endless waits don't count). */
-export async function idle(timeout = 10000) {
+// (Windows starts Git's tools 50-200 ms apart, and a first look for what is installed starts dozens.)
+export async function idle(timeout = process.platform === "win32" ? 30000 : 10000) {
   const end = Date.now() + timeout;
   for (let quiet = 0, last = -1; quiet < 5;) {
     await new Promise((r) => setTimeout(r, 2));

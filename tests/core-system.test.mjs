@@ -8,7 +8,7 @@ import { fake, reset, mod, makeBot } from "./support/harness.mjs";
 
 const tool = (name, script) => { const p = join(fake.bin, name); writeFileSync(p, `#!/bin/sh\n${script}\n`); chmodSync(p, 0o755); return p; };
 // stat as BSD (macOS) has it: no -c, and -f takes a format.
-const bsdStat = () => tool("stat", '[ "$1" = -f ] || { echo "stat: illegal option" >&2; exit 1; }\nif [ "$2" = %m ]; then /usr/bin/stat -c %Y "$3"; else /usr/bin/stat -c %s "$3"; fi');
+const bsdStat = () => tool("stat", '[ "$1" = -f ] || { echo "stat: illegal option" >&2; exit 1; }\nf=$2; shift 2\ncase $f in %m) /usr/bin/stat -c %Y "$@" ;; "%m %N") /usr/bin/stat -c "%Y %n" "$@" ;; *) /usr/bin/stat -c %s "$@" ;; esac');
 
 async function item(slug = "scout") {
   const dir = await makeBot(slug);
@@ -20,8 +20,12 @@ for (const [name, setup] of [["GNU stat", () => {}], ["BSD stat", bsdStat]]) {
   test(`JSON folders are read with ${name}`, async () => {
     reset(); setup();
     const S = await mod("bots/store.js");
-    const found = await S.readJsonDir(join(await item(), "items"));
-    assert.equal(found.length, 1);
+    const dir = join(await item(), "items");
+    await writeFile(join(dir, "2 b.json"), JSON.stringify({ n: 2, title: "Second" }));
+    await writeFile(join(dir, ".hidden.json"), "{}");
+    await writeFile(join(dir, "bad.json"), "not json");
+    const found = await S.readJsonDir(dir);
+    assert.deepEqual(found.map((f) => f.file), ["1.json", "2 b.json"]);
     assert.equal(found[0].data.title, "First");
     assert.ok(Math.abs(found[0].mtime - Date.now()) < 60000, `mtime ${found[0].mtime}`);
   });
