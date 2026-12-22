@@ -1,7 +1,10 @@
 // Drawing helpers shared by the mod's views: icons, buttons, pictures, small text helpers.
 
 import { div, svg, image } from "gpui-kit";
-import { h_flex } from "gpui-base";
+import { v_flex, h_flex } from "gpui-base";
+import { notify } from "herdr";
+import * as Win from "./win.js";
+import * as Env from "./env.js";
 
 export const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 export const CLEAR = "#00000000";
@@ -115,4 +118,79 @@ export function tabLabel(tab, lead) {
   const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
   const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
   return (tab.name === prog || !tab.named) && telling ? live : base;
+}
+
+/** A part of a view that may fail: a line saying which, instead of the whole view going. */
+export function guard(draw, t, what) {
+  try { return draw(); }
+  catch (e) { return div().px(12).py(6).flex_none().text_size(12).text_color(t.ansi1).child(`Couldn’t draw ${what}: ${e?.message ?? e}`); }
+}
+
+/** Puts a text on the clipboard. True only when it got there. */
+export async function copyWorked(text) {
+  try {
+    const r = await Win.copyText(text);
+    if (r !== false && !r?.code) return true;
+  } catch {}
+  notify({ title: "Couldn't copy", body: "The clipboard didn't take it. Select the text and copy it by hand.", level: "error" });
+  return false;
+}
+
+/** Opens a file, folder or link with the computer's own app, and says when that failed. */
+export async function openPath(target) {
+  let why;
+  try {
+    const r = await Win.exec("open", [target]);
+    if (!r?.code) return;
+    why = (r.stderr ?? "").trim();
+  } catch (e) { why = String(e?.message ?? e); }
+  notify({ title: "Couldn't open it", body: `${target}${why ? `: ${why}` : ""}`, level: "error" });
+}
+
+// ---- what is missing before bots can run (env.js) ----
+
+/** What stands between the owner and a running bot: required tools that are missing, and Claude Code signed out. */
+export function setupProblems() {
+  let env = null;
+  try { env = Env.envNow(); } catch {}
+  if (!env) return [];
+  const out = (env.missing ?? []).map((key) => ({ key, name: key, ...env.tools?.[key] })).filter((x) => x.required !== false && x.ok !== true);
+  if (env.signedIn === false && !out.some((x) => x.key === "claude")) out.push({ key: "signin", signIn: true });
+  return out;
+}
+
+const SETUP_ROW = 62, PROBLEMS_ROW = 40;
+/** What the sidebar's setup cards add to its height. */
+export const setupHeight = (v) => setupProblems().length * SETUP_ROW + (v.problems?.length ? PROBLEMS_ROW : 0);
+
+/**
+ * The cards for what is missing, as a list (empty when all is well). `where`: "side" (one compact
+ * card of a fixed height each), "rail" (a mark), else the full card of the bot view and New bot.
+ * `v` (main.js) does what the buttons say.
+ */
+export function setupCard(v, t, where) {
+  const problems = setupProblems(), state = v.setup ?? {};
+  const unread = v.problems ?? [];
+  if (!problems.length && !unread.length) return [];
+  const title = (x) => (x.signIn ? "Claude Code isn't signed in" : x.path ? `${x.name} needs an update` : `${x.name} is missing`);
+  const why = (x) => state.errors?.[x.key] ?? (x.signIn ? "Bots can't answer until you sign in." : x.why ?? "Bots can't run without it.");
+  const buttons = (x) => (x.signIn
+    ? [small("setup-signin", state.busy === "signin" ? "Opening…" : "Sign in to Claude Code", t, (cx) => v.signIn(cx))]
+    : [small(`setup-install-${x.key}`, state.busy === x.key ? "Opening…" : x.fix?.label ?? "Install", t, (cx) => v.installSetup(x.key, cx)),
+      ...(x.fix?.command ? [small(`setup-copy-${x.key}`, state.copied === x.key ? "Copied" : "Copy command", t, (cx) => v.copySetup(x.key, x.fix.command, cx))] : [])])
+    .concat(small(`setup-check-${x.key}`, state.busy === "check" ? "Checking…" : "Check again", t, (cx) => v.recheck(cx)));
+  const unreadText = !unread.length ? "" : unread[0].slug === "" ? unread[0].error
+    : `Couldn't read ${unread.length === 1 ? `the bot “${unread[0].slug}”` : `${unread.length} bots`}: ${unread[0].error}`;
+  if (where === "rail") return [h_flex().id("setup-rail").h(24).flex_none().items_center().justify_center().cursor_pointer().text_color(ORANGE).font_bold()
+    .tooltip([...problems.map(title), unreadText].filter(Boolean).join("\n")).on_click((_e, cx) => v.recheck(cx)).child("!")];
+  const side = where === "side";
+  const cards = problems.map((x) => v_flex().id(`setup-${x.key}`).flex_none().mx(side ? 8 : 0).mb(6).px(10).gap(side ? 4 : 8).rounded(10).border_1().border_color(ORANGE).bg(t.surface)
+    .when(side, (el) => el.h(SETUP_ROW - 6).justify_center().overflow_hidden().tooltip(`${title(x)}. ${why(x)}`))
+    .when(!side, (el) => el.py(10))
+    .child(div().text_size(side ? 12 : 13).font_semibold().truncate().child(title(x)))
+    .when(!side, (el) => el.child(div().text_size(12).text_color(state.errors?.[x.key] ? t.ansi1 : t.muted).child(why(x))))
+    .child(h_flex().gap(6).when(!side, (el) => el.flex_wrap()).children(buttons(x))));
+  if (unread.length) cards.push(div().id("setup-unread").flex_none().mx(side ? 8 : 0).mb(6).px(10).h(PROBLEMS_ROW - 6).flex().items_center().rounded(10).border_1().border_color(t.ansi1)
+    .text_size(11.5).text_color(t.ansi1).tooltip(unread.map((p) => `${p.slug}: ${p.error}`).join("\n")).child(div().min_w(0).truncate().child(unreadText)));
+  return cards;
 }

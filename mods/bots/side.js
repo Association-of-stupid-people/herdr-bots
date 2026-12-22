@@ -1,17 +1,23 @@
 // The Bots section of the sidebar, drawn from the state main.js keeps (`v`, its sidebar copy):
 // every bot and group as a row, a bot's chats and workers nested under it when it is unfolded,
 // search, the options, and a preview of faces when the whole section is folded.
+//
+// The runtime stops a render that runs too long, and other mods make each element call dearer,
+// so a render reads the host once (`snapshot`), draws a bounded number of lines, builds a hover
+// card only for the row under the pointer, and past its time budget draws plain rows.
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, HoverCard } from "gpui-base";
-import { run, shared, setShared } from "herdr";
+import { run, shared, setShared, terminals } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
-import { ORANGE, CLEAR, TILES, QUICK, clip, ago, ic, picture, button, iconButton, lookOf, spinner } from "./ui.js";
+import { ORANGE, CLEAR, TILES, QUICK, clip, ago, ic, picture, button, iconButton, lookOf, spinner, setupCard, setupHeight } from "./ui.js";
 import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
 
 /** What a row and what one nested line take of the section's height. */
 export const ROW = 46, SUB = 25;
+/** What one render may cost: the lines (rows and nested ones) listed before "Show more", and the time before rows go plain. */
+export const LIMITS = { lines: 60, chats: 8, liveWorkers: 10, ms: 50 };
 const AMBER = "#d97706";
 const busy = (s) => s === "working" || s === "starting";
 const hhmm = (ms) => { const d = new Date(ms), h = d.getHours(); return `${h % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; };
@@ -39,6 +45,70 @@ function marked(text, m, t, strong) {
     .child(div().flex_none().text_color(strong).font_semibold().child(text.slice(m[0], m[1]))).child(div().truncate().child(text.slice(m[1])));
 }
 
+// ---- what one render knows ----
+
+/**
+ * The host's terminals and shared values, read once, and each bot's status worked out once:
+ * every terminals() or shared() call copies the whole value into JS.
+ */
+export function snapshot(v) {
+  const kept = {}, infos = new Map();
+  let terms = null;
+  const s = {
+    get: (key) => (key in kept ? kept[key] : (kept[key] = shared(key))),
+    termsOf(slug) {
+      if (!terms) {
+        terms = new Map();
+        for (const t of terminals()) if (t.labels?.bot && t.state === "live") { if (!terms.has(t.labels.bot)) terms.set(t.labels.bot, []); terms.get(t.labels.bot).push(t); }
+      }
+      return terms.get(slug) ?? [];
+    },
+    of(b) {
+      let info = infos.get(b.slug);
+      if (!info) infos.set(b.slug, (info = infoOf(s, v, b)));
+      return info;
+    },
+  };
+  return s;
+}
+
+const ORDER = ["blocked", "starting", "working", "done", "idle"];
+// What store.js statusOf/overall say, from the snapshot's terminals instead of a new read per question.
+function infoOf(s, v, b) {
+  const terms = s.termsOf(b.slug), driver = S.driverOf(b);
+  const own = (t) => !t.labels.worker && !t.labels.run;
+  const byChat = new Map();
+  for (const t of terms) if (own(t) && !byChat.has(t.labels.chat ?? S.HOME)) byChat.set(t.labels.chat ?? S.HOME, t);
+  const statusOf = (chat) => {
+    const t = byChat.get(chat);
+    if (!t) return null;
+    if (driver === "opencode") return "working";
+    return typeof t.status === "string" ? t.status : driver === "claude" ? "starting" : "idle";
+  };
+  const chats = S.chatsOf(b).filter(Boolean);
+  const all = new Set([...S.allChats(b).filter(Boolean).map((c) => statusOf(c.id)), ...terms.filter((t) => !own(t)).map(S.statusAt)]);
+  const workers = v.workersBy[b.slug] ?? [], live = workers.filter(W.workerLive);
+  const asks = (v.itemsBy[b.slug] ?? []).filter((i) => i.status === "needs_you" && !i.snoozed);
+  const ask = s.get("bots.ask");
+  let sorted = null;
+  return {
+    terms, statusOf, chats, workers, live, asks,
+    needs: asks.length + terms.filter((t) => t.status === "blocked").length + (ask?.slug === b.slug ? ask.n : 0),
+    overall: ORDER.find((x) => all.has(x)) ?? null,
+    last: (s.get("bots.last") ?? {})[b.slug],
+    limit: (s.get("bots.limit") ?? {})[b.slug],
+    unfolded: Boolean((s.get("bots.unfolded") ?? {})[b.slug]),
+    /** Home first, then the ones asking, the ones replying, then the newest. */
+    sortedChats() {
+      if (!sorted) {
+        const ranked = chats.map((c) => { const st = statusOf(c.id); return [c.id === S.HOME ? 0 : st === "blocked" ? 1 : busy(st) ? 2 : 3, String(c.created ?? ""), c]; });
+        sorted = ranked.sort((x, y) => x[0] - y[0] || y[1].localeCompare(x[1])).map((x) => x[2]);
+      }
+      return sorted;
+    },
+  };
+}
+
 // ---- a bot's row ----
 
 /**
@@ -46,20 +116,19 @@ function marked(text, m, t, strong) {
  * what it is doing now, its workers, what it last said, what it waits for, else what it is for.
  * Returns [text, strong?].
  */
-export function lineOf(v, b) {
-  const n = v.needs(b), st = S.overall(b);
+export function lineOf(v, b, s = snapshot(v)) {
+  const info = s.of(b), n = info.needs;
   if (b.paused) return ["Paused", false];
-  const asking = S.termsOf(b).find((t) => t.status === "blocked");
+  const asking = info.terms.find((t) => t.status === "blocked");
   if (asking) return [asking.labels?.worker ? "A worker asks for your approval" : "Wants your approval", true];
   if (n) return [n === 1 ? "1 needs you" : `${n} need you`, true];
-  const limit = (shared("bots.limit") ?? {})[b.slug];
+  const limit = info.limit;
   if (limit) return [limit.reset ? `${limit.continued ? "Continued" : "Continues"} at ${hhmm(limit.reset)}` : "Hit its usage limit", false];
-  if (st === "starting") return ["Reading your message", false];
-  const at = S.chatsOf(b).find((c) => S.statusOf(b, c.id) === "working");
+  if (info.overall === "starting") return ["Reading your message", false];
+  const at = info.chats.find((c) => info.statusOf(c.id) === "working");
   if (at) return [v.liveStep?.[b.slug] || (at.id === S.HOME ? "Replying" : `Replying in ${at.title}`), false];
-  const live = (v.workersBy[b.slug] ?? []).filter(W.workerLive).length;
-  if (live) return [`${live} working`, false];
-  const said = (shared("bots.last") ?? {})[b.slug]?.text;
+  if (info.live.length) return [`${info.live.length} working`, false];
+  const said = info.last?.text;
   if (said) return [said, false];
   const wait = v.waitsBy?.[b.slug];
   if (wait) return [`Waiting for ${wait.name} · until ${hhmm(wait.at)}`, false];
@@ -67,10 +136,12 @@ export function lineOf(v, b) {
 }
 
 // The bot's picture with the mark Orca puts on its corner: a question for needs-you, a gauge for a usage limit, a grey dot for paused.
-export function face(v, b, t, size, ring) {
+export function face(v, b, t, size, ring, s) {
   const tile = picture(lookOf(b), size);
-  const mark = v.needs(b) ? ["?", ORANGE] : (shared("bots.limit") ?? {})[b.slug] ? ["!", AMBER] : b.paused ? ["", t.dim] : null;
-  if (!ring || !mark) return tile;
+  if (!ring) return tile;
+  const info = (s ?? snapshot(v)).of(b);
+  const mark = info.needs ? ["?", ORANGE] : info.limit ? ["!", AMBER] : b.paused ? ["", t.dim] : null;
+  if (!mark) return tile;
   const d = Math.max(11, Math.round(size * 0.4));
   return div().relative().size(size).flex_none().child(tile)
     .child(h_flex().absolute().right(-3).bottom(-3).size(d).rounded(d).border(2).border_color(ring).bg(mark[1]).items_center().justify_center()
@@ -78,10 +149,10 @@ export function face(v, b, t, size, ring) {
 }
 
 // What shows when the pointer rests on a bot's row (Orca's hover card).
-function card(v, b, t) {
-  const [line] = lineOf(v, b), st = S.overall(b), last = (shared("bots.last") ?? {})[b.slug];
-  const asks = (v.itemsBy[b.slug] ?? []).filter((i) => i.status === "needs_you" && !i.snoozed);
-  const blocked = S.termsOf(b).filter((x) => x.status === "blocked").length;
+function card(v, b, t, s) {
+  const [line] = lineOf(v, b, s), info = s.of(b), st = info.overall, last = info.last;
+  const asks = info.asks;
+  const blocked = info.terms.filter((x) => x.status === "blocked").length;
   const n = asks.length + blocked;
   return v_flex().w(288).p(12).gap(10).rounded(10).border_1().border_color(t.border).bg(t.popover).text_color(t.foreground)
     .child(h_flex().gap(10).items_center()
@@ -117,57 +188,73 @@ function sub(id, icon, text, right, mark, t, action, menu, strong) {
     .when(Boolean(right) && !["blocked", "asked", "working", "starting", "running", "requested", "failed", "ended"].includes(mark), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(right)));
 }
 
-/** A bot's chats in the order they are listed: Home first, then the ones asking, the ones replying, then the newest. */
-export function chatsIn(b) {
-  const rank = (c) => (c.id === S.HOME ? 0 : S.statusOf(b, c.id) === "blocked" ? 1 : busy(S.statusOf(b, c.id)) ? 2 : 3);
-  return [...S.chatsOf(b)].sort((x, y) => rank(x) - rank(y) || String(y.created ?? "").localeCompare(String(x.created ?? "")));
+/** A bot's chats as its row lists them: the first few in order (more on request). */
+export function chatsIn(v, b, s = snapshot(v)) {
+  const all = s.of(b).sortedChats(), extra = Boolean(v.moreChats?.[b.slug]);
+  const shown = all.slice(0, extra ? 30 : LIMITS.chats);
+  return { shown, more: all.length - shown.length, extra: extra && all.length > LIMITS.chats };
 }
 /** A bot's workers as its row lists them: the live ones, then two finished (eight more on request). Sleeping ones can be hidden. */
-export function workersIn(v, b) {
-  const all = v.workersBy[b.slug] ?? [];
-  const live = all.filter(W.workerLive), rest = all.filter((w) => !W.workerLive(w));
-  if (shared("bots.hideSleeping")) return { shown: live, more: 0, extra: false };
-  const extra = Boolean(v.moreWorkers?.[b.slug]);
-  const shown = [...live, ...rest.slice(0, extra ? 10 : 2)];
+export function workersIn(v, b, s = snapshot(v)) {
+  const info = s.of(b), all = info.workers, extra = Boolean(v.moreWorkers?.[b.slug]);
+  const live = info.live.slice(0, extra ? 30 : LIMITS.liveWorkers);
+  if (s.get("bots.hideSleeping")) return { shown: live, more: info.live.length - live.length, extra: extra && info.live.length > LIMITS.liveWorkers };
+  const shown = [...live, ...all.filter((w) => !W.workerLive(w)).slice(0, extra ? 10 : 2)];
   return { shown, more: all.length - shown.length, extra };
 }
 /** How many nested lines a bot shows now. */
-export function nestedCount(v, b) {
-  if (!v.unfolded(b.slug)) return 0;
-  const w = workersIn(v, b);
-  return chatsIn(b).length + w.shown.length + (w.more > 0 || w.extra ? 1 : 0);
+export function nestedCount(v, b, s = snapshot(v)) {
+  if (!s.of(b).unfolded) return 0;
+  const c = chatsIn(v, b, s), w = workersIn(v, b, s);
+  return c.shown.length + (c.more > 0 || c.extra ? 1 : 0) + w.shown.length + (w.more > 0 || w.extra ? 1 : 0);
 }
 
-function nested(v, b, t, last) {
-  const w = workersIn(v, b);
-  const live = (v.workersBy[b.slug] ?? []).filter(W.workerLive);
-  const asked = live.filter((x) => x.status === "asked").length;
-  const trail = asked || live.length ? [asked ? `${asked} ${asked === 1 ? "needs" : "need"} you` : "", live.length - asked ? `${live.length - asked} running` : ""].filter(Boolean).join(" · ") : "";
+// The line under a list that shows the rest of it, or folds it back.
+const moreLine = (id, text, t, action) => h_flex().id(id).h(SUB - 1).ml(27).pl(24).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
+  .hover((s) => s.bg(t.hover)).on_click(action).child(text);
+
+function nested(v, b, t, s) {
+  const info = s.of(b), last = info.last, w = workersIn(v, b, s), c = chatsIn(v, b, s);
+  const asked = info.live.filter((x) => x.status === "asked").length, running = info.live.length - asked;
+  const trail = [asked ? `${asked} ${asked === 1 ? "needs" : "need"} you` : "", running ? `${running} running` : ""].filter(Boolean).join(" · ");
+  const toggle = (field, on) => (_e, cx) => { (v[field] ??= {})[b.slug] = on; v.fit(cx); cx.notify(); };
   return [
-    ...chatsIn(b).map((c) => {
-      const cs = S.statusOf(b, c.id);
-      return sub(`side-chat-${b.slug}-${c.id}`, c.id === S.HOME ? "house" : c.past ? "history" : "message-square", c.title,
-        c.id === S.HOME ? trail || (last?.at ? ago(last.at) : "") : "", cs === "blocked" || busy(cs) ? cs : "", t,
-        () => openPanel({ slug: b.slug, chat: c.id }, b.name), () => v.chatMenu(b, c), false);
+    ...c.shown.map((chat) => {
+      const cs = info.statusOf(chat.id);
+      return sub(`side-chat-${b.slug}-${chat.id}`, chat.id === S.HOME ? "house" : chat.past ? "history" : "message-square", chat.title,
+        chat.id === S.HOME ? trail || (last?.at ? ago(last.at) : "") : "", cs === "blocked" || busy(cs) ? cs : "", t,
+        () => openPanel({ slug: b.slug, chat: chat.id }, b.name), () => v.chatMenu(b, chat), false);
     }),
+    ...(c.more > 0 || c.extra ? [moreLine(`side-morechats-${b.slug}`, c.extra ? "Show fewer chats" : `Show ${c.more} more ${c.more === 1 ? "chat" : "chats"}`, t, toggle("moreChats", !c.extra))] : []),
     ...w.shown.map((x) => sub(`side-worker-${b.slug}-${x.n}`, "git-branch", x.title, x.status === "finished" ? "done" : x.status === "stopped" ? "stopped" : "", x.status, t,
       () => { const term = W.workerTerm(b, x.n); if (term) run("terminal.peek", { terminal: term.address }); else openPanel({ slug: b.slug, side: "home" }, b.name); }, null, false)),
-    ...(w.more > 0 || w.extra ? [h_flex().id(`side-more-${b.slug}`).h(SUB - 1).ml(27).pl(24).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
-      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { v.moreWorkers[b.slug] = !w.extra; v.fit(cx); cx.notify(); })
-      .child(w.extra ? "Show fewer" : `Show ${Math.min(w.more, 8)} more ${Math.min(w.more, 8) === 1 ? "worker" : "workers"}`)] : []),
+    ...(w.more > 0 || w.extra ? [moreLine(`side-more-${b.slug}`, w.extra ? "Show fewer" : `Show ${Math.min(w.more, 8)} more ${Math.min(w.more, 8) === 1 ? "worker" : "workers"}`, t, toggle("moreWorkers", !w.extra))] : []),
   ];
 }
 
+// A row's name field while it is renamed: Enter and a click elsewhere keep it (main.js), Esc drops it.
+const renameField = (v, t, key) => div().id(`side-rename-${key}`).flex_1().min_w(0).h(20).px(4).flex().items_center().rounded(5).border_1().border_color(t.accent).bg(t.background)
+  .on_key_down((e, cx) => { if (e.key === "escape") v.cancelRename(cx); })
+  .child(Input.new(v.renameInput).h_full().w_full().text_size(12.5));
+
+// A row in its cheapest form (no picture, status or nested lines): past the time budget, or when drawing it failed.
+function plainRow(t, id, name, open, why) {
+  const row = h_flex().id(id).h(ROW - 2).pl(46).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(open)
+    .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.muted).child(String(name)));
+  return why ? row.tooltip(`Couldn’t draw this row: ${why}`).child(div().flex_none().text_size(10.5).text_color(t.ansi1).child("error")) : row;
+}
+const openOf = (e) => () => (e.kind === "bot" ? openPanel({ slug: e.b.slug }, e.b.name) : openRoom(e.g.id, e.g.name));
+
 function botRow(v, b, t, ctx) {
-  const on = ctx.front?.slug === b.slug, last = (shared("bots.last") ?? {})[b.slug];
-  const st = S.overall(b), working = busy(st) && !v.needs(b);
-  const unread = v.unread(b), [line, strong] = ctx.snippet ? [ctx.snippet, false] : lineOf(v, b);
-  const open = v.unfolded(b.slug), renaming = v.renaming === b.slug;
+  const s = ctx.snap, info = s.of(b);
+  const on = ctx.front?.slug === b.slug, last = info.last;
+  const st = info.overall, working = busy(st) && !info.needs;
+  const unread = v.unread(b, s), [line, strong] = ctx.snippet ? [ctx.snippet, false] : lineOf(v, b, s);
+  const open = info.unfolded, renaming = v.renaming === b.slug;
   const flash = v.flash?.key === b.slug && v.flash.until > Date.now();
   const tips = v.suggBy?.[b.slug] ?? 0;
   // What its workers want most, shown on the fold strip while it is folded.
-  const live = (v.workersBy[b.slug] ?? []).filter(W.workerLive);
-  const worst = live.some((w) => w.status === "asked") ? "asked" : live.length ? "running" : "";
+  const worst = info.live.some((w) => w.status === "asked") ? "asked" : info.live.length ? "running" : "";
   const dragging = v.drag?.active && v.drag.key === b.slug;
   const main = h_flex().id(`side-${b.slug}`).h(ROW - 2).pl(6).gap(8).flex_none().items_center().rounded(8).cursor_pointer()
     .bg(on ? t.selected : flash ? t.hover : CLEAR).hover((s) => s.bg(on ? t.selected : t.hover))
@@ -175,13 +262,15 @@ function botRow(v, b, t, ctx) {
     .on_click((e) => { if (Date.now() - (v.dragged ?? 0) < 350 || renaming) return; if (e?.click_count === 2) v.startRename(b.slug, b.name); else openPanel({ slug: b.slug }, b.name); })
     .on_mouse_down("left", (e) => v.dragDown(b.slug, e))
     .on_mouse_down("right", () => v.botMenu(b))
-    .child(v.drag || renaming ? face(v, b, t, 32, on ? t.selected : t.chrome)
+    // Only the row under the pointer gets its card built; the last one stays, as the pointer may move into it.
+    .on_hover((inside, cx) => { if (inside && v.hoverBot !== b.slug) { v.hoverBot = b.slug; cx.notify(); } })
+    .child(v.drag || renaming ? face(v, b, t, 32, on ? t.selected : t.chrome, s)
       // Resting the pointer on its picture shows the bot's card (Orca shows it for the whole row; here a press on the row stays the row's own).
-      : HoverCard.new(`hover-${b.slug}`).trigger(face(v, b, t, 32, on ? t.selected : t.chrome)).content(card(v, b, t)).open_delay(550).close_delay(120).anchor("top_right"))
+      : HoverCard.new(`hover-${b.slug}`).trigger(face(v, b, t, 32, on ? t.selected : t.chrome, s)).content(v.hoverBot === b.slug ? card(v, b, t, s) : div()).open_delay(550).close_delay(120).anchor("top_right"))
     .child(v_flex().flex_1().min_w(0)
       .child(h_flex().gap(6).items_center()
         .child(renaming
-          ? div().flex_1().min_w(0).h(20).px(4).flex().items_center().rounded(5).border_1().border_color(t.accent).bg(t.background).child(Input.new(v.renameInput).h_full().w_full().text_size(12.5))
+          ? renameField(v, t, b.slug)
           : div().flex_1().min_w(0).text_size(13).text_color(unread || on ? t.foreground : t.muted)
             .when(unread, (x) => x.font_semibold()).when(!unread, (x) => x.font_medium()).child(ctx.match ? marked(b.name, ctx.match, t, t.foreground) : div().truncate().child(b.name)))
         .when(tips > 0 && !renaming, (x) => x.child(h_flex().id(`side-tips-${b.slug}`).gap(2).flex_none().items_center().text_size(10.5).text_color(AMBER)
@@ -200,9 +289,9 @@ function botRow(v, b, t, ctx) {
   if (ctx.searching) return main;
   // Its chats and workers slide open under it, and shut again; they are drawn until they have slid away.
   const moving = Date.now() - (v.foldedAt?.[b.slug] ?? 0) < 230;
-  const lines = open || moving ? nested(v, b, t, last) : [];
+  const lines = open || moving ? nested(v, b, t, s) : [];
   return v_flex().flex_none().child(main)
-    .child(v_flex().id(`side-nest-${b.slug}`).flex_none().overflow_hidden().h(open ? nestedCount(v, b) * SUB : 0).transition("height", QUICK).gap(1).children(lines));
+    .child(v_flex().id(`side-nest-${b.slug}`).flex_none().overflow_hidden().h(open ? nestedCount(v, b, s) * SUB : 0).transition("height", QUICK).gap(1).children(lines));
 }
 
 // A group's faces in the row's slot, laid out as Orca does: one, two overlapping, three, or two and a count.
@@ -220,8 +309,9 @@ export function faces(members, size, t, ring) {
 function groupRow(v, g, t, ctx) {
   const members = g.members.map((slug) => v.bots.find((b) => b.slug === slug)).filter(Boolean);
   const on = ctx.room === g.id, renaming = v.renaming === `g:${g.id}`;
-  const needs = members.some((b) => S.statusOf(b, `g-${g.id}`) === "blocked"), working = members.some((b) => busy(S.statusOf(b, `g-${g.id}`)));
-  const unread = (g.latest?.at ?? 0) > ((shared("bots.seen") ?? {})[`g:${g.id}`] ?? 0) && !on;
+  const states = members.map((b) => ctx.snap.of(b).statusOf(`g-${g.id}`));
+  const needs = states.includes("blocked"), working = states.some(busy);
+  const unread = (g.latest?.at ?? 0) > ((ctx.snap.get("bots.seen") ?? {})[`g:${g.id}`] ?? 0) && !on;
   const second = g.latest?.text ? `${g.latest.author || "You"}: ${g.latest.text}` : members.map((b) => b.name).join(", ");
   const dragging = v.drag?.active && v.drag.key === `g:${g.id}`;
   return h_flex().id(`side-group-${g.id}`).h(ROW - 2).pl(6).pr(8).gap(8).flex_none().items_center().rounded(8).cursor_pointer()
@@ -233,7 +323,7 @@ function groupRow(v, g, t, ctx) {
     .child(v_flex().flex_1().min_w(0)
       .child(h_flex().gap(6).items_center()
         .child(renaming
-          ? div().flex_1().min_w(0).h(20).px(4).flex().items_center().rounded(5).border_1().border_color(t.accent).bg(t.background).child(Input.new(v.renameInput).h_full().w_full().text_size(12.5))
+          ? renameField(v, t, `g:${g.id}`)
           : div().flex_1().min_w(0).text_size(13).truncate().text_color(unread || on ? t.foreground : t.muted).when(unread, (x) => x.font_semibold()).when(!unread, (x) => x.font_medium())
             .child(ctx.match ? marked(g.name, ctx.match, t, t.foreground) : g.name))
         .when(needs, (x) => x.child(div().size(7).rounded(7).flex_none().bg(ORANGE)))
@@ -248,64 +338,111 @@ function groupRow(v, g, t, ctx) {
 /** How tall the section is for what it shows now, in pixels (up to about nine rows; past that it scrolls). */
 export function heightOf(v) {
   if (shared("bots.folded")) return 40;
-  if (!v.bots.length) return 152;
-  const list = v.searching && v.query.value().trim() ? v.results() : v.entries();
-  const rows = list.reduce((sum, e) => sum + ROW + (e.kind === "bot" && !v.searching ? nestedCount(v, e.b) * SUB : 0), 0);
-  return 40 + (v.searching ? 34 : 0) + Math.max(34, Math.min(rows, 9 * ROW)) + 4;
+  const extra = setupHeight(v);
+  if (!v.bots.length) return 152 + extra;
+  const s = snapshot(v);
+  const list = v.searching && v.query.value().trim() ? v.results(s) : v.entries(s);
+  let rows = 0;
+  // Only as far as the section can grow: what is below the fold costs nothing.
+  for (let i = 0; i < list.length && rows < 9 * ROW; i++) {
+    const e = list[i];
+    let nest = 0;
+    if (e.kind === "bot" && !v.searching) { try { nest = nestedCount(v, e.b, s); } catch {} } // its row says what is wrong
+    rows += ROW + nest * SUB;
+  }
+  return 40 + (v.searching ? 34 : 0) + Math.max(34, Math.min(rows, 9 * ROW)) + 4 + extra;
 }
 
 // The faces shown beside "Bots" while the section is folded: who needs you, who has news, who is working.
-function preview(v, t) {
-  const rank = (b) => (v.needs(b) ? 0 : v.unread(b) ? 1 : busy(S.overall(b)) ? 2 : 3);
-  const sorted = [...v.bots].sort((a, b) => rank(a) - rank(b));
+function preview(v, t, s) {
+  const of = (b) => {
+    try {
+      const info = s.of(b), unread = v.unread(b, s), working = busy(info.overall);
+      return { b, needs: info.needs, unread, working, rank: info.needs ? 0 : unread ? 1 : working ? 2 : 3 };
+    } catch { return { b, needs: 0, unread: false, working: false, rank: 3 }; } // its row says what is wrong
+  };
+  const sorted = v.bots.map(of).sort((x, y) => x.rank - y.rank);
   const fit = Math.max(1, Math.min(5, Math.floor(((v.width ?? 300) - 120) / 24)));
   const shown = sorted.slice(0, fit), rest = sorted.length - shown.length;
+  const says = ({ b }) => { try { return `${b.name} · ${lineOf(v, b, s)[0]}`; } catch { return String(b.name); } };
   return h_flex().gap(4).flex_none().items_center()
-    .children(shown.map((b) => div().id(`side-face-${b.slug}`).relative().size(20).flex_none().cursor_pointer().tooltip(`${b.name} · ${lineOf(v, b)[0]}`)
-      .on_click(() => openPanel({ slug: b.slug }, b.name)).child(picture(lookOf(b), 20))
-      .when(v.needs(b) > 0, (el) => el.child(div().absolute().right(-2).bottom(-2).size(8).rounded(8).border(1.5).border_color(t.chrome).bg(ORANGE)))
-      .when(!v.needs(b) && v.unread(b), (el) => el.child(div().absolute().right(-2).bottom(-2).size(8).rounded(8).border(1.5).border_color(t.chrome).bg(t.foreground)))
-      .when(!v.needs(b) && !v.unread(b) && busy(S.overall(b)), (el) => el.child(div().absolute().right(-3).bottom(-3).child(spinner(9, t.working))))))
+    .children(shown.map((x) => div().id(`side-face-${x.b.slug}`).relative().size(20).flex_none().cursor_pointer().tooltip(says(x))
+      .on_click(() => openPanel({ slug: x.b.slug }, x.b.name)).child(picture(lookOf(x.b), 20))
+      .when(x.needs > 0, (el) => el.child(div().absolute().right(-2).bottom(-2).size(8).rounded(8).border(1.5).border_color(t.chrome).bg(ORANGE)))
+      .when(!x.needs && x.unread, (el) => el.child(div().absolute().right(-2).bottom(-2).size(8).rounded(8).border(1.5).border_color(t.chrome).bg(t.foreground)))
+      .when(!x.needs && !x.unread && x.working, (el) => el.child(div().absolute().right(-3).bottom(-3).child(spinner(9, t.working))))))
     .when(rest > 0, (el) => el.child(h_flex().id("side-face-more").size(20).rounded(20).flex_none().items_center().justify_center().bg(t.surface).text_size(9.5).text_color(t.muted)
-      .cursor_pointer().tooltip(sorted.slice(fit).map((b) => `${b.name} · ${lineOf(v, b)[0]}`).join("\n")).on_click(() => setShared("bots.folded", false)).child(`+${rest}`)));
+      .cursor_pointer().tooltip([...sorted.slice(fit, fit + 10).map(says), ...(rest > 10 ? [`and ${rest - 10} more`] : [])].join("\n")).on_click(() => setShared("bots.folded", false)).child(`+${rest}`)));
 }
 
 export function renderSidebar(v, t) {
+  const started = Date.now();
   const rail = (v.width ?? 999) < 160;
-  const front = v.shown(), room = shared("bots.view") === true ? shared("bots.room") ?? null : null;
-  const folded = Boolean(shared("bots.folded"));
+  const s = snapshot(v);
+  const front = v.shown(), room = s.get("bots.view") === true ? s.get("bots.room") ?? null : null;
+  const folded = Boolean(s.get("bots.folded"));
   const root = v_flex().id("bots-side").size_full().text_color(t.foreground)
-    .on_size_change((size, cx) => { v.width = size.width; cx.notify(); });
-  if (rail) return root.child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().pt(6).gap(2).children(v.entries().filter((e) => e.kind === "bot").map(({ b }) =>
-    h_flex().id(`side-${b.slug}`).h(44).flex_none().items_center().justify_center().rounded(8).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click(() => openPanel({ slug: b.slug }, b.name)).child(face(v, b, t, 28, t.chrome)))));
+    .on_size_change((size, cx) => { v.width = size.width; cx.notify(); })
+    // A row dragged past the list's edge can still be let go anywhere in the section.
+    .on_mouse_up("left", (_e, cx) => v.dragUp(cx));
+  const limit = v.listMax ?? LIMITS.lines;
+  const showMore = (cx) => { v.listMax = limit + LIMITS.lines; cx.notify(); };
+  if (rail) {
+    const bots = v.entries(s).filter((e) => e.kind === "bot");
+    return root.child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().pt(6).gap(2)
+      .children(setupCard(v, t, "rail"))
+      .children(bots.slice(0, limit).map(({ b }) => {
+        const cell = h_flex().id(`side-${b.slug}`).h(44).flex_none().items_center().justify_center().rounded(8).cursor_pointer().hover((x) => x.bg(t.hover))
+          .on_click(() => openPanel({ slug: b.slug }, b.name));
+        try { return cell.child(face(v, b, t, 28, t.chrome, s)); } catch (e) { return cell.tooltip(`${b.name}: ${e?.message ?? e}`).child("!"); }
+      }))
+      .when(bots.length > limit, (el) => el.child(h_flex().id("side-showmore").h(28).flex_none().items_center().justify_center().cursor_pointer().text_size(11).text_color(t.dim)
+        .on_click((_e, cx) => showMore(cx)).child(`+${bots.length - limit}`))));
+  }
   const q = v.searching ? v.query.value().trim() : "";
-  const list = q ? v.results() : v.entries();
-  const filters = (shared("bots.hidePaused") ? 1 : 0) + (shared("bots.hideSleeping") ? 1 : 0);
-  const anyOpen = v.bots.some((b) => v.unfolded(b.slug));
-  const hiddenPaused = q && shared("bots.hidePaused") ? v.bots.filter((b) => b.paused && (matchOf(b.name, q) || matchOf(v.purpose[b.slug] ?? "", q))).length : 0;
+  const list = q ? v.results(s) : v.entries(s);
+  const filters = (s.get("bots.hidePaused") ? 1 : 0) + (s.get("bots.hideSleeping") ? 1 : 0);
+  const anyOpen = v.bots.some((b) => Boolean((s.get("bots.unfolded") ?? {})[b.slug]));
+  const hiddenPaused = q && s.get("bots.hidePaused") ? v.bots.filter((b) => b.paused && (matchOf(b.name, q) || matchOf(v.purpose[b.slug] ?? "", q))).length : 0;
   const rows = [];
-  list.forEach((e, i) => {
+  const dropLine = () => div().h(2).mx(8).flex_none().rounded(2).bg(t.accent);
+  let lines = 0, drawn = 0;
+  // What the search has selected is always listed.
+  const least = q ? (v.searchAt ?? 0) + 1 : 1;
+  for (let i = 0; !folded && i < list.length && (lines < limit || i < least); i++, drawn++) {
+    const e = list[i], key = e.kind === "bot" ? `side-${e.b.slug}` : `side-group-${e.g.id}`;
     // Where a dragged row would land.
-    if (v.drag?.active && v.drag.target === i) rows.push(div().h(2).mx(8).flex_none().rounded(2).bg(t.accent));
-    const ctx = { front, room, searching: Boolean(q), match: e.match ?? null, snippet: e.snippet ?? null };
-    const row = e.kind === "bot" ? botRow(v, e.b, t, ctx) : groupRow(v, e.g, t, ctx);
+    if (v.drag?.active && v.drag.target === i) rows.push(dropLine());
+    const ctx = { front, room, snap: s, searching: Boolean(q), match: e.match ?? null, snippet: e.snippet ?? null };
+    let row;
+    lines += 1;
+    if (Date.now() - started > LIMITS.ms) row = plainRow(t, key, e.name, openOf(e));
+    else {
+      try {
+        row = e.kind === "bot" ? botRow(v, e.b, t, ctx) : groupRow(v, e.g, t, ctx);
+        if (e.kind === "bot" && !q) lines += nestedCount(v, e.b, s);
+      } catch (err) { row = plainRow(t, key, e.name, openOf(e), String(err?.message ?? err)); }
+    }
     rows.push(q && i === (v.searchAt ?? 0) ? div().flex_none().rounded(8).border_1().border_color(t.accent).child(row) : row);
-  });
-  if (v.drag?.active && v.drag.target === list.length) rows.push(div().h(2).mx(8).flex_none().rounded(2).bg(t.accent));
+  }
+  if (v.drag?.active && v.drag.target === list.length && drawn === list.length) rows.push(dropLine());
+  if (!folded && drawn < list.length) rows.push(h_flex().id("side-showmore").h(28).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
+    .hover((x) => x.bg(t.hover)).on_click((_e, cx) => showMore(cx)).child(`Show ${list.length - drawn} more`));
   return root
     .child(h_flex().h(32).mt(4).pl(8).pr(8).gap(2).flex_none().items_center()
       .child(h_flex().id("side-fold").flex_1().min_w(0).h(24).px(4).gap(6).items_center().rounded(6).cursor_pointer()
         .on_click(() => setShared("bots.folded", !folded))
         .child(ic(folded ? "chevron-right" : "chevron-down", 12, t.dim))
         .child(div().flex_none().text_size(12).font_semibold().text_color(t.muted).child("Bots"))
-        .when(folded && v.bots.length > 0, (el) => el.child(preview(v, t))))
+        .when(folded && v.bots.length > 0, (el) => el.child(preview(v, t, s))))
       .when(!folded && v.bots.length > 1, (el) => el
         .child(iconButton("side-search", "search", t, (cx) => v.toggleSearch(cx)).tooltip("Search bots"))
         .child(div().relative().child(iconButton("side-sort", "sliders", t, () => v.optionsMenu()).tooltip("Sort and filter"))
           .when(filters > 0, (x) => x.child(h_flex().absolute().right(-2).top(-2).size(11).rounded(11).bg(t.accent).items_center().justify_center().text_size(8).text_color("#ffffff").child(String(filters)))))
         .child(iconButton("side-collapse", anyOpen ? "chevrons-down-up" : "chevrons-up-down", t, (cx) => { v.foldAll(!anyOpen, cx); cx.notify(); }).tooltip(anyOpen ? "Collapse all bots" : "Expand all bots")))
       .child(iconButton("side-new", "plus", t, () => v.addMenu()).tooltip("New bot or group")))
+    // What is missing before bots can run, and bots that can't be read.
+    .when(!folded, (el) => el.children(setupCard(v, t, "side")))
     // The search field slides open under the heading.
     .when(!folded, (el) => el.child(div().id("side-searchslot").flex_none().overflow_hidden().h(v.searching ? 34 : 0).transition("height", QUICK)
       .when(Boolean(v.searching), (slot) => slot.child(h_flex().id("side-searchbox").mx(8).mb(4).h(28).pl(8).pr(4).gap(4).flex_none().items_center().rounded(7).border_1().border_color(t.input)
@@ -317,7 +454,8 @@ export function renderSidebar(v, t) {
       .child(div().text_size(13).font_semibold().child("Your AI teammate"))
       .child(h_flex().gap(6).child(button("side-first", "+ New bot", t, () => newBotDialog(), true)).child(button("side-templates", "Templates", t, () => templatesDialog())))))
     .when(!folded && v.bots.length > 0, (el) => el.child(v_flex().id("bots-list").flex_1().min_h(0).overflow_y_scrollbar().px(6).gap(2)
-      .on_mouse_move((e, cx) => v.dragMove(e, cx)).on_mouse_up("left", (_e, cx) => v.dragUp(cx)).on_hover((inside, cx) => { if (!inside) v.dragCancel(cx); })
+      // Leaving the list keeps a drag: at its edge the pointer goes out and back in.
+      .on_mouse_move((e, cx) => v.dragMove(e, cx)).on_mouse_up("left", (_e, cx) => v.dragUp(cx)).on_hover((inside, cx) => v.dragHover(inside, cx))
       .when(list.length === 0, (x) => x.child(h_flex().px(8).py(6).gap(6).text_size(12).text_color(t.dim)
         .child(q ? "No matches" : "All bots are paused and hidden.")
         .when(Boolean(q), (y) => y.child(div().id("side-nomatch-clear").cursor_pointer().text_color(t.muted).on_click((_e, cx) => { v.query.set_value(""); cx.notify(); }).child("· Clear search")))))
