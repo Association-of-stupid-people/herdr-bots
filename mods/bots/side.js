@@ -245,6 +245,15 @@ function plainRow(t, id, name, open, why) {
 }
 const openOf = (e) => () => (e.kind === "bot" ? openPanel({ slug: e.b.slug }, e.b.name) : openRoom(e.g.id, e.g.name));
 
+// The pointer may cross other rows on its way from a picture into the open card, so the card it left stays a moment.
+const KEPT = 800;
+function hovered(v, slug, cx) {
+  if (v.hoverBot === slug) return;
+  v.hoverKept = { slug: v.hoverBot, until: Date.now() + KEPT };
+  v.hoverBot = slug; cx.notify();
+}
+const hasCard = (v, slug) => v.hoverBot === slug || (v.hoverKept?.slug === slug && Date.now() < v.hoverKept.until);
+
 function botRow(v, b, t, ctx) {
   const s = ctx.snap, info = s.of(b);
   const on = ctx.front?.slug === b.slug, last = info.last;
@@ -263,10 +272,10 @@ function botRow(v, b, t, ctx) {
     .on_mouse_down("left", (e) => v.dragDown(b.slug, e))
     .on_mouse_down("right", () => v.botMenu(b))
     // Only the row under the pointer gets its card built; the last one stays, as the pointer may move into it.
-    .on_hover((inside, cx) => { if (inside && v.hoverBot !== b.slug) { v.hoverBot = b.slug; cx.notify(); } })
+    .on_hover((inside, cx) => { if (inside) hovered(v, b.slug, cx); })
     .child(v.drag || renaming ? face(v, b, t, 32, on ? t.selected : t.chrome, s)
       // Resting the pointer on its picture shows the bot's card (Orca shows it for the whole row; here a press on the row stays the row's own).
-      : HoverCard.new(`hover-${b.slug}`).trigger(face(v, b, t, 32, on ? t.selected : t.chrome, s)).content(v.hoverBot === b.slug ? card(v, b, t, s) : div()).open_delay(550).close_delay(120).anchor("top_right"))
+      : HoverCard.new(`hover-${b.slug}`).trigger(face(v, b, t, 32, on ? t.selected : t.chrome, s)).content(hasCard(v, b.slug) ? div().id(`hovercard-${b.slug}`).on_hover((inside, cx) => { if (inside) hovered(v, b.slug, cx); }).child(card(v, b, t, s)) : div()).open_delay(550).close_delay(120).anchor("top_right"))
     .child(v_flex().flex_1().min_w(0)
       .child(h_flex().gap(6).items_center()
         .child(renaming

@@ -23,7 +23,7 @@ const WORKER_NAME = { requested: "Starting", starting: "Starting", running: "Wor
 const closed = (i) => i.status === "done" || i.status === "canceled";
 // Where an item belongs on Home: by its status, unless it is snoozed or stale.
 export const sectionOf = (i) => (closed(i) ? "closed" : i.snoozed ? "snoozed" : i.stale ? "stale" : i.status);
-const PAGE = { open: 5, closed: 50 };
+const PAGE = { open: 5, needs: 20, closed: 50 };
 const hhmm = (ms) => { const d = new Date(ms), h = d.getHours(); return `${h % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; };
 /** "Looked 4:12 PM" today, "yesterday 4:12 PM", else "Oct 29". */
 const dayTime = (ms) => {
@@ -139,8 +139,8 @@ function homeTab(v, b, t) {
           .child(`${x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? "An automation run" : b.name} ${v.asks[x.address] === "trust" ? "asks to trust its folder" : "asks for permission"} (see the chat)`)));
       tall += 33;
     }
-    // Needs you lists every item; the others five at a time, Closed fifty.
-    const page = key === "needs_you" ? list.length : (v.more?.[key] ?? (key === "closed" ? PAGE.closed : PAGE.open));
+    // Needs you twenty at a time, Closed fifty, the others five.
+    const page = v.more?.[key] ?? (key === "needs_you" ? PAGE.needs : key === "closed" ? PAGE.closed : PAGE.open);
     for (const i of list.slice(0, page)) { inner.push(itemRow(i)); tall += 33; }
     if (list.length > page) {
       inner.push(h_flex().id(`more-${key}`).h(26).pl(30).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover))

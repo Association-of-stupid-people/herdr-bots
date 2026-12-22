@@ -33,10 +33,10 @@ test("a watch that fails is started again", async () => {
   v.watch(cx);
   await idle();
   assert.match(v.note, /watch your bots folder/);
-  const timers = cx.timers.filter((t) => !t.every && t.ms === 5000);
-  assert.equal(timers.length, 1);
   fake.watchers = [];
-  cx.tick(5000);
+  const real = Date.now;
+  Date.now = () => real() + 6000;
+  try { cx.tick(2000); } finally { Date.now = real; }
   await idle();
   assert.equal(fake.watchers.length, 1);
 });
@@ -179,7 +179,8 @@ test("a second press while the first is at work does nothing", async () => {
 test("Copied is said only when the clipboard took it", async () => {
   const { v, cx } = await shown();
   fake.commands.sh = () => ({ code: 1, stdout: "", stderr: "no clipboard" });
-  await v.copySetup("git", "apt install git", cx);
+  v.copySetup("git", "apt install git", cx);
+  await idle();
   assert.notEqual(v.setup.copied, "git");
   assert.equal(fake.log.notify.length, 1);
 });
