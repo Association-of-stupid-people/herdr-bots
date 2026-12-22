@@ -14,7 +14,7 @@
 
 import { exec } from "./win.js";
 import { home, readTextFile, writeTextFile } from "herdr";
-import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, claudeTranscript, driverOf, readJsonDir } from "./store.js";
+import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir } from "./store.js";
 import { uuid } from "./bot.js";
 
 export const groupsRoot = () => `${home()}/.herdr/bot-groups`;
@@ -26,14 +26,16 @@ const busy = (s) => s === "working" || s === "starting" || s === "blocked";
 /** How many times bots may hand a post on to each other before the room waits for the owner. */
 const HANDOFFS = 6;
 
+let lastGroups = [];
 /** Every group, newest first. */
 export async function listGroups() {
   const r = await exec("sh", ["-c", 'for d in "$1"/*/; do [ -f "${d}group.json" ] && { printf "\\n@@GROUP\\n"; cat "${d}group.json"; }; done; true', "sh", groupsRoot()]);
+  if (r.code !== 0) return lastGroups; // couldn't look: as before
   const out = [];
   for (const chunk of r.stdout.split("\n@@GROUP\n").slice(1)) {
     try { const g = JSON.parse(chunk); if (g?.id && Array.isArray(g.members)) out.push({ reply: { kind: "mentions" }, seq: 0, stopped: {}, ...g }); } catch {}
   }
-  return out.sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+  return (lastGroups = out.sort((a, b) => (b.created ?? 0) - (a.created ?? 0)));
 }
 export async function saveGroup(g) {
   await exec("mkdir", ["-p", dirOf(g)]);
@@ -184,10 +186,21 @@ async function deliver(g, b, post, all, by) {
 
 async function addTurns(g, list) {
   for (let i = 0; i < 4; i++) {
-    const raw = await readTextFile(turnsPath(g));
-    let now = [];
-    try { now = JSON.parse(raw ?? "[]"); } catch {}
-    try { await writeTextFile(turnsPath(g), JSON.stringify([...now, ...list]), raw); return; } catch {}
+    try {
+      const raw = await readTextFile(turnsPath(g));
+      let now = [];
+      try { now = JSON.parse(raw ?? "[]"); } catch {}
+      await writeTextFile(turnsPath(g), JSON.stringify([...now, ...list]), raw); return true;
+    } catch {}
+  }
+  return false;
+}
+// Records the turns just started; a reply that can't be followed is said so in the room.
+async function follow(g, started, bots) {
+  if (await addTurns(g, started)) return;
+  for (const t of started) {
+    const b = bots.find((x) => x.slug === t.bot);
+    await append(g, { author: { bot: t.bot, name: b?.name ?? t.bot }, text: "Asked, but its reply won't show here: open its chat to read it", root: t.root, line: true });
   }
 }
 
@@ -209,7 +222,7 @@ export async function post(g, text, bots) {
     try { await deliver(g, b, message, all); started.push({ bot: slug, root: message.seq, at: Date.now() }); }
     catch (e) { await append(g, { author: { bot: slug, name: b.name }, text: `Not started: ${e?.message ?? e}`, root: message.seq, line: true }); }
   }));
-  if (started.length) await addTurns(g, started);
+  if (started.length) await follow(g, started, bots);
   return { post: message, bots: started.map((s) => s.bot) };
 }
 
@@ -236,32 +249,42 @@ export async function tick(g, bots) {
   try { await writeTextFile(turnsPath(g), JSON.stringify(left), raw); } catch { return false; }
   const members = g.members.map((s) => bots.find((b) => b.slug === s)).filter(Boolean);
   for (const { t, b } of over) {
-    const session = roomsOf(b).find((r) => r.id === chat)?.session;
-    const items = session && driverOf(b) === "claude" ? await claudeTranscript(session, 120) : [];
-    let from = -1;
-    for (let i = items.length - 1; i >= 0; i--) if (items[i].kind === "note" && items[i].text === "Asked in a group") { from = i; break; }
-    const said = [...items.slice(from + 1)].reverse().find((i) => i.kind === "text");
-    const stoppedAt = (g.stopped ?? {})[t.bot] ?? 0;
-    if (!said) { await append(g, { author: { bot: b.slug, name: b.name }, text: stoppedAt >= t.root ? "Stopped" : "Ended its turn without a reply", root: t.root, line: true }); continue; }
-    const reply = await append(g, { author: { bot: b.slug, name: b.name }, text: said.text.slice(-CONTEXT.reply), root: t.root, took: Date.now() - t.at });
-    // Hand-offs: each member its reply mentions, unless the room was stopped at or after this post.
-    const all = await messages(g, CONTEXT.messages + 5);
-    const rootPost = all.find((m) => m.seq === t.root && m.author === "owner") ?? reply;
-    const asked = mentionsOf(said.text, members.filter((m) => m.slug !== b.slug)).bots;
-    const next = [];
-    // Bots that keep mentioning each other would go on for ever: after a few hand-offs under one post the room waits for the owner.
-    const handed = all.filter((m) => m.root === t.root && m.line && / asked /.test(m.text)).length;
-    if (asked.length && handed >= HANDOFFS) { if (handed === HANDOFFS) await append(g, { author: { bot: b.slug, name: b.name }, text: `Paused after ${HANDOFFS} hand-offs. Reply to continue.`, root: t.root, line: true }); continue; }
-    for (const slug of mentionsOf(said.text, members).everyone ? [] : asked) {
-      const target = members.find((m) => m.slug === slug);
-      const fresh = await readGroup(g);
-      if (!target || target.paused || ((fresh.stopped ?? {})[slug] ?? 0) >= t.root || ((fresh.stopped ?? {})[b.slug] ?? 0) >= t.root) continue;
-      await append(g, { author: { bot: b.slug, name: b.name }, text: `${b.name} asked ${target.name}`, root: t.root, line: true });
-      try { await deliver(g, target, rootPost, await messages(g, CONTEXT.messages + 5), b); next.push({ bot: slug, root: t.root, at: Date.now(), by: b.slug }); } catch {}
-    }
-    if (next.length) await addTurns(g, next);
+    // Its turn is off the list: whatever goes wrong now is said in the room, or nobody would know.
+    try { await settleTurn(g, bots, members, t, b); }
+    catch (e) { await append(g, { author: { bot: b.slug, name: b.name }, text: `Couldn't read its reply: ${e?.message ?? e}`, root: t.root, line: true }); }
   }
   return true;
+}
+
+// One member's turn has ended.
+async function settleTurn(g, bots, members, t, b) {
+  const chat = roomChat(g), line = (text) => append(g, { author: { bot: b.slug, name: b.name }, text, root: t.root, line: true });
+  if (driverOf(b) === "screen") { await line(`${agentName(agentOf(b))} replies can't be read into a group: see its chat`); return; }
+  const items = roomsOf(b).some((r) => r.id === chat) ? await transcript(b, chat) : [];
+  let from = -1;
+  // The note for this turn, not an earlier one's.
+  for (let i = items.length - 1; i >= 0; i--) if (items[i].kind === "note" && items[i].text === "Asked in a group" && (!items[i].at || items[i].at >= t.at - 60000)) { from = i; break; }
+  const said = from < 0 ? null : [...items.slice(from + 1)].reverse().find((i) => i.kind === "text");
+  const stoppedAt = (g.stopped ?? {})[t.bot] ?? 0;
+  if (!said) { await line(stoppedAt >= t.root ? "Stopped" : from < 0 && !statusOf(b, chat) ? "Didn't start. Send it again, or open its chat to see why" : "Ended its turn without a reply"); return; }
+  const reply = await append(g, { author: { bot: b.slug, name: b.name }, text: said.text.slice(-CONTEXT.reply), root: t.root, took: Date.now() - t.at });
+  // Hand-offs: each member its reply mentions, unless the room was stopped at or after this post.
+  const all = await messages(g, CONTEXT.messages + 5);
+  const rootPost = all.find((m) => m.seq === t.root && m.author === "owner") ?? reply;
+  const asked = mentionsOf(said.text, members.filter((m) => m.slug !== b.slug)).bots;
+  const next = [];
+  // Bots that keep mentioning each other would go on for ever: after a few hand-offs under one post the room waits for the owner.
+  const handed = all.filter((m) => m.root === t.root && m.line && / asked /.test(m.text)).length;
+  if (asked.length && handed >= HANDOFFS) { if (handed === HANDOFFS) await line(`Paused after ${HANDOFFS} hand-offs. Reply to continue.`); return; }
+  for (const slug of mentionsOf(said.text, members).everyone ? [] : asked) {
+    const target = members.find((m) => m.slug === slug);
+    const fresh = await readGroup(g);
+    if (!target || target.paused || ((fresh.stopped ?? {})[slug] ?? 0) >= t.root || ((fresh.stopped ?? {})[b.slug] ?? 0) >= t.root) continue;
+    await line(`${b.name} asked ${target.name}`);
+    try { await deliver(g, target, rootPost, await messages(g, CONTEXT.messages + 5), b); next.push({ bot: slug, root: t.root, at: Date.now(), by: b.slug }); }
+    catch (e) { await append(g, { author: { bot: slug, name: target.name }, text: `Not started: ${e?.message ?? e}`, root: t.root, line: true }); }
+  }
+  if (next.length) await follow(g, next, bots);
 }
 async function readGroup(g) { try { return JSON.parse((await readTextFile(`${dirOf(g)}/group.json`)) ?? "{}"); } catch { return g; } }
 
@@ -272,7 +295,9 @@ async function readGroup(g) { try { return JSON.parse((await readTextFile(`${dir
 export async function stop(g, bots, only) {
   const who = (only ? [only] : g.members).map((s) => bots.find((b) => b.slug === s)).filter(Boolean);
   await patchGroup(g, (d) => { d.stopped = { ...(d.stopped ?? {}) }; for (const b of who) d.stopped[b.slug] = d.seq ?? 0; });
-  for (const b of who) { try { await interrupt(b, roomChat(g)); } catch {} }
+  let failed = null; // every member is tried, then the trouble is told
+  for (const b of who) { try { await interrupt(b, roomChat(g)); } catch (e) { failed = new Error(`${b.name}: ${e?.message ?? e}`); } }
+  if (failed) throw failed;
 }
 
 export { readJsonDir };

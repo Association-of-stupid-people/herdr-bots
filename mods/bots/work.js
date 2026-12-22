@@ -13,16 +13,22 @@
 // The prompts and limits follow Orca's (stablyai/orca, MIT): worker-dispatch-preamble.ts,
 // bot-look-around-*.ts, bot-memory-tidy-up*.ts, bot-memory-journal.ts.
 
-import { exec } from "./win.js";
+import { exec, isAbsolute, powershell, IS_WINDOWS } from "./win.js";
+import { need } from "./env.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf,
-  isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, HOME, STATUS_NAMES } from "./store.js";
+  isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, recover, update, HOME, STATUS_NAMES } from "./store.js";
 import { uuid, identity, MEMORY_CAP } from "./bot.js";
 import { mail } from "./mail.js";
 import { parseFacts, keyOf, change, apply, record, log, looksSecret, countFacts } from "./memory.js";
 
 const base = (p) => String(p ?? "").replace(/\/+$/, "").split("/").pop();
-const expand = (p) => (String(p).startsWith("~") ? home() + String(p).slice(1) : String(p));
+// ~, %USERPROFILE% and $HOME are the owner's home; Windows paths are written with "/" from here on.
+const expand = (p) => {
+  const s = String(p).replace(/^(~(?=$|[\\/])|%USERPROFILE%|\$HOME(?=$|[\\/]))/i, () => home());
+  return IS_WINDOWS ? s.replace(/\\/g, "/") : s;
+};
+const quoted = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 const fence = (text) => `\`\`\`\n${String(text).replace(/```/g, "'''")}\n\`\`\``;
 const fold = (s) => String(s).toLowerCase().replace(/\s+/g, " ").trim();
 
@@ -66,6 +72,7 @@ export async function listWorkers(b) {
     session: data.session ? String(data.session) : "", message: data.message ? String(data.message) : "",
     reported: data.reported ?? null, error: data.error ? String(data.error) : "", report: data.report ? String(data.report) : "",
     pr: data.pr && typeof data.pr === "object" ? data.pr : null, started: Number(data.started) || 0,
+    starting: Number(data.starting) || 0, launched: Number(data.launched) || 0,
   })).sort((x, y) => y.n - x.n);
 }
 /** True while a worker's agent runs or waits on the bot. */
@@ -123,13 +130,18 @@ async function driftOf(repo, folder) {
   return `Your worktree HEAD is ${n} ${n === 1 ? "commit" : "commits"} behind ${head}. The ${Math.min(n, 5)} most recent subjects on ${head} NOT in your worktree:\n${subjects}\nIf any look relevant to your task, either pull them in (\`git pull --rebase . ${head}\` or equivalent) or escalate to the coordinator before starting.`;
 }
 
+const SLOW = { timeout: 10 * 60000 }; // a big repository takes a while to check out
+
 // Starts a worker: a new worktree of its project (Herdr's own place for them), and the bot's agent in it.
-async function launchWorker(b, w, projects) {
+// `keep(fields)` records where it runs before it starts, so a start cut short can be picked up.
+async function launchWorker(b, w, projects, keep) {
   if (driverOf(b) !== "claude") throw new Error("Workers need a bot that runs on Claude Code.");
   const want = w.project.trim();
   const named = projects.find((p) => p.name.toLowerCase() === want.toLowerCase());
-  const project = named ? named.path : want.startsWith("/") || want.startsWith("~") ? expand(want) : "";
+  const written = expand(named ? named.path : want);
+  const project = named || isAbsolute(written) ? written : "";
   if (!project) throw new Error(`There is no project "${want}". Use a name from projects.md, or a folder's full path.`);
+  await need("claude");
   if ((await exec("test", ["-d", project])).code !== 0) throw new Error(`There is no folder ${project}.`);
   let folder = project, branch = "", drift = "";
   const top = await exec("git", ["-C", project, "rev-parse", "--show-toplevel"]);
@@ -139,14 +151,16 @@ async function launchWorker(b, w, projects) {
     folder = `${await worktreesDir()}/${base(repo)}/${b.slug}-${w.n}`;
     if ((await exec("test", ["-d", folder])).code !== 0) {
       await exec("mkdir", ["-p", folder.replace(/\/[^/]+$/, "")]);
-      let r = await exec("git", ["-C", repo, "worktree", "add", "-b", branch, folder]);
-      if (r.code !== 0) r = await exec("git", ["-C", repo, "worktree", "add", folder, branch]); // the branch is there already
+      let r = await exec("git", ["-C", repo, "worktree", "add", "-b", branch, folder], SLOW);
+      if (r.code !== 0) r = await exec("git", ["-C", repo, "worktree", "add", folder, branch], SLOW); // the branch is there already
       if (r.code !== 0) throw new Error(`Couldn't make a worktree: ${(r.stderr || r.stdout).trim().split("\n").pop()}`);
     } else { try { drift = await driftOf(repo, folder); } catch {} }
   }
   const session = uuid();
-  await start([`bot=${b.slug}`, `worker=${w.n}`], folder, ["claude", ...claudeFlags(b), "--session-id", session, "--", workerBrief(b, w, branch, drift)]);
-  return { folder, branch, session, started: Date.now() };
+  const made = { folder, branch, session, started: Date.now() };
+  await keep(made);
+  await start([`bot=${b.slug}`, `worker=${w.n}`], folder, [await resolve("claude"), ...claudeFlags(b), "--session-id", session, "--", workerBrief(b, w, branch, drift)]);
+  return made;
 }
 
 // A worker started for an item moves it to In progress; what it reports names the item it was for.
@@ -171,7 +185,7 @@ async function hintFor(b, w, kind) {
 // The pull request of a worker's branch, as one line: "PR #12: CI green, approved". Needs `gh`; null without one.
 async function prOf(folder, branch) {
   const gh = await resolve("gh");
-  if (!gh.startsWith("/")) return null;
+  if (!isAbsolute(gh)) return null;
   const r = await exec(gh, ["pr", "view", branch, "--json", "number,state,isDraft,url,reviewDecision,statusCheckRollup"], { cwd: folder, timeout: 20000 });
   if (r.code !== 0) return null;
   const d = JSON.parse(r.stdout);
@@ -184,62 +198,97 @@ async function prOf(folder, branch) {
   return { number: d.number, url: d.url, state: d.isDraft ? "draft" : state, line: state === "open" ? `PR #${d.number}: ${ci}, ${review}` : `PR #${d.number} ${state}` };
 }
 
+/** How long a worker may stay "starting" (longer than making its worktree may take). */
+const STARTING_LIMIT = 15 * 60000;
+
 /**
  * Moves the bot's workers along: starts the ones it asked for, passes its messages on,
  * stops the ones it ended, and tells it what each one reported. `projects`: [{ name, path }].
  */
 export async function tickWorkers(b, projects) {
+  let failed = null; // one worker's trouble doesn't hold the others up
   for (const w of await listWorkers(b)) {
-    const path = `${b.home}/workers/${w.file}`;
-    if (w.status === "requested") {
-      if (b.paused) continue; // a paused bot starts nothing
-      if (!(await patch(path, w.raw, (d) => { d.status = "starting"; }))) continue; // another copy has it
-      try {
-        const made = await launchWorker(b, w, projects);
-        await patchNow(path, (d) => Object.assign(d, { status: "running" }, made));
-        try { await linkStarted(b, w); } catch {}
-      } catch (e) {
-        const why = String(e?.message ?? e);
-        await patchNow(path, (d) => Object.assign(d, { status: "failed", error: why }));
-        await mail(b, `[Herdr worker #${w.n} failed] It couldn't be started. ${why}`);
-      }
-      continue;
-    }
-    const t = workerTerm(b, w.n);
-    if (w.status === "stop") {
-      if (t) await exec("hc", ["kill", t.address]);
-      await patch(path, w.raw, (d) => { d.status = "stopped"; });
-      continue;
-    }
-    // A follow-up from the bot: typed into the worker, or the worker is started again with it.
-    if (w.message && w.session && w.folder) {
-      const settled = t && ["idle", "done"].includes(statusAt(t));
-      if (t && !settled) continue; // it is working: the message waits its turn
-      if (!(await patch(path, w.raw, (d) => { d.message = null; d.status = "running"; }))) continue;
-      if (t) await exec("hc", ["send", "--", t.address, w.message]);
-      else await start([`bot=${b.slug}`, `worker=${w.n}`], w.folder, ["claude", ...claudeFlags(b), "--resume", w.session, "--", w.message]);
-      continue;
-    }
-    // The pull request on its branch, looked up now and then while it is open.
-    if (w.branch && w.folder && ["running", "asked", "finished"].includes(w.status) && w.pr?.state !== "merged" && w.pr?.state !== "closed"
-      && Date.now() - (w.pr?.at ?? 0) > 5 * 60000) {
-      try { const pr = await prOf(w.folder, w.branch); await patchNow(path, (d) => { d.pr = { ...(pr ?? {}), at: Date.now() }; }); } catch {}
-    }
-    if (w.status !== "running") continue;
-    if (!t) {
-      // Its agent is gone without a report (it was closed, or it never got past its first question).
-      if (await patch(path, w.raw, (d) => { d.status = "ended"; }))
-        await mail(b, `[Herdr worker #${w.n} stopped] Its agent ended without a final message. Its work so far is in ${w.folder}.${await hintFor(b, w, "stopped")}`);
-      continue;
-    }
-    if (!["idle", "done"].includes(statusAt(t))) continue;
-    const said = [...(await claudeTranscript(w.session, 60))].reverse().find((i) => i.kind === "text");
-    if (!said || said.id === w.reported) continue;
-    const kind = /^\s*(QUESTION|BLOCKED):/i.test(said.text) ? "asks" : /^\s*FAILED:/i.test(said.text) ? "failed" : "finished";
-    const status = kind === "asks" ? "asked" : kind;
-    if (await patch(path, w.raw, (d) => Object.assign(d, { reported: said.id, status, report: said.text.slice(0, 4000) })))
-      await mail(b, `[Herdr worker #${w.n} ${kind}] ${said.text}${await hintFor(b, w, kind)}`);
+    try { await tickWorker(b, w, projects); } catch (e) { failed = e; }
   }
+  if (failed) throw failed;
+}
+
+async function tickWorker(b, w, projects) {
+  const path = `${b.home}/workers/${w.file}`;
+  if (w.status === "requested") {
+    if (b.paused) return; // a paused bot starts nothing
+    if (!(await patch(path, w.raw, (d) => { d.status = "starting"; d.starting = Date.now(); }))) return; // another copy has it
+    try {
+      const made = await launchWorker(b, w, projects, (fields) => patchNow(path, (d) => Object.assign(d, fields)));
+      await patchNow(path, (d) => Object.assign(d, { status: "running", error: null }, made));
+      try { await linkStarted(b, w); } catch {}
+    } catch (e) {
+      const why = String(e?.message ?? e);
+      await patchNow(path, (d) => Object.assign(d, { status: "failed", error: why }));
+      await mail(b, `[Herdr worker #${w.n} failed] It couldn't be started. ${why}`);
+    }
+    return;
+  }
+  const t = workerTerm(b, w.n);
+  if (w.status === "starting") {
+    // Left so when the app closed while it was starting.
+    if (!w.starting) await patch(path, w.raw, (d) => { d.starting = Date.now(); });
+    else if (t && Date.now() - w.starting > 2 * 60000) await patch(path, w.raw, (d) => { d.status = "running"; });
+    else if (!t && Date.now() - w.starting > STARTING_LIMIT) {
+      const why = 'Herdr closed while starting it. Set "status" to "requested" to try again.';
+      if (await patch(path, w.raw, (d) => Object.assign(d, { status: "failed", error: why }))) await mail(b, `[Herdr worker #${w.n} failed] ${why}`);
+    }
+    return;
+  }
+  if (w.status === "stop") {
+    if (t) {
+      const r = await exec("hc", ["kill", t.address]);
+      // Still there: it isn't called stopped, and is tried again.
+      if (r.code !== 0 && workerTerm(b, w.n)) { await patch(path, w.raw, (d) => { d.error = `Couldn't stop it: ${(r.stderr || r.stdout).trim() || "hc kill failed"}`; }); return; }
+    }
+    await patch(path, w.raw, (d) => { d.status = "stopped"; });
+    return;
+  }
+  // A follow-up from the bot: typed into the worker, or the worker is started again with it.
+  if (w.message && w.session && w.folder) {
+    const settled = t && ["idle", "done"].includes(statusAt(t));
+    if (t && !settled) return; // it is working: the message waits its turn
+    if (!(await patch(path, w.raw, (d) => { d.message = null; d.status = "running"; d.launched = Date.now(); }))) return;
+    try {
+      if (t) {
+        const r = await exec("hc", ["send", "--", t.address, w.message]);
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc send failed");
+      } else {
+        await need("claude");
+        await start([`bot=${b.slug}`, `worker=${w.n}`], w.folder, [await resolve("claude"), ...claudeFlags(b), "--resume", w.session, "--", w.message]);
+      }
+      if (w.error) await patchNow(path, (d) => { d.error = null; });
+    } catch (e) {
+      // It waits in the file and is tried again; the card says why.
+      await patchNow(path, (d) => Object.assign(d, { message: d.message ?? w.message, status: w.status, launched: 0, error: `Your message wasn't passed on: ${e?.message ?? e}` }));
+    }
+    return;
+  }
+  // The pull request on its branch, looked up now and then while it is open.
+  if (w.branch && w.folder && ["running", "asked", "finished"].includes(w.status) && w.pr?.state !== "merged" && w.pr?.state !== "closed"
+    && Date.now() - (w.pr?.at ?? 0) > 5 * 60000) {
+    try { const pr = await prOf(w.folder, w.branch); await patchNow(path, (d) => { d.pr = { ...(pr ?? {}), at: Date.now() }; }); } catch {}
+  }
+  if (w.status !== "running") return;
+  if (!t) {
+    if (Date.now() - Math.max(w.started, w.launched) < 20000) return; // its terminal is still coming up
+    // Its agent is gone without a report (it was closed, or it never got past its first question).
+    if (await patch(path, w.raw, (d) => { d.status = "ended"; }))
+      await mail(b, `[Herdr worker #${w.n} stopped] Its agent ended without a final message. Its work so far is in ${w.folder}.${await hintFor(b, w, "stopped")}`);
+    return;
+  }
+  if (!["idle", "done"].includes(statusAt(t))) return;
+  const said = [...(await claudeTranscript(w.session, 60))].reverse().find((i) => i.kind === "text");
+  if (!said || said.id === w.reported) return;
+  const kind = /^\s*(QUESTION|BLOCKED):/i.test(said.text) ? "asks" : /^\s*FAILED:/i.test(said.text) ? "failed" : "finished";
+  const status = kind === "asks" ? "asked" : kind;
+  if (await patch(path, w.raw, (d) => Object.assign(d, { reported: said.id, status, report: said.text.slice(0, 4000) })))
+    await mail(b, `[Herdr worker #${w.n} ${kind}] ${said.text}${await hintFor(b, w, kind)}`);
 }
 
 // ---- one-off runs of the bot's agent, outside its chats ----
@@ -260,11 +309,13 @@ async function runOnce(b, prompt, opts = {}) {
   const args = ["-p", prompt, "--append-system-prompt", identity(b.name), ...(b.model ? ["--model", b.model] : []), ...(b.effort ? ["--effort", b.effort] : [])];
   if (opts.bare) args.push("--strict-mcp-config", "--settings", JSON.stringify({ disableAllHooks: true }), "--disallowedTools", "Bash", "Read", "Glob", "Grep", ...NO_WRITES);
   else args.push("--allowedTools", ...opts.allow, "--disallowedTools", ...NO_WRITES, ...(opts.settings ? ["--settings", JSON.stringify(opts.settings)] : []));
+  await need("claude");
   const claude = await resolve("claude");
   const awake = (await exec("sh", ["-c", "command -v caffeinate"])).stdout.trim();
   const r = await exec(awake || claude, [...(awake ? ["-i", claude] : []), ...args], { cwd: opts.cwd, timeout: RUN_LIMIT });
   const limit = limitOf(r.stdout.trim().split("\n").pop() ?? "") ?? limitOf((r.stderr ?? "").trim().split("\n").pop() ?? "");
   if (limit) throw new LimitStop(limit);
+  if (r.code === 124) throw new Error("It took too long and was stopped.");
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().split("\n").pop() || "The run failed.");
   return r.stdout;
 }
@@ -352,6 +403,13 @@ export async function lookDue(b) {
   return !(state.started && Date.now() - state.started < 3600000);
 }
 
+// The hook that guards a look. Claude Code lets a tool run when its hook fails any other way than
+// with 2, so a guard that can't start refuses too. On Windows sh need not be on PATH.
+async function guardCommand() {
+  const sh = IS_WINDOWS ? quoted(await resolve("sh")) : "sh";
+  return `${sh} ${quoted(`${appHome()}/mods/bots/look-hook.sh`)} || exit 2`;
+}
+
 /**
  * A read-only run of the bot that renews its Suggestions: what it suggests again stays (same id
  * and age), what it no longer suggests is replaced, what is new is added (up to five).
@@ -365,7 +423,7 @@ export async function lookAround(b) {
   await saveSuggestions(b, state);
   const recent = (which, days) => state.list.filter((s) => s.state === which && s.at > Date.now() - days * 86400000).map((s) => `- ${s.title}`);
   const section = (heading, list) => (list.length ? ["", heading, ...list] : []);
-  const git = (await resolve("git")).startsWith("/"), gh = (await resolve("gh")).startsWith("/");
+  const git = isAbsolute(await resolve("git")), gh = isAbsolute(await resolve("gh"));
   const commands = [gh ? "`gh pr view|list|checks|diff`, `gh issue|run view|list`" : "", git ? "`git log|show|diff|status|rev-parse|ls-files`" : ""].filter(Boolean).join(", ");
   const prompt = [
     `Look around: find what is waiting on your owner and suggest up to ${SUGGEST.perRun} next steps for their Suggestions list.`,
@@ -388,7 +446,7 @@ export async function lookAround(b) {
   ].join("\n");
   const allow = ["Read", "Glob", "Grep", ...(gh ? ["Bash(gh pr view:*)", "Bash(gh pr list:*)", "Bash(gh pr checks:*)", "Bash(gh pr diff:*)", "Bash(gh issue view:*)", "Bash(gh issue list:*)", "Bash(gh run view:*)", "Bash(gh run list:*)"] : []),
     ...(git ? ["Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git branch:*)", "Bash(git rev-parse:*)", "Bash(git ls-files:*)"] : [])];
-  const guardHook = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `sh '${appHome()}/mods/bots/look-hook.sh'` }] }] } };
+  const guardHook = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: await guardCommand() }] }] } };
   let found;
   try { found = jsonArray(await runOnce(b, prompt, { allow, settings: guardHook, cwd: b.home })); }
   catch (e) {
@@ -660,7 +718,7 @@ export async function journal(b, items) {
 
 /** The bots a bot proposed and its owner has not yet created or declined: [{ id, name, purpose, watches, does, reports, at }]. */
 export async function offers(b) { try { return JSON.parse((await readTextFile(`${stateDir(b)}/offers.json`)) ?? "[]"); } catch { return []; } }
-export async function dropOffer(b, id) { await put(`${stateDir(b)}/offers.json`, JSON.stringify((await offers(b)).filter((o) => o.id !== id))); }
+export async function dropOffer(b, id) { await update(`${stateDir(b)}/offers.json`, (now) => now.filter((o) => o.id !== id)); }
 
 /**
  * Acts on what the bot left in `requests/`: a proposed bot becomes a card for its owner, a Look
@@ -669,6 +727,9 @@ export async function dropOffer(b, id) { await put(`${stateDir(b)}/offers.json`,
  */
 export async function processRequests(b) {
   const dir = `${b.home}/requests`, did = [];
+  await recover(dir, "doing");
+  // A new Home Chat asked for long ago must not end today's conversation.
+  await exec("rm", ["-f", `${dir}/.doing-new-chat.json`]);
   for (const { file, data } of await readJsonDir(dir)) {
     if (file === "new-chat.json") {
       const st = statusOf(b, HOME);
@@ -682,7 +743,7 @@ export async function processRequests(b) {
         const offer = { id: uuid().slice(0, 8), name: String(data.name).trim().slice(0, 60), purpose: String(data.purpose ?? "").trim().slice(0, 200),
           watches: String(data.watches ?? "").trim().slice(0, 300), does: String(data.does ?? "").trim().slice(0, 300), reports: String(data.reports ?? "").trim().slice(0, 300), at: Date.now() };
         await exec("mkdir", ["-p", stateDir(b)]);
-        await put(`${stateDir(b)}/offers.json`, JSON.stringify([...(await offers(b)), offer].slice(-5)));
+        await update(`${stateDir(b)}/offers.json`, (now) => [...now, offer].slice(-5));
         did.push({ kind: "offer", offer });
       } else if (file === "look-around.json") {
         const look = { ...(b.look ?? {}) };
@@ -709,12 +770,23 @@ export async function exportBot(b, purpose = "") {
   const out = `${home()}/Downloads/${b.slug}-bot.zip`, tmp = `${stateDir(b)}/package`;
   const schedules = (await readJsonDir(`${b.home}/automations`)).map(({ data }) => data).filter((a) => a.cron).map((a) => ({ name: a.name, cron: a.cron, prompt: a.prompt, runs_in: a.runs_in, react: a.react }));
   const manifest = { package: "herdr-bot", version: 1, name: b.name, purpose, agent: b.agent ?? "claude", avatar: b.avatar ?? null, color: b.color ?? null, outfit: b.outfit ?? null, exported: isoNow(), schedules };
-  const r = await exec("sh", ["-c", `set -e; rm -rf "$2"; mkdir -p "$2/memory"; cd "$1"
+  // Git for Windows has no zip: there the folder is left for PowerShell.
+  const r = await exec("sh", ["-c", `set -e; rm -rf "$2"; mkdir -p "$2/memory" "$(dirname "$4")"; cd "$1"
 cp SOUL.md "$2/" 2>/dev/null || true; [ -f avatar.png ] && cp avatar.png "$2/"
 [ -d .claude/skills ] && { mkdir -p "$2/skills"; cp -R .claude/skills/. "$2/skills/"; }
 for f in memory/*.md; do [ -f "$f" ] && [ "$f" != "memory/archive.md" ] && cp "$f" "$2/memory/"; done
-printf '%s' "$3" > "$2/manifest.json"; rm -f "$4"; cd "$2"; zip -qr "$4" .; cd /; rm -rf "$2"`, "sh", b.home, tmp, JSON.stringify(manifest, null, 2), out]);
+printf '%s' "$3" > "$2/manifest.json"; rm -f "$4"; cd "$2"
+if command -v zip >/dev/null 2>&1; then zip -qr "$4" .
+elif [ "$5" = windows ]; then echo NOZIP; exit 0
+elif command -v python3 >/dev/null 2>&1; then python3 -I -m zipfile -c "$4" *
+else echo "Install zip to export a bot." >&2; exit 1; fi
+cd /; rm -rf "$2"`, "sh", b.home, tmp, JSON.stringify(manifest, null, 2), out, IS_WINDOWS ? "windows" : ""], { timeout: 5 * 60000 });
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't write the zip.");
+  if (r.stdout.includes("NOZIP")) {
+    const z = await powershell("zip", "Compress-Archive -Path (Join-Path $args[0] '*') -DestinationPath $args[1] -Force", [tmp, out], { timeout: 5 * 60000 });
+    if (z.code !== 0) throw new Error(z.stderr.trim() || "Couldn't write the zip.");
+    await exec("rm", ["-rf", tmp]);
+  }
   return out;
 }
 

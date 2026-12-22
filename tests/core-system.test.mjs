@@ -1,0 +1,156 @@
+// Running and finding programs, and what a machine is missing.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fake, reset, mod, makeBot } from "./support/harness.mjs";
+
+const tool = (name, script) => { const p = join(fake.bin, name); writeFileSync(p, `#!/bin/sh\n${script}\n`); chmodSync(p, 0o755); return p; };
+// stat as BSD (macOS) has it: no -c, and -f takes a format.
+const bsdStat = () => tool("stat", '[ "$1" = -f ] || { echo "stat: illegal option" >&2; exit 1; }\nif [ "$2" = %m ]; then /usr/bin/stat -c %Y "$3"; else /usr/bin/stat -c %s "$3"; fi');
+
+async function item(slug = "scout") {
+  const dir = await makeBot(slug);
+  await writeFile(join(dir, "items", "1.json"), JSON.stringify({ n: 1, title: "First", status: "working" }));
+  return dir;
+}
+
+for (const [name, setup] of [["GNU stat", () => {}], ["BSD stat", bsdStat]]) {
+  test(`JSON folders are read with ${name}`, async () => {
+    reset(); setup();
+    const S = await mod("bots/store.js");
+    const found = await S.readJsonDir(join(await item(), "items"));
+    assert.equal(found.length, 1);
+    assert.equal(found[0].data.title, "First");
+    assert.ok(Math.abs(found[0].mtime - Date.now()) < 60000, `mtime ${found[0].mtime}`);
+  });
+}
+
+for (const missing of ["reject", "127"]) {
+  for (const timedOut of ["reject", "resolve"]) {
+    test(`exec always settles (missing: ${missing}, timed out: ${timedOut})`, async () => {
+      reset({ missing, timedOut });
+      const { exec } = await mod("bots/win.js");
+      const gone = await exec("no-such-program", []);
+      assert.equal(gone.code, 127);
+      assert.equal(typeof gone.stderr, "string");
+      assert.equal((await exec("sleep", ["5"], { timeout: 100 })).code, 124);
+    });
+  }
+}
+
+test("every call has a time limit, and one the runtime never ends is given up on", async () => {
+  reset();
+  const { exec, sweep } = await mod("bots/win.js");
+  await exec("true", []);
+  assert.equal(fake.log.exec.at(-1).options.timeout, 30000);
+  fake.commands.stuck = () => new Promise(() => {});
+  const stuck = exec("stuck", [], { timeout: 10 });
+  sweep(Date.now() + 60000);
+  assert.equal((await stuck).code, 124);
+});
+
+test("programs are found by full path, misses are not remembered", async () => {
+  reset();
+  const { resolve } = await mod("bots/store.js");
+  assert.equal(await resolve("claude"), join(fake.bin, "claude"));
+  assert.equal(await resolve("later-tool"), "later-tool");
+  const later = tool("later-tool", "true");
+  assert.equal(await resolve("later-tool"), later);
+});
+
+test("a tool outside PATH is found where installers put it, and by a login shell that falls back to sh", async () => {
+  reset({ env: { SHELL: "" } });
+  const { find } = await mod("bots/win.js");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(join(fake.home, ".local", "bin"), { recursive: true });
+  writeFileSync(join(fake.home, ".local", "bin", "mytool"), "#!/bin/sh\n"); chmodSync(join(fake.home, ".local", "bin", "mytool"), 0o755);
+  assert.equal(await find("mytool"), join(fake.home, ".local", "bin", "mytool"));
+  mkdirSync(join(fake.home, "odd"));
+  writeFileSync(join(fake.home, "odd", "profiled"), "#!/bin/sh\n"); chmodSync(join(fake.home, "odd", "profiled"), 0o755);
+  writeFileSync(join(fake.home, ".profile"), 'PATH="$HOME/odd:$PATH"\n');
+  assert.equal(await find("profiled"), join(fake.home, "odd", "profiled"));
+});
+
+test("hc off PATH is run by its full path", async () => {
+  reset();
+  rmSync(join(fake.bin, "hc"));
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(join(fake.home, ".local", "bin"), { recursive: true });
+  const hc = join(fake.home, ".local", "bin", "hc");
+  writeFileSync(hc, "#!/bin/sh\necho ran\n"); chmodSync(hc, 0o755);
+  const { exec } = await mod("bots/win.js");
+  assert.equal((await exec("hc", ["ls"])).stdout, "ran\n");
+});
+
+test("an OpenCode model list that failed is asked for again", async () => {
+  reset();
+  const S = await mod("bots/store.js");
+  fake.commands.opencode = () => ({ code: 1, stdout: "", stderr: "offline" });
+  assert.deepEqual(await S.modelsOf("opencode"), [["", "Default"]]);
+  fake.commands.opencode = () => ({ code: 0, stdout: "openai/gpt\n", stderr: "" });
+  assert.deepEqual(await S.modelsOf("opencode"), [["", "Default"], ["openai/gpt", "gpt"]]);
+});
+
+test("a chat starts Claude Code by its full path", async () => {
+  reset();
+  const S = await mod("bots/store.js");
+  await makeBot("scout");
+  let argv;
+  fake.commands.hc = (args) => { argv = args; return { code: 0, stdout: "{}", stderr: "" }; };
+  const [bot] = await S.listBots();
+  await S.send(bot, "hi");
+  assert.equal(argv[argv.indexOf("--") + 1], join(fake.bin, "claude"));
+});
+
+test("without claude nothing is started and the error says what to do", async () => {
+  reset();
+  rmSync(join(fake.bin, "claude"));
+  const S = await mod("bots/store.js"), E = await mod("bots/env.js");
+  await makeBot("scout");
+  const [bot] = await S.listBots();
+  let ran = 0;
+  fake.commands.hc = () => { ran++; return { code: 0, stdout: "{}", stderr: "" }; };
+  await assert.rejects(S.send(bot, "hi"), (e) => e instanceof E.NotReady && e.tool === "claude" && /Install it/.test(e.message));
+  assert.equal(ran, 0);
+  await assert.rejects(readFile(join(bot.home, "CLAUDE.md")), { code: "ENOENT" });
+});
+
+test("detect says what is there and what is missing", async () => {
+  reset();
+  rmSync(join(fake.bin, "claude"));
+  const E = await mod("bots/env.js"), S = await mod("bots/store.js");
+  assert.equal(E.envNow(), null);
+  const [a, b] = await Promise.all([E.detect({ force: true }), E.detect()]);
+  assert.equal(a, b);
+  assert.equal(E.envNow(), a);
+  assert.equal(a.platform, "linux");
+  assert.deepEqual([a.tools.hc.ok, a.tools.sh.ok, a.tools.claude.ok], [true, true, false]);
+  assert.equal(a.signedIn, null);
+  assert.equal(a.tools.claude.required, !a.tools.opencode.ok);
+  S.registerAgents([{ key: "other", installed: true, run: ["other"] }]);
+  assert.equal(a.tools.claude.required, false);
+  assert.ok(a.ready);
+  S.registerAgents([]);
+  assert.doesNotMatch(JSON.stringify(a), /\bnpm\b|\bnode\b/i);
+});
+
+test("signedIn comes from claude auth status, even when it exits 1", async () => {
+  reset();
+  tool("claude", `case "$1" in auth) echo '{"loggedIn": false}'; exit 1;; *) echo "2.1.0 (Claude Code)";; esac`);
+  const E = await mod("bots/env.js");
+  const state = await E.detect({ force: true });
+  assert.equal(state.signedIn, false);
+  assert.equal(state.tools.claude.version, "2.1.0");
+});
+
+test("installTool runs the official installer in an hc terminal", async () => {
+  reset();
+  let argv;
+  fake.commands.hc = (args) => { argv = args; return { code: 0, stdout: '{"address":"t9"}', stderr: "" }; };
+  const E = await mod("bots/env.js");
+  assert.deepEqual(await E.installTool("claude"), { terminal: "t9" });
+  assert.match(argv.at(-1), /claude\.ai\/install\.sh/);
+  await assert.rejects(E.installTool("hc"), /comes with Herdr/);
+});

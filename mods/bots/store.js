@@ -16,7 +16,8 @@
 // A bot has one Home Chat (bot.json `session`) and any number of side chats
 // (`chats`: [{ id, title, session }]); every function here takes the chat's id.
 
-import { exec } from "./win.js";
+import { exec, find } from "./win.js";
+import { need, noteAgents } from "./env.js";
 import { home, readTextFile, writeTextFile, terminals } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 
@@ -24,6 +25,23 @@ import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 export async function put(path, text) {
   const now = await readTextFile(path);
   if (now !== text) await writeTextFile(path, text, now);
+}
+
+/**
+ * Changes a JSON file as it is now, so two writers (two copies of the mod) don't undo each other.
+ * `change(value)` returns the new value, or undefined to leave the file. `empty`: the value of a
+ * file that isn't there or can't be read. Returns what the file holds afterwards.
+ */
+export async function update(path, change, empty = [], indent) {
+  for (let i = 0; ; i++) {
+    const raw = await readTextFile(path);
+    let now = empty;
+    try { if (raw != null) now = JSON.parse(raw); } catch {}
+    const next = change(now);
+    if (next === undefined) return now;
+    try { await writeTextFile(path, JSON.stringify(next, null, indent) + (indent ? "\n" : ""), raw); return next; }
+    catch (e) { if (i >= 5) throw e; }
+  }
 }
 
 export const HOME = "home";
@@ -47,6 +65,7 @@ const others = new Map();
 /** Tells the store which agents are installed here (from knownAgents()). */
 export function registerAgents(list) {
   for (const a of list ?? []) if (a.installed && !AGENTS[a.key] && Array.isArray(a.run)) others.set(a.key, { name: a.name ?? a.key, run: a.run });
+  noteAgents(list);
 }
 export const agentName = (key) => AGENTS[key]?.name ?? others.get(key)?.name ?? key;
 export const agentOf = (b) => (AGENTS[b.agent] || others.has(b.agent) ? b.agent : "claude");
@@ -62,55 +81,61 @@ export const PERMISSIONS = [
 ];
 export const permissionOf = (b) => (PERMISSIONS.find(([key]) => key === b.permission) ?? PERMISSIONS[1]);
 
-const bins = new Map();
-
-// A program's path: as the app finds it, else as the login shell does
-// (tools a profile adds to PATH, like ~/.opencode/bin).
-export async function resolve(cmd) {
-  if (bins.has(cmd)) return bins.get(cmd);
-  let path = cmd;
-  try {
-    const r = await exec("sh", ["-c", 'command -v "$1" || "${SHELL:-/bin/zsh}" -lic "command -v $1" 2>/dev/null | tail -n 1', "sh", cmd]);
-    const found = r.stdout.trim().split("\n").pop();
-    if (found && found.startsWith("/")) path = found;
-  } catch {}
-  bins.set(cmd, path);
-  return path;
-}
+/** A program's full path (win.js `find`), or its bare name when it can't be found. */
+export const resolve = async (cmd) => (await find(cmd)) ?? cmd;
 
 let opencodeModels = null;
 
 /** The models an agent offers: [[key, label]], "" being the agent's own default. */
 export async function modelsOf(agent) {
   if (agent !== "opencode") return AGENTS[agent]?.models ?? [["", "Default"]];
-  if (!opencodeModels) {
-    const r = await exec(await resolve("opencode"), ["models"]);
-    const ids = r.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l));
-    opencodeModels = [["", "Default"], ...ids.map((id) => [id, id.split("/").slice(1).join("/")])];
-  }
-  return opencodeModels;
+  if (opencodeModels) return opencodeModels;
+  const r = await exec(await resolve("opencode"), ["models"], { timeout: 60000 });
+  const ids = r.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l));
+  const list = [["", "Default"], ...ids.map((id) => [id, id.split("/").slice(1).join("/")])];
+  if (r.code === 0 && ids.length) opencodeModels = list; // a failed or empty answer is asked again
+  return list;
 }
 
 // ---- bots ----
 
-/** Every folder under the bots root that has a bot.json. Newest first, as Orca lists them. */
+const why = (r, otherwise) => (r.stderr || r.stdout).trim() || otherwise;
+
+let lastBots = [];
+/**
+ * Every folder under the bots root that has a bot.json. Newest first, as Orca lists them.
+ * `listBots.problems`: [{ slug, error }] for the ones that can't be read ("" for the whole folder).
+ */
 export async function listBots() {
   const dir = root(home());
   const r = await exec("sh", ["-c", 'for d in "$1"/*/; do [ -f "${d}bot.json" ] && basename "$d"; done; true', "sh", dir]);
-  const found = [];
-  for (const slug of r.stdout.split("\n").filter(Boolean)) {
+  // A listing that failed is not an empty one: the bots seen last stay.
+  if (r.code !== 0) { listBots.problems = [{ slug: "", error: `Couldn't read the bots folder: ${why(r, "sh failed")}` }]; return lastBots; }
+  const found = [], problems = [];
+  for (const slug of r.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
     try {
       const meta = JSON.parse((await readTextFile(`${dir}/${slug}/bot.json`)) ?? "{}");
-      found.push({ ...meta, slug, home: `${dir}/${slug}`, name: meta.name || slug });
-    } catch {}
+      if (!meta || typeof meta !== "object" || Array.isArray(meta)) throw new Error("it is not a JSON object");
+      found.push({ ...meta, slug, home: `${dir}/${slug}`, name: String(meta.name || slug) });
+    } catch (e) { problems.push({ slug, error: `bot.json can't be read (${e?.message ?? e}). Fix or remove ${dir}/${slug}/bot.json.` }); }
   }
-  return found.sort((a, b) => String(b.created ?? "").localeCompare(String(a.created ?? "")) || a.name.localeCompare(b.name));
+  listBots.problems = problems;
+  lastBots = found.sort((a, b) => String(b.created ?? "").localeCompare(String(a.created ?? "")) || a.name.localeCompare(b.name));
+  return lastBots;
 }
+listBots.problems = [];
 
+/** Changes bot.json as it is on disk now. `patch`: the keys to set, or a function of the current ones that returns them. */
 export async function saveMeta(b, patch) {
-  const { slug: _s, home: _h, ...meta } = { ...b, ...patch };
-  await put(`${b.home}/bot.json`, JSON.stringify(meta, null, 2) + "\n");
-  Object.assign(b, patch);
+  const { slug: _s, home: _h, ...mine } = b;
+  let applied = {};
+  await update(`${b.home}/bot.json`, (now) => {
+    const meta = now && typeof now === "object" ? now : mine;
+    const { slug: _a, home: _b, ...set } = typeof patch === "function" ? patch({ ...mine, ...meta }) : patch;
+    applied = set;
+    return { ...meta, ...set };
+  }, null, 2);
+  Object.assign(b, applied);
 }
 
 /** The bot's chats: its Home Chat first, then its side chats. */
@@ -121,19 +146,19 @@ export const roomsOf = (b) => (Array.isArray(b.rooms) ? b.rooms : []).map((r) =>
 export const allChats = (b) => [...chatsOf(b), ...roomsOf(b)];
 const chatOf = (b, chat) => allChats(b).find((c) => c.id === chat) ?? chatsOf(b)[0];
 async function saveSession(b, chat, session, more = {}) {
+  const set = (list) => (list ?? []).map((c) => (c.id === chat ? { ...c, session } : c));
   if (chat === HOME) await saveMeta(b, { session, ...more });
-  else if (String(chat).startsWith("g-")) await saveMeta(b, { rooms: (b.rooms ?? []).map((c) => (c.id === chat ? { ...c, session } : c)), ...more });
-  else await saveMeta(b, { chats: (b.chats ?? []).map((c) => (c.id === chat ? { ...c, session } : c)), ...more });
+  else if (String(chat).startsWith("g-")) await saveMeta(b, (now) => ({ rooms: set(now.rooms), ...more }));
+  else await saveMeta(b, (now) => ({ chats: set(now.chats), ...more }));
 }
 /** Gives the bot a conversation for a group room (a new one, when it has none), and takes it away again. */
 export async function joinRoom(b, id, title) {
-  const rooms = (b.rooms ?? []).filter((r) => r.id !== id);
-  await saveMeta(b, { rooms: [...rooms, { id, title, session: (b.rooms ?? []).find((r) => r.id === id)?.session ?? newSession(b) }] });
+  await saveMeta(b, (now) => ({ rooms: [...(now.rooms ?? []).filter((r) => r.id !== id), { id, title, session: (now.rooms ?? []).find((r) => r.id === id)?.session ?? newSession(b) }] }));
 }
 export async function leaveRoom(b, id) {
   if (!(b.rooms ?? []).some((r) => r.id === id)) return;
   await stop(b, id);
-  await saveMeta(b, { rooms: (b.rooms ?? []).filter((r) => r.id !== id) });
+  await saveMeta(b, (now) => ({ rooms: (now.rooms ?? []).filter((r) => r.id !== id) }));
 }
 
 /** A chat's running terminal, or null: Claude's chat, or an OpenCode message being answered. */
@@ -174,8 +199,8 @@ function sessionOf(b, chat) {
 
 /** Starts a program in a core terminal that has no pane, with these labels. */
 export async function start(labels, cwd, argv) {
-  const r = await exec("hc", ["run", "--bg", "--json", "--no-parent", ...labels.flatMap((l) => ["--label", l]), "--cwd", cwd, "--", ...argv]);
-  if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc run failed");
+  const r = await exec("hc", ["run", "--bg", "--json", "--no-parent", ...labels.flatMap((l) => ["--label", l]), "--cwd", cwd, "--", ...argv], { timeout: 60000 });
+  if (r.code !== 0) throw new Error(why(r, "hc run failed"));
 }
 
 const files = new Map(); // Claude session id -> its file, once it exists
@@ -274,7 +299,7 @@ async function launchClaude(b, chat, prompt) {
   await brief(b);
   const session = sessionOf(b, chat);
   const resume = Boolean(await sessionFile(session));
-  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, ["claude", ...claudeFlags(b), "--append-system-prompt", identity(b.name),
+  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name),
     ...(resume ? ["--resume", session] : ["--session-id", session]), ...(prompt ? ["--", prompt] : [])]);
   await saveSession(b, chat, session, { first: false });
 }
@@ -298,7 +323,18 @@ async function launchScreen(b, chat, text) {
   for (let i = 0; i < 20 && !term(b, chat); i++) await exec("sleep", ["0.3"]);
   await exec("sleep", ["2.5"]);
   const t = term(b, chat);
-  if (t) await exec("hc", ["send", "--", t.address, text]);
+  if (!t) throw new Error(`${agentName(agentOf(b))} didn't open a terminal, so your message was not sent. Run ${run[0]} yourself to see why, then send again.`);
+  await type(t, text);
+}
+
+async function type(t, text) {
+  const r = await exec("hc", ["send", "--", t.address, text]);
+  if (r.code !== 0) throw new Error(why(r, "hc send failed"));
+}
+// Ends or interrupts a terminal. A failure matters only while the terminal is still live.
+async function signal(t, how = "kill") {
+  const r = await exec("hc", [how, t.address]);
+  if (r.code !== 0 && terminals().some((x) => x.address === t.address && x.state === "live")) throw new Error(`Couldn't ${how === "kill" ? "stop" : "interrupt"} it: ${why(r, `hc ${how} failed`)}`);
 }
 
 // "[Herdr time: 2026-01-31 17:05 Sat]": what every message to a bot starts with.
@@ -321,6 +357,9 @@ export const CONTEXT = /^<herdr_context>\n([\s\S]*?)\n<\/herdr_context>\n?/;
  * the time it was sent. `opts.owner`: the owner typed it in the chat (false for what Herdr sends).
  */
 export async function send(b, message, chat = HOME, opts = {}) {
+  // Before anything is written or started: is what it takes there? (NotReady says what to do.)
+  const agent = driverOf(b) === "screen" ? agentOf(b) : driverOf(b);
+  await need(term(b, chat) && agent !== "opencode" ? null : agent, others.get(agent)?.run[0] ?? agent);
   let context = "";
   for (const fn of riders) {
     try { const more = await fn(b, chat, { ...opts, launching: !term(b, chat) }); if (more) context += `${context ? "\n\n" : ""}${more}`; } catch {}
@@ -330,8 +369,7 @@ export async function send(b, message, chat = HOME, opts = {}) {
   if (driver === "opencode") return runOpencode(b, chat, text);
   const t = term(b, chat);
   if (!t) return driver === "claude" ? launchClaude(b, chat, text) : launchScreen(b, chat, text);
-  const r = await exec("hc", ["send", "--", t.address, text]);
-  if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc send failed");
+  await type(t, text);
 }
 
 /** What a terminal shows now (its last lines), or "". */
@@ -386,18 +424,17 @@ export async function answerAt(address, yes) {
 export async function interrupt(b, chat = HOME) {
   const t = term(b, chat);
   if (!t) return;
-  if (driverOf(b) === "opencode") { await exec("hc", ["kill", t.address]); return; }
-  await exec("hc", ["interrupt", t.address]);
+  await signal(t, driverOf(b) === "opencode" ? "kill" : "interrupt");
 }
 
 /** Ends what one chat is running. */
 export async function stop(b, chat = HOME) {
   const t = term(b, chat);
-  if (t) await exec("hc", ["kill", t.address]);
+  if (t) await signal(t);
 }
 // Ends every chat of the bot (its workers go on), so the next message starts with what changed.
 async function stopChats(b) {
-  for (const t of termsOf(b).filter((x) => !x.labels?.worker)) await exec("hc", ["kill", t.address]);
+  for (const t of termsOf(b).filter((x) => !x.labels?.worker)) await signal(t);
 }
 
 /**
@@ -422,16 +459,18 @@ export async function newChat(b, chat = HOME) {
   await stop(b, chat);
   const old = chatOf(b, chat);
   // The conversation it replaces stays in history, as a chat of its own.
-  const kept = chat === HOME && old.session && (await sessionFile(old.session))
-    ? [...(b.chats ?? []), { id: `c${hex(6)}`, title: `Home Chat · ${isoNow().slice(5, 16).replace("T", " ")}`, session: old.session, created: isoNow(), past: true }] : null;
-  if (kept) await saveMeta(b, { chats: kept });
+  if (chat === HOME && old.session && (await sessionFile(old.session))) {
+    const kept = { id: `c${hex(6)}`, title: `Home Chat · ${isoNow().slice(5, 16).replace("T", " ")}`, session: old.session, created: isoNow(), past: true };
+    await saveMeta(b, (now) => ({ chats: [...(now.chats ?? []), kept] }));
+  }
   await saveSession(b, chat, newSession(b));
 }
 
 /** Adds a side chat ("a separate topic with this bot") and returns its id. */
 export async function addChat(b, title) {
   const id = `c${hex(6)}`;
-  await saveMeta(b, { chats: [...(b.chats ?? []), { id, title: String(title || "Side chat").slice(0, 60), session: newSession(b), created: isoNow() }] });
+  const made = { id, title: String(title || "Side chat").slice(0, 60), session: newSession(b), created: isoNow() };
+  await saveMeta(b, (now) => ({ chats: [...(now.chats ?? []), made] }));
   return id;
 }
 
@@ -439,7 +478,7 @@ export async function addChat(b, title) {
 export async function removeChat(b, chat) {
   if (chat === HOME) return;
   await stop(b, chat);
-  await saveMeta(b, { chats: (b.chats ?? []).filter((c) => c.id !== chat) });
+  await saveMeta(b, (now) => ({ chats: (now.chats ?? []).filter((c) => c.id !== chat) }));
 }
 
 /** Where a deleted bot's folder is kept: ~/.herdr/bots-removed. */
@@ -452,7 +491,7 @@ export async function removeBot(b) {
   const dir = root(home());
   if (!b.slug || b.slug.includes("/") || b.slug.startsWith(".") || b.home !== `${dir}/${b.slug}`) throw new Error("Not a bot folder.");
   if ((await readTextFile(`${b.home}/bot.json`)) == null) throw new Error("Not a bot folder.");
-  for (const t of termsOf(b)) await exec("hc", ["kill", t.address]);
+  for (const t of termsOf(b)) await signal(t);
   await exec("mkdir", ["-p", removedDir()]);
   const r = await exec("mv", ["--", b.home, `${removedDir()}/${b.slug}-${isoNow().replace("T", "-").replace(/:/g, "")}`]);
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't move the folder.");
@@ -623,16 +662,23 @@ export async function transcript(b, chat = HOME) {
 
 // ---- items: the bot's task board, items/<n>.json, written by the bot ----
 
-// Every *.json file in a folder: [{ file, raw, data, mtime }], skipping ones that don't parse.
+const lastDirs = new Map();
+// Every *.json file in a folder: [{ file, raw, data, mtime }], skipping ones that don't hold a JSON object.
 export async function readJsonDir(dir) {
-  const r = await exec("sh", ["-c", 'for f in "$1"/*.json; do [ -f "$f" ] && { printf "\\n@@FILE %s %s\\n" "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)" "$(basename "$f")"; cat "$f"; }; done; true', "sh", dir]);
+  // GNU stat first (Linux and Git Bash): its `-f` prints file system facts before failing. BSD stat rejects -c silently.
+  const r = await exec("sh", ["-c", 'for f in "$1"/*.json; do [ -f "$f" ] && { m=$(stat -c %Y "$f" 2>/dev/null) || m=$(stat -f %m "$f" 2>/dev/null); case $m in ""|*[!0-9]*) m=0;; esac; printf "\\n@@FILE %s %s\\n" "$m" "$(basename "$f")"; cat "$f"; }; done; true', "sh", dir]);
+  if (r.code !== 0) return lastDirs.get(dir) ?? []; // it couldn't be read just now: as it was
   const out = [];
   for (const chunk of r.stdout.split("\n@@FILE ").slice(1)) {
     const nl = chunk.indexOf("\n");
     const head = chunk.slice(0, nl), raw = chunk.slice(nl + 1);
     const sp = head.indexOf(" ");
-    try { out.push({ file: head.slice(sp + 1), mtime: Number(head.slice(0, sp)) * 1000, raw, data: JSON.parse(raw) }); } catch {}
+    try {
+      const data = JSON.parse(raw);
+      if (data && typeof data === "object" && !Array.isArray(data)) out.push({ file: head.slice(sp + 1), mtime: Number(head.slice(0, sp)) * 1000, raw, data });
+    } catch {}
   }
+  lastDirs.set(dir, out);
   return out;
 }
 
@@ -808,7 +854,8 @@ export async function snoozeItem(b, items, until) {
 
 /** What the bot is for: the first paragraph of its SOUL.md that isn't a heading or the starter text. */
 export async function purposeOf(b) {
-  const soul = (await readTextFile(`${b.home}/SOUL.md`)) ?? "";
+  let soul = "";
+  try { soul = (await readTextFile(`${b.home}/SOUL.md`)) ?? ""; } catch {}
   for (const para of soul.split(/\n\s*\n/)) {
     const line = para.replace(/\s+/g, " ").trim();
     if (!line || line.startsWith("#") || line.startsWith("(not set up yet)") || line.startsWith("Describe ")) continue;
@@ -819,6 +866,11 @@ export async function purposeOf(b) {
 
 /** Whoever renames a file first owns it: how several copies of the mod do a thing once. */
 export async function claim(path, claimed) {
-  const r = await exec("sh", ["-c", '[ -f "$1" ] && mv "$1" "$2"', "sh", path, claimed]);
+  // The touch marks when it was claimed, for `recover`.
+  const r = await exec("sh", ["-c", '[ -f "$1" ] && mv "$1" "$2" && { touch "$2"; true; }', "sh", path, claimed]);
   return r.code === 0;
+}
+/** Puts back the files claimed as `.<mark>-<name>` over ten minutes ago: whoever had them never finished (the app closed). */
+export async function recover(dir, mark) {
+  await exec("sh", ["-c", 'for f in "$1/.$2-"*; do [ -f "$f" ] && [ -n "$(find "$f" -mmin +10)" ] || continue; to="$1/${f##*/.$2-}"; if [ -e "$to" ]; then rm -f "$f"; else mv "$f" "$to"; fi; done; true', "sh", dir, mark]);
 }
