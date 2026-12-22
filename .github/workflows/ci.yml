@@ -1,0 +1,80 @@
+name: CI
+on:
+  push:
+    branches: [main, "fix/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node --test tests/
+      - name: Package
+        run: scripts/package.sh
+      - name: Install, check, update and uninstall from the package
+        run: |
+          set -eu
+          work="$RUNNER_TEMP/try"
+          mkdir -p "$work/app" "$work/bin"
+          # --check wants hc and claude; the runner has neither.
+          for p in hc claude; do printf '#!/bin/sh\n' > "$work/bin/$p"; chmod +x "$work/bin/$p"; done
+          export PATH="$work/bin:$PATH" HERDR_APP_HOME="$work/app"
+          tar -xzf dist/herdr-bots-*.tar.gz -C "$work"
+          cd "$work"/herdr-bots-*/
+          ./install.sh --no-deps
+          ./install.sh --check
+          test -f "$HERDR_APP_HOME/mods/bots/main.js"
+          ./install.sh --no-deps
+          ./install.sh --uninstall
+          test ! -e "$HERDR_APP_HOME/mods/bots"
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node --test tests/
+      - name: Package
+        shell: bash
+        run: scripts/package.sh
+      - name: Install, check, update and uninstall (PowerShell 5.1 and 7)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'try'
+          New-Item -ItemType Directory -Force -Path "$work\app", "$work\bin" | Out-Null
+          # -Check wants hc and claude; the runner has neither.
+          foreach ($p in 'hc', 'claude') { Set-Content -Path "$work\bin\$p.cmd" -Value '@echo off' }
+          $env:PATH = "$work\bin;$env:PATH"
+          $env:HERDR_APP_HOME = "$work\app"
+          Expand-Archive -Path (Get-Item dist\herdr-bots-*.zip).FullName -DestinationPath $work
+          $dir = (Get-Item "$work\herdr-bots-*").FullName
+          foreach ($shell in 'powershell', 'pwsh') {
+            foreach ($run in @(@('-NoDeps'), @('-Check'), @('-NoDeps'), @('-Uninstall'), @('-Link', '-NoDeps'), @('-Uninstall'))) {
+              Write-Host "== $shell install.ps1 $run"
+              & $shell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1" @run
+              if ($LASTEXITCODE -ne 0) { throw "install.ps1 $run failed" }
+            }
+            if (Test-Path "$work\app\mods\bots") { throw 'uninstall left mods behind' }
+            if (-not (Test-Path "$dir\mods\bots\main.js")) { throw 'uninstalling a link removed the source' }
+          }
+          & "$dir\install.cmd" -NoDeps
+          if ($LASTEXITCODE -ne 0) { throw 'install.cmd failed' }
+          if (-not (Test-Path "$work\app\mods\bots\main.js")) { throw 'install.cmd installed nothing' }

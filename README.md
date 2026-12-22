@@ -30,28 +30,54 @@ The bot in these pictures ("Scout") is a made-up demo bot.
 | `mods/bots/` | The mod itself (views, runtime, mascots, templates). |
 | `mods/bots-agents/`, `mods/bots-spaces/` | Copies of Herdr's own `agents` and `spaces` sidebar mods with one change: picking an agent or space closes a bot's view, even when it is the one already focused. |
 | `layouts/main-bots.json` | A layout cloned from Herdr's `main`, with a Bots list in the sidebar and a place for a bot's view over the work area. |
-| `install.sh` | Copies (or links) all of the above into your Herdr app home. |
+| `install.sh`, `install.ps1`, `install.cmd` | Copy (or link) all of the above into your Herdr app home: macOS / Linux / Git Bash, and Windows. |
+| `scripts/package.sh` | Builds the release downloads (`.zip`, `.tar.gz`, `SHA256SUMS`). |
+| `tests/` | `node --test tests/` (Node 22.15+), with fakes for the Herdr runtime. |
 | `sync.sh` | For maintainers: copies your live setup back into this repo. |
 
 ## Requirements
 
-- macOS or Windows with the Herdr desktop app (`herdr-app`) and herdr-core (`hc`), both from Herdr. Start Herdr once so `~/.config/herdr-app` exists.
-- On Windows: [Git for Windows](https://git-scm.com/download/win). The mod runs its Unix tools (`sh`, `cp`, `tail`, ...) from Git's `usrin` by full path (see `mods/bots/win.js`), so nothing has to be added to `PATH`. Run `install.sh` from Git Bash. Picking or pasting a bot picture uses macOS tools and is not available on Windows yet.
-- [Claude Code](https://claude.com/claude-code) (`claude`) on your `PATH`, signed in. Bots run on it by default.
-- Optional: OpenCode or oh-my-pi (`omp`) for bots on those agents; `gh` for pull-request state on workers.
+- The Herdr desktop app (`herdr-app`) with herdr-core (`hc`), on macOS or Windows. Start Herdr once so `~/.config/herdr-app` exists. The installer cannot install Herdr.
+- [Claude Code](https://claude.com/claude-code) (`claude`), signed in. Bots run on it by default. The installer can install it for you.
+- On Windows: Git for Windows, for its Unix tools (`sh`, `cp`, `tail`, ...). The installer can fetch a private copy, without admin rights. Picking or pasting a bot picture uses macOS tools and is not available on Windows yet.
+- Optional: `git` for your projects; OpenCode or oh-my-pi (`omp`) for bots on those agents; `gh` for pull-request state on workers.
 
 ## Install
 
-```sh
-git clone https://github.com/Association-of-stupid-people/herdr-bots.git
-cd herdr-bots
-./install.sh            # copy the files; run again to update
-# or: ./install.sh --link   # symlink, so edits in this folder show up at once
-```
+You need one file from the [Releases page](https://github.com/Association-of-stupid-people/herdr-bots/releases): no git, npm or Node. Unpack it (keep the folder if you use `--link`), then run the installer inside.
 
-The script copies `mods/bots`, `mods/bots-agents` and `mods/bots-spaces` into `~/.config/herdr-app/mods/` and `layouts/main-bots.json` into `~/.config/herdr-app/layouts/`. Anything it would replace is kept next to it as `*.bak-<time>`. Set `HERDR_APP_HOME` to install into another app home.
+| System | Download | Run |
+| --- | --- | --- |
+| macOS, Linux | `herdr-bots-<version>.tar.gz` | `./install.sh` |
+| Windows | `herdr-bots-<version>.zip` | double-click `install.cmd`, or `.\install.ps1` in PowerShell |
+
+From a clone: `git clone https://github.com/Association-of-stupid-people/herdr-bots.git`, then the same commands.
+
+| `install.sh` | `install.ps1` | What it does |
+| --- | --- | --- |
+| (none) | (none) | Copy the mods and the layout; run again to update. In a terminal it asks before installing anything missing. |
+| `--check` | `-Check` | Changes nothing. Lists each dependency as ok or missing, with how to get it; exits 1 if a required one is missing. |
+| `--with-deps` | `-WithDeps` | Install what is missing, asking first. |
+| `--yes` | `-Yes` | The same, answering yes. |
+| `--no-deps` | `-NoDeps` | Never ask about or install anything. |
+| `--link` | `-Link` | Link instead of copying, so edits in this folder show up at once. |
+| `--uninstall` | `-Uninstall` | Remove the mods and the layout. |
+
+What is detected, and what can be installed:
+
+| Needed | Looked for | With `--with-deps` |
+| --- | --- | --- |
+| Herdr app home | `~/.config/herdr-app`, or `HERDR_APP_HOME` | no: start Herdr once |
+| `hc` | `PATH`, `~/.local/bin`, `%LOCALAPPDATA%\Programs\herdr-core` | no: ships with Herdr |
+| `claude` | `PATH`, `~/.local/bin` | [Anthropic's native installer](https://code.claude.com/docs/en/setup); then run `claude` once to sign in. The installer never touches your credentials. |
+| Git for Windows | `git` on `PATH`, `%ProgramFiles%\Git`, `%LOCALAPPDATA%\herdr-bots\git` | the official PortableGit release, pinned by SHA-256, into `%LOCALAPPDATA%\herdr-bots\git` |
+| `git` (macOS, Linux) | `PATH` | your package manager (or Apple's command line tools) |
+
+The mods go into `<app home>/mods/` and the layout into `<app home>/layouts/`. A folder or changed layout that the installer did not put there is kept next to it as `*.bak-<time>`. A failed install changes nothing.
 
 Then, in Herdr, press **cmd-shift-l** until the sidebar shows a **Bots** list (or run `herdr-app do layout.switch --name main-bots`). The installer tries this for you when Herdr is running.
+
+The installers are tested in Linux containers (`install.sh` on Debian and Alpine, `install.ps1` on PowerShell 7). They have not been tried by hand on macOS or Windows.
 
 ### Manual install
 
@@ -61,10 +87,7 @@ Then, in Herdr, press **cmd-shift-l** until the sidebar shows a **Bots** list (o
 
 ### Update and uninstall
 
-```sh
-git pull && ./install.sh     # update
-./install.sh --uninstall     # removes the mods and the layout; your bots stay
-```
+Download the new release (or `git pull`) and run the installer again. `./install.sh --uninstall` (`.\install.ps1 -Uninstall`) removes the mods and the layout; your bots stay.
 
 Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~/.herdr/bot-groups`.
 
@@ -94,7 +117,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 
 - **The layout shows no Bots list:** the layout is not `main-bots`; press cmd-shift-l.
 - **`herdr-app check mods/bots` fails or a `*.error` file appears next to a file:** Herdr keeps the last good version and writes why there. Mods are tied to the Herdr version they were built against (0.1.18).
-- **Clicking an agent or space does not leave a bot's view:** the layout must use `bots-agents` and `bots-spaces`, not Herdr's own `agents` and `spaces`. Re-run `./install.sh`.
+- **Clicking an agent or space does not leave a bot's view:** the layout must use `bots-agents` and `bots-spaces`, not Herdr's own `agents` and `spaces`. Re-run the installer.
 - **Escape hatch:** `ctrl-alt-shift-escape` always returns to Herdr's default layout.
 
 ---
@@ -103,24 +126,26 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 
 **Herdr Bots** thêm "Bots" của Orca vào Herdr: mỗi bot là một agent (Claude Code, OpenCode, ...) chạy nền, có *soul* (tính cách), *memory* (trí nhớ), bảng việc và lịch chạy.
 
-**Yêu cầu:** macOS hoặc Windows (Windows cần Git for Windows, chạy `install.sh` trong Git Bash), app Herdr (đã mở ít nhất một lần để có `~/.config/herdr-app`), Claude Code (`claude`) đã đăng nhập và nằm trong `PATH`.
+**Yêu cầu:** app Herdr trên macOS hoặc Windows (đã mở ít nhất một lần để có `~/.config/herdr-app`; installer không cài được Herdr) và Claude Code (`claude`) đã đăng nhập. Không cần git, npm hay Node.
 
-**Cài:**
+**Cài:** tải một file ở [trang Releases](https://github.com/Association-of-stupid-people/herdr-bots/releases), giải nén rồi chạy:
 
-```sh
-git clone https://github.com/Association-of-stupid-people/herdr-bots.git
-cd herdr-bots
-./install.sh            # chép file vào Herdr; chạy lại để cập nhật
-# hoặc ./install.sh --link  để dùng symlink, sửa trong thư mục này là Herdr thấy ngay
-```
+- macOS, Linux: file `.tar.gz`, chạy `./install.sh`.
+- Windows: file `.zip`, bấm đúp `install.cmd` (hoặc chạy `.\install.ps1` trong PowerShell). Không cần Git Bash, không cần quyền admin.
 
-Script chép `mods/bots`, `mods/bots-agents`, `mods/bots-spaces` vào `~/.config/herdr-app/mods/` và `layouts/main-bots.json` vào `~/.config/herdr-app/layouts/`. File cũ bị thay sẽ được giữ lại dạng `*.bak-<giờ>`.
+**Kiểm tra máy:** `./install.sh --check` (Windows: `.\install.ps1 -Check`) liệt kê từng thứ đã có hay còn thiếu và cách cài; thoát mã 1 nếu thiếu thứ bắt buộc.
+
+**Cài cả phần thiếu:** `--with-deps` (`-WithDeps`) hỏi trước khi cài; thêm `--yes` (`-Yes`) để đồng ý hết. Cài được Claude Code (bộ cài chính thức của Anthropic) và trên Windows là PortableGit (bản ghim SHA-256, vào `%LOCALAPPDATA%\herdr-bots\git`). `hc` đi kèm Herdr nên chỉ được dò tìm. Sau đó chạy `claude` một lần để đăng nhập.
+
+Installer mới được thử trong container Linux, chưa thử tay trên macOS hay Windows.
+
+Thư mục hoặc layout cũ không do installer đặt vào sẽ được giữ lại dạng `*.bak-<giờ>`.
 
 **Bật:** trong Herdr nhấn **cmd-shift-l** đến khi thanh bên trái có mục **Bots** (hoặc chạy `herdr-app do layout.switch --name main-bots`).
 
 **Tạo bot đầu tiên:** bấm **+** ở mục Bots, chọn template (hoặc để trống), đặt tên và agent. Lần đầu bot chạy trong thư mục của nó, Claude Code sẽ hỏi "trust this folder?": bạn tự bấm **Trust and start** trên thẻ của mod.
 
-**Gỡ:** `./install.sh --uninstall` (bot của bạn trong `~/.herdr/bots` được giữ nguyên).
+**Gỡ:** `./install.sh --uninstall` (Windows: `.\install.ps1 -Uninstall`) (bot của bạn trong `~/.herdr/bots` được giữ nguyên).
 
 **Lưu ý an toàn:** bot đặt quyền **Full access** sẽ sửa file và chạy lệnh mà không hỏi, chỉ cấp cho bot bạn tin. Đừng ghi API key vào `SOUL.md`, `MEMORY.md` hay `tools.json`.
 

@@ -1,0 +1,37 @@
+// What a test imports: the hooks, the fake runtime, and helpers to load, mount and draw a mod.
+//
+//   import { fake, reset, mod, mount, makeBot } from "./support/harness.mjs";
+//   const S = await mod("bots/store.js");
+import "./register.mjs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fake, idle } from "./herdr.mjs";
+import { createContext } from "./gpui.mjs";
+
+export * from "./herdr.mjs";
+export * from "./gpui.mjs";
+
+/** A module of mods/, e.g. mod("bots/store.js"). */
+export const mod = (path) => import(new URL(`../../mods/${path}`, import.meta.url).href);
+
+/** Makes ~/.herdr/bots/<slug> in the fake home. `meta` goes into bot.json. */
+export async function makeBot(slug, meta = {}) {
+  const dir = join(fake.home, ".herdr", "bots", slug);
+  await mkdir(join(dir, "items"), { recursive: true });
+  await mkdir(join(dir, "memory"), { recursive: true });
+  await writeFile(join(dir, "bot.json"), JSON.stringify({ name: slug[0].toUpperCase() + slug.slice(1), agent: "claude", created: "2026-01-01T00:00:00", ...meta }));
+  await writeFile(join(dir, "SOUL.md"), `# ${slug}\n\nA test bot.\n`);
+  await writeFile(join(dir, "MEMORY.md"), "# Memory\n");
+  return dir;
+}
+
+/** Makes a view with these props, waits for its loading to finish, and draws it. */
+export async function mount(View, props = {}) {
+  fake.props = props;
+  const cx = createContext(), view = new View();
+  view.init?.(props, cx);
+  await idle();
+  const draw = () => { fake.props = props; return view.render(cx); };
+  if (cx.failures.length) throw cx.failures[0];
+  return { view, cx, draw, el: draw() };
+}

@@ -1,0 +1,10 @@
+# The mod's scripts run on every OS as they are: a CRLF look-hook.sh breaks on Windows.
+* text=auto
+*.sh text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.webp binary
+*.png binary

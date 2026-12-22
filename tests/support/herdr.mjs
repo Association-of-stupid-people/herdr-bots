@@ -1,0 +1,190 @@
+// A fake of the "herdr" runtime module: everything the mods import from it. State lives in `fake`,
+// calls are counted in `fake.count`, and reset() starts over with a new temp home.
+// Programs really run, but with HOME in the temp folder and a PATH of fake.bin, /usr/bin, /bin,
+// so the machine's own hc and claude are never reached.
+import { spawn } from "node:child_process";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const fake = {};
+const temps = [];
+process.on("exit", () => { for (const dir of temps) try { rmSync(dir, { recursive: true, force: true }); } catch {} });
+
+const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
+let busy = 0, steps = 0;
+async function tracked(work) {
+  busy++; steps++;
+  try { return await work(); } finally { busy--; steps++; }
+}
+
+/** Waits until no program or file call of the mod is in flight (its endless waits don't count). */
+export async function idle(timeout = 10000) {
+  const end = Date.now() + timeout;
+  for (let quiet = 0, last = -1; quiet < 5;) {
+    await new Promise((r) => setTimeout(r, 2));
+    quiet = !busy && steps === last ? quiet + 1 : 0;
+    last = steps;
+    if (Date.now() > end) throw new Error(`still busy after ${timeout} ms`);
+  }
+}
+
+export function reset(options = {}) {
+  const temp = mkdtempSync(join(tmpdir(), "herdr-bots-test-"));
+  temps.push(temp);
+  const home = join(temp, "home"), appHome = join(temp, "app"), bin = join(temp, "bin");
+  for (const dir of [home, appHome, bin]) mkdirSync(dir, { recursive: true });
+  // The installed mods, as the app has them (templates.json, outfits.json, look-hook.sh).
+  cpSync(fileURLToPath(new URL("../../mods/", import.meta.url)), join(appHome, "mods"), { recursive: true });
+  for (const name of ["hc", "claude"]) {
+    writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${join(temp, "programs.log")}"\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  for (const k of Object.keys(fake)) delete fake[k];
+  Object.assign(fake, {
+    temp, home, appHome, bin,
+    missing: "reject",     // a program that is not there: "reject", or "127" to resolve with code 127
+    timedOut: "reject",    // a program past its timeout: "reject", or "resolve" with code 124
+    makeParents: true,     // whether writeTextFile creates missing folders (the real one is unknown)
+    env: {},               // extra environment for programs
+    commands: {},          // name -> (args, options) => result, instead of spawning (also hc's)
+    terminals: [], panes: [], spaces: [], agents: [], machines: [], knownAgents: [],
+    focused: null, layout: null, props: {}, checking: false, pickFolder: null,
+    window: { active: true, platform: "macos" },
+    settings: { zoom: 1, font_family: "monospace" },
+    shared: new Map(), storage: new Map(),
+    count: {}, log: { exec: [], run: [], notify: [], openOverlay: [], closeOverlay: [], setAgentOrder: [] },
+    queue: [], waiting: [], watchers: [],
+    onRun: null,           // (name, args) => {}
+    ...options,
+  });
+  return fake;
+}
+reset();
+
+const count = (name) => { fake.count[name] = (fake.count[name] ?? 0) + 1; };
+
+/** Sends the mod a command, as a menu or key would ("bots.open-x" arrives as "open-x"). */
+export function command(c) {
+  const next = fake.waiting.shift();
+  if (next) next(c); else fake.queue.push(c);
+}
+/** Ends the waits of watchFolder(): all of them, or those on `path`. */
+export function folderChanged(path) {
+  const hit = fake.watchers.filter((w) => !path || w.path === path);
+  fake.watchers = fake.watchers.filter((w) => !hit.includes(w));
+  for (const w of hit) w.done();
+}
+
+export const home = () => { count("home"); return fake.home; };
+export const appHome = () => { count("appHome"); return fake.appHome; };
+
+function programEnv() {
+  const own = { HOME: fake.home, SHELL: "/bin/sh", LANG: "C.UTF-8", ...fake.env };
+  if (process.platform !== "win32") return { PATH: [fake.bin, "/usr/bin", "/bin"].join(delimiter), ...own };
+  // Windows needs its own variables to start anything; the Unix tools are Git's.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "PATH"));
+  const git = join(env.ProgramFiles ?? "C:\\Program Files", "Git");
+  const PATH = [fake.bin, join(git, "usr", "bin"), join(git, "cmd"), join(env.SystemRoot ?? "C:\\Windows", "System32")].join(delimiter);
+  return { ...env, PATH, USERPROFILE: fake.home, ...own };
+}
+
+export function exec(command_, args = [], options = {}) {
+  count("exec");
+  fake.log.exec.push({ command: command_, args, options });
+  return tracked(async () => {
+    const handler = fake.commands[command_];
+    if (handler) return handler(args, options);
+    return new Promise((resolve, reject) => {
+      const env = programEnv();
+      const child = spawn(command_, args.map(String), { cwd: options.cwd ?? fake.home, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
+      let stdout = "", stderr = "", late = false;
+      const timer = options.timeout && setTimeout(() => {
+        late = true;
+        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      }, options.timeout);
+      child.stdout.on("data", (d) => { stdout += d; });
+      child.stderr.on("data", (d) => { stderr += d; });
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        if (e.code === "ENOENT" && fake.missing === "127") resolve({ code: 127, stdout: "", stderr: `${command_}: not found` });
+        else reject(new Error(`${command_}: ${e.message}`));
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (!late) resolve({ code: code ?? 1, stdout, stderr });
+        else if (fake.timedOut === "resolve") resolve({ code: 124, stdout, stderr });
+        else reject(new Error(`${command_}: timed out after ${options.timeout} ms`));
+      });
+    });
+  });
+}
+export const hc = (args, options) => { count("hc"); return fake.commands.hc ? Promise.resolve(fake.commands.hc(args, options ?? {})) : Promise.resolve(ok()); };
+
+export function readTextFile(path) {
+  count("readTextFile");
+  return tracked(async () => {
+    try { return await readFile(path, "utf8"); } catch (e) { if (e.code === "ENOENT" || e.code === "ENOTDIR") return null; throw e; }
+  });
+}
+// Throws when the file no longer holds `expected` (null: it should not exist yet).
+export function writeTextFile(path, text, expected) {
+  count("writeTextFile");
+  return tracked(async () => {
+    let now = null;
+    try { now = await readFile(path, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
+    if (expected !== undefined && now !== expected) throw new Error(`${path} changed on disk`);
+    if (fake.makeParents) await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, text);
+  });
+}
+
+const list = (name) => () => { count(name); return fake[name]; };
+export const terminals = list("terminals");
+export const panes = list("panes");
+export const spaces = list("spaces");
+export const agents = list("agents");
+export const machines = list("machines");
+export const focused = list("focused");
+export const layout = list("layout");
+export const window = list("window");
+export const settings = list("settings");
+export const props = list("props");
+export const checking = list("checking");
+
+export async function knownAgents() { count("knownAgents"); return fake.knownAgents; }
+export async function pickFolder() { count("pickFolder"); return fake.pickFolder; }
+
+const copy = (v) => (v === undefined || v === null ? v : structuredClone(v));
+export const shared = (key) => { count("shared"); return copy(fake.shared.get(key)); };
+export const setShared = (key, value) => { count("setShared"); fake.shared.set(key, copy(value)); };
+
+export const run = (name, args) => { count("run"); fake.log.run.push({ name, args }); return fake.onRun?.(name, args); };
+export const notify = (note) => { count("notify"); fake.log.notify.push(note); };
+export const openOverlay = (spec) => { count("openOverlay"); fake.log.openOverlay.push(spec); };
+export const closeOverlay = (id) => { count("closeOverlay"); fake.log.closeOverlay.push(id); };
+export const setAgentOrder = (order) => { count("setAgentOrder"); fake.log.setAgentOrder.push(order); };
+
+export function nextCommand() {
+  count("nextCommand");
+  return fake.queue.length ? Promise.resolve(fake.queue.shift()) : new Promise((resolve) => fake.waiting.push(resolve));
+}
+export function watchFolder(path) {
+  count("watchFolder");
+  return new Promise((done) => fake.watchers.push({ path, done }));
+}
+
+// Any color a mod asks of the theme: t.foreground, t.ansi[3], t.ansi.red.
+const color = "#808080";
+const ansi = new Proxy([], { get: (a, k) => (typeof k === "symbol" || k in Array.prototype ? a[k] : color) });
+const palette = new Proxy({}, { get: (_o, k) => (typeof k === "symbol" || k === "then" ? undefined : k === "ansi" ? ansi : color) });
+export const theme = () => { count("theme"); return palette; };
+
+// The runtime gives the mods a localStorage global.
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+  getItem: (k) => fake.storage.get(k) ?? null,
+  setItem: (k, v) => { fake.storage.set(k, String(v)); },
+  removeItem: (k) => { fake.storage.delete(k); },
+} });
