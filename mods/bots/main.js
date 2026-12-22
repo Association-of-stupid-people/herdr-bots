@@ -38,6 +38,7 @@ const IDLE_STOP = 15 * 60000; // an idle agent is ended after this long; its nex
 const FILES = { soul: "SOUL.md", memory: "MEMORY.md" };
 const SORTS = [["manual", "Manual"], ["activity", "Agent activity"], ["recent", "Recent"], ["name", "Name"]];
 // How long a piece of work may hang before another takes its place.
+const SAY_AGAIN = 10 * 60000; // the same error text is not notified again before this
 const HANG = { upkeep: 10 * 60000, reload: 30000, load: 30000, read: 10000, room: 30000, act: 60000, background: 25 * 60000 };
 const NOTE_MS = 30000; // an error line goes away by itself
 const ANSWER_MS = 60000; // an idle agent has had this long to show a message it was sent
@@ -90,6 +91,7 @@ export default class Bots extends View {
       try { S.registerAgents(await knownAgents()); } catch {}
       await this.reload(cx);
       this.watch(cx);
+      cx.timer.every(2000, (cx) => { if (this.watchAt && Date.now() >= this.watchAt) { this.watchAt = 0; this.watch(cx); cx.spawn((cx) => this.reload(cx)); } });
     });
     cx.timer.every(60000, (cx) => cx.spawn((cx) => this.reload(cx))); // in case a change went unseen
     // One copy keeps the bots going: the sidebar's where a layout has one, else the bot's own.
@@ -100,12 +102,21 @@ export default class Bots extends View {
   // An error line: the panel and the dialogs draw it; the sidebar has no place for one, so there it is a notification.
   get note() { return this.noteText && Date.now() - this.noteAt < NOTE_MS ? this.noteText : null; }
   set note(text) {
-    if (this.role === "sidebar" && text && text !== this.noteText) notify({ title: text, level: "error" });
+    if (this.role === "sidebar" && text) this.say(text);
     this.noteText = text; this.noteAt = Date.now();
+  }
+  // One notification for a text, not one each time it comes back: failures can take turns.
+  say(text) {
+    const said = (this.said ??= new Map()), now = Date.now();
+    for (const [k, at] of said) if (now - at >= SAY_AGAIN) said.delete(k);
+    if (said.has(text)) return;
+    said.set(text, now);
+    notify({ title: text, level: "error" });
   }
   // What the owner asked for didn't work: said even if it said so before. A missing tool also looks again.
   failed(prefix, e, cx) {
-    this.noteText = null; this.note = `${prefix}${e?.message ?? e}`;
+    const text = `${prefix}${e?.message ?? e}`;
+    this.said?.delete(text); this.note = text;
     if (e?.tool && cx) this.checkSetup(cx, true);
   }
 
@@ -125,7 +136,7 @@ export default class Bots extends View {
       } catch (e) {
         if (!this.watchWait) this.note = `Can't watch your bots folder for changes; trying again. ${e?.message ?? e}`;
         this.watchWait = Math.min(60000, (this.watchWait || 2500) * 2);
-        cx.timer.after(this.watchWait, (cx) => { this.watch(cx); cx.spawn((cx) => this.reload(cx)); });
+        this.watchAt = Date.now() + this.watchWait; // init's timer picks it up
         cx.notify();
       }
     });
@@ -140,7 +151,7 @@ export default class Bots extends View {
     const turn = this.take("upkeep", HANG.upkeep);
     if (!turn) return; // the last one is still at it: two would send mail and start runs twice
     cx.spawn(async (cx) => {
-      try { await this.keepGoing(cx); }
+      try { await this.keepGoing(cx, turn); }
       catch (e) { this.note = `Upkeep didn't finish: ${e?.message ?? e}`; }
       finally { turn.done(); cx.notify(); }
     });
@@ -151,7 +162,8 @@ export default class Bots extends View {
   watchSetup(cx) {
     this.checkSetup(cx, false);
     cx.timer.every(2000, (cx) => {
-      const broken = !Env.envNow() || setupProblems().length > 0;
+      if (this.setup.copied && Date.now() - this.setup.copiedAt >= 2000) { this.setup.copied = null; cx.notify(); }
+      const broken = !Env.envNow() || setupProblems(this).length > 0;
       if (Date.now() - (this.setupAt ?? 0) >= (broken ? 10000 : 300000)) this.checkSetup(cx, true);
     });
   }
@@ -194,10 +206,12 @@ export default class Bots extends View {
       this.setupAt = 0; // look again soon
     });
   }
-  async copySetup(key, command, cx) {
-    if (!(await copyWorked(command))) return;
-    this.setup = { ...this.setup, copied: key };
-    cx.timer.after(2000, (cx) => { if (this.setup.copied === key) this.setup.copied = null; cx.notify(); });
+  copySetup(key, command, cx) {
+    cx.spawn(async (cx) => {
+      if (!(await copyWorked(command))) return;
+      this.setup = { ...this.setup, copied: key, copiedAt: Date.now() }; // watchSetup's timer takes "Copied" down
+      cx.notify();
+    });
     cx.notify();
   }
   // Claude Code asks to sign in by itself when it starts: it gets a terminal, which is shown.
@@ -276,12 +290,14 @@ export default class Bots extends View {
 
   // Every half minute: what bots asked of the app, schedules and their runs, mail, workers, the
   // journal, usage limits, idle agents, and the two runs a bot makes on its own (Look around, tidying its memory).
-  async keepGoing(cx) {
+  async keepGoing(cx, turn) {
+    const lost = () => turn && !turn.mine(); // a later upkeep took over: two would send mail and start runs twice
     const awake = !(this.settleUntil > Date.now());
     const projects = this.projects();
     try { await S.writeRoster(this.bots); await W.writeProjects(this.bots, projects); } catch {}
-    for (const g of this.groups ?? []) { try { await G.tick(g, this.bots); } catch {} }
+    for (const g of this.groups ?? []) { if (lost()) return; try { await G.tick(g, this.bots); } catch {} }
     for (const b of this.bots) {
+      if (lost()) return;
       const open = { name: `bots.open-${b.slug}` };
       try {
         for (const d of await W.processRequests(b)) if (d.kind === "offer") notify({ title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
@@ -336,7 +352,7 @@ export default class Bots extends View {
     if (l.reset == null || Date.now() < l.reset) return;
     if (!l.continued && !b.paused) {
       setShared("bots.limit", { ...all, [b.slug]: { ...l, continued: true } });
-      await S.send(b, "[Herdr limit]\nContinue where you left off.", l.chat);
+      await this.sendTo(b, "[Herdr limit]\nContinue where you left off.", l.chat);
     } else if (Date.now() > l.reset + 600000) { const { [b.slug]: _gone, ...rest } = all; setShared("bots.limit", rest); }
   }
 
@@ -637,6 +653,8 @@ export default class Bots extends View {
   dragMove(e, cx) {
     const d = this.drag;
     if (!d || !e?.position) return;
+    // Back from past the edge: a release out there is never heard, so only a button still held goes on.
+    if (d.leftAt) { if (e.pressed_button !== "left") return this.dragCancel(cx); d.leftAt = null; }
     const dy = e.position.y - d.y0;
     if (!d.active && Math.abs(dy) < 5) return;
     const list = this.entries(), heights = list.map((x) => ROW + (x.kind === "bot" ? nestedCount(this, x.b) * SUB : 0));
@@ -659,8 +677,6 @@ export default class Bots extends View {
     const d = this.drag;
     if (!d) return;
     if (!inside) { if (d.active) d.leftAt = Date.now(); else this.dragCancel(cx); }
-    else if (d.leftAt && Date.now() - d.leftAt > 5000) this.dragCancel(cx);
-    else d.leftAt = null;
   }
 
   // Puts one row at a place in the manual order (the first move writes an order for every row).
@@ -958,7 +974,8 @@ export default class Bots extends View {
     // Any other agent's chat is its screen: what was typed to it shows there.
     if (S.driverOf(b) === "screen") this.pending = this.pending.filter((p) => !p.sent);
     // While it is still being sent (starting an agent takes a while), only a very long wait counts.
-    const due = this.pending.filter((p) => p.sent || now - p.at > 2 * ANSWER_MS);
+    // One brought back by switching here is judged only once the conversation has been read again.
+    const due = this.pending.filter((p) => p.after == null && (p.sent || now - p.at > 2 * ANSWER_MS));
     let back = [], why = "";
     if (st === null) {
       this.goneAt ??= now;
@@ -1005,6 +1022,7 @@ export default class Bots extends View {
   unstash() {
     const key = `${this.sel}/${this.chat}`;
     this.msg.set_value(this.drafts[key] ?? ""); this.pending = this.waiting[key] ?? [];
+    for (const p of this.pending) p.after = this.loadSeq ?? 0;
     this.goneAt = null; this.chatLimit = null;
   }
   keepReply() { if (this.sel && this.item != null) this.replyDrafts[`${this.sel}#${this.item}`] = this.reply.value(); }
@@ -1098,7 +1116,7 @@ export default class Bots extends View {
       if (turn) {
         try {
           const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
-          await S.send(b, `${kickoff(tp)}${b.kick ? `\n\n${b.kick}` : ""}`);
+          await this.sendTo(b, `${kickoff(tp)}${b.kick ? `\n\n${b.kick}` : ""}`);
           if (b.kick) await S.saveMeta(b, { kick: null });
         } catch (e) { this.failed(`Couldn't start ${b.name}: `, e, cx); }
         finally { turn.done(); }
@@ -1163,6 +1181,7 @@ export default class Bots extends View {
         const now = this.bot;
         if (seq !== this.loadSeq || !now || `${now.slug}/${this.chat}/${S.chatsOf(now).find((c) => c.id === this.chat)?.session}` !== key) return;
         this.seeSent(items);
+        for (const p of this.pending) if (p.after != null && seq > p.after) delete p.after;
         const tail = (list) => `${list[list.length - 1]?.id}/${list[list.length - 1]?.text}`;
         // The same conversation keeps the same list, so what was worked out from it is kept too.
         if (this.loadedKey !== key || items.length !== this.items.length || tail(items) !== tail(this.items)) {
@@ -1184,6 +1203,15 @@ export default class Bots extends View {
     });
   }
 
+  // Every send goes through here, so "Try again" knows one is still on its way.
+  async sendTo(b, text, chat = S.HOME, opts) {
+    const key = `${b.slug}/${chat}`, sending = (this.sending ??= {});
+    sending[key] = (sending[key] ?? 0) + 1;
+    try { return await S.send(b, text, chat, opts); }
+    finally { if (!--sending[key]) delete sending[key]; }
+  }
+  isSending(b, chat) { return Boolean(this.sending?.[`${b.slug}/${chat}`]); }
+
   sendMsg(cx) {
     const b = this.bot;
     const text = this.msg.value().trim();
@@ -1198,7 +1226,7 @@ export default class Bots extends View {
     this.pending.push(entry);
     this.note = null; this.toBottom = true; this.menu = null;
     cx.spawn(async (cx) => {
-      try { await S.send(b, text, chat, { owner: true }); entry.sent = Date.now(); }
+      try { await this.sendTo(b, text, chat, { owner: true }); entry.sent = Date.now(); }
       catch (e) {
         this.pending = this.pending.filter((p) => p !== entry);
         if (this.waiting[key]) this.waiting[key] = this.waiting[key].filter((p) => p !== entry);
@@ -1211,10 +1239,14 @@ export default class Bots extends View {
   }
 
   // An agent that doesn't come up is ended and started again, with the same message.
-  retryStart(b, cx) {
+  // `shown`: the terminal the pressed card was about (null: there was none).
+  retryStart(b, cx, shown = null) {
+    const chat = this.chat;
+    // A send still on its way would arrive twice; a terminal that appeared since is not the one to end.
+    if (this.isSending(b, chat) || (S.term(b, chat)?.address ?? null) !== shown) return;
     const turn = this.take("retry", HANG.act);
     if (!turn) return;
-    const chat = this.chat, text = this.pending.map((p) => p.text).join("\n");
+    const text = this.pending.map((p) => p.text).join("\n");
     cx.spawn(async (cx) => {
       try {
         const t = S.term(b, chat);
@@ -1224,7 +1256,7 @@ export default class Bots extends View {
         if (this.sel !== b.slug || this.chat !== chat) return;
         this.pending = [];
         if (text) this.deliver(b, chat, text, cx);
-        else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await S.send(b, kickoff(b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null));
+        else if (chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, kickoff(b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null));
       } catch (e) { if (text) this.giveBack(`${b.slug}/${chat}`, text); this.failed("Couldn't start it again: ", e, cx); }
       finally { turn.done(); }
       cx.notify();
@@ -1372,7 +1404,7 @@ export default class Bots extends View {
   retryKickoff(b, cx) {
     this.act(cx, async () => {
       const tp = b.template ? (await loadTemplates()).templates.find((x) => x.id === b.template) : null;
-      await S.send(b, kickoff(tp));
+      await this.sendTo(b, kickoff(tp));
     }, `kick-${b.slug}`);
   }
   // The card a bot's proposal makes: create it (the New bot dialog, filled in), or let it go.

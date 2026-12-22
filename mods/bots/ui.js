@@ -150,18 +150,20 @@ export async function openPath(target) {
 // ---- what is missing before bots can run (env.js) ----
 
 /** What stands between the owner and a running bot: required tools that are missing, and Claude Code signed out. */
-export function setupProblems() {
+export function setupProblems(v) {
   let env = null;
   try { env = Env.envNow(); } catch {}
   if (!env) return [];
   const out = (env.missing ?? []).map((key) => ({ key, name: key, ...env.tools?.[key] })).filter((x) => x.required !== false && x.ok !== true);
-  if (env.signedIn === false && !out.some((x) => x.key === "claude")) out.push({ key: "signin", signIn: true });
+  // Signed out matters only if something runs on Claude Code.
+  const needed = env.tools?.claude?.required !== false || (v?.bots ?? []).some((b) => (b.agent ?? "claude") === "claude");
+  if (env.signedIn === false && needed && !out.some((x) => x.key === "claude")) out.push({ key: "signin", signIn: true });
   return out;
 }
 
 const SETUP_ROW = 62, PROBLEMS_ROW = 40;
 /** What the sidebar's setup cards add to its height. */
-export const setupHeight = (v) => setupProblems().length * SETUP_ROW + (v.problems?.length ? PROBLEMS_ROW : 0);
+export const setupHeight = (v) => setupProblems(v).length * SETUP_ROW + (v.problems?.length ? PROBLEMS_ROW : 0);
 
 /**
  * The cards for what is missing, as a list (empty when all is well). `where`: "side" (one compact
@@ -169,7 +171,7 @@ export const setupHeight = (v) => setupProblems().length * SETUP_ROW + (v.proble
  * `v` (main.js) does what the buttons say.
  */
 export function setupCard(v, t, where) {
-  const problems = setupProblems(), state = v.setup ?? {};
+  const problems = setupProblems(v), state = v.setup ?? {};
   const unread = v.problems ?? [];
   if (!problems.length && !unread.length) return [];
   const title = (x) => (x.signIn ? "Claude Code isn't signed in" : x.path ? `${x.name} needs an update` : `${x.name} is missing`);

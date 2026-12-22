@@ -272,7 +272,7 @@ function chat(v, b, t) {
     const a = x.address, who = x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? `${b.name}'s automation run` : b.name;
     const open = button(`peek-${a}`, "Open terminal", t, () => v.peek(a));
     const own = a === mine?.address;
-    const again = own ? [button(`retry-${a}`, "Try again", t, (cx) => v.retryStart(b, cx))] : [];
+    const again = own && !v.isSending(b, v.chat) ? [button(`retry-${a}`, "Try again", t, (cx) => v.retryStart(b, cx, a))] : [];
     const late = own && st === "starting" && v.startingAt?.[a] != null && Date.now() - v.startingAt[a] > SLOW_START;
     if (v.asks[a] === "trust") { cards++; rows.push(card(`trust-${a}`, `Let ${who} work in its folder?`,
       `Claude Code asks this once for a new folder. It will be able to read, edit and run files in ${String(x.cwd ?? b.home).replace(home(), "~")}.`, false,
@@ -285,9 +285,9 @@ function chat(v, b, t) {
         [open, button(`perm-no-${a}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(a, false), `perm-${a}`)), button(`perm-yes-${a}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(a, true), `perm-${a}`), true)])
       : card(`perm-${a}`, `${who} needs you`, "It is waiting for your answer in its terminal.", false, [open])); }
   }
-  // Still being started, with no terminal to open yet.
+  // Still being started, with no terminal to open yet. The send is on its way: nothing to press.
   if (!mine && v.pending.some((p) => !p.sent && Date.now() - p.at > SLOW_START)) { cards++; rows.push(card("starting-slow", `${b.name} is taking long to start`,
-    `${S.agentName(S.agentOf(b))} hasn't started yet.`, false, [button("retry-start", "Try again", t, (cx) => v.retryStart(b, cx))])); }
+    `${S.agentName(S.agentOf(b))} hasn't started yet. Your message is still being sent.`, false, [])); }
   if (v.chat === S.HOME) for (const o of v.offers ?? []) {
     cards++;
     rows.push(row(v_flex().id(`offer-${o.id}`).my(8).p(12).gap(6).rounded(10).border_1().border_color(t.border).bg(t.surface)
