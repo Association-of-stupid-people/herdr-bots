@@ -18,7 +18,7 @@ import { exec, isAbsolute, powershell, IS_WINDOWS } from "./win.js";
 import { need } from "./env.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
-  isoNow, driverOf, listItems, patchItem, chatsOf, limitOf, claim, recover, update, failed, samePath, HOME, STATUS_NAMES } from "./store.js";
+  isoNow, driverOf, listItems, patchItem, reassignItem, chatsOf, limitOf, claim, recover, update, failed, samePath, HOME, STATUS_NAMES } from "./store.js";
 import { uuid, identity, MEMORY_CAP, LOOK_AROUND } from "./bot.js";
 export { LOOK_AROUND };
 import { mail } from "./mail.js";
@@ -205,7 +205,7 @@ async function hintFor(b, w, kind) {
 }
 
 // The pull request of a worker's branch, as one line: "PR #12: CI green, approved". Needs `gh`; null without one.
-async function prOf(folder, branch) {
+export async function prOf(folder, branch) {
   const gh = await resolve("gh");
   if (!isAbsolute(gh)) return null;
   const r = await exec(gh, ["pr", "view", branch, "--json", "number,state,isDraft,url,reviewDecision,statusCheckRollup"], { cwd: folder, timeout: 20000 });
@@ -542,18 +542,28 @@ const block = (name, body) => `BEGIN ${name}\n${body}\nEND ${name}`;
 export const tidyState = (b) => readState(`${stateDir(b)}/tidy.json`, { last: 0, slot: 0, failures: 0 });
 const saveTidy = async (b, state) => { await exec("mkdir", ["-p", stateDir(b)]); await put(`${stateDir(b)}/tidy.json`, JSON.stringify(state) + "\n"); };
 
-// The night a tidy-up belongs to: the latest 3 AM that has passed.
-function night(now = new Date()) {
-  const d = new Date(now); d.setHours(3, 0, 0, 0);
+/** The time of day memory upkeep starts, "HH:MM" local: bot.json `tidy_at`, 3 AM unless the owner chose another. */
+export const tidyAt = (b) => (/^([01]\d|2[0-3]):[0-5]\d$/.test(b.tidy_at ?? "") ? b.tidy_at : "03:00");
+/** That time as a line says it: "3 AM", "1:30 PM". */
+export function tidyAtLabel(b) {
+  const [h, m] = tidyAt(b).split(":").map(Number);
+  return `${h % 12 || 12}${m ? `:${String(m).padStart(2, "0")}` : ""} ${h < 12 ? "AM" : "PM"}`;
+}
+// The turn a tidy-up belongs to: the latest time it was set to start that has passed.
+function night(b, now = new Date()) {
+  const [h, m] = tidyAt(b).split(":").map(Number);
+  const d = new Date(now); d.setHours(h, m, 0, 0);
   if (d.getTime() > now.getTime()) d.setDate(d.getDate() - 1);
   return d.getTime();
 }
 
-/** True when memory upkeep is on for the bot and due: from 3 AM, once a night or once a week, unless this night's turn was already taken. */
+/** True when memory upkeep is on for the bot and due: from its time (3 AM), once a day or once a week, unless this turn was already taken. */
 export async function tidyDue(b) {
   if (!b.tidy || b.tidy === "off" || b.paused || driverOf(b) !== "claude") return false;
-  const state = await tidyState(b), slot = night();
+  const state = await tidyState(b), slot = night(b);
   if ((state.slot ?? 0) >= slot) return false;
+  // The time was moved later in a day that already had its run: not a second one that day.
+  if (state.slot && (state.at ?? "03:00") !== tidyAt(b) && state.slot >= new Date(slot).setHours(0, 0, 0, 0)) return false;
   if (state.limitedUntil && state.limitedUntil > Date.now()) return false;
   return !(b.tidy === "weekly" && state.last && slot - state.last < 6 * 86400000);
 }
@@ -602,9 +612,17 @@ function checkDraft(before, draft) {
     if (copied.some((l) => l === undefined)) return { refused: "It filed a line MEMORY.md doesn't have." };
     topics.set(name, copied);
   }
+  // Past a night's limit the first lines are filed, and the rest stay in MEMORY.md for the next.
+  let room = TIDY.filed;
+  const unfiled = [];
+  for (const [name, lines] of topics) {
+    const kept = lines.filter((l) => l.startsWith("# ") || (room > 0 ? (room--, true) : (unfiled.push(l), false)));
+    if (kept.some((l) => !l.startsWith("# "))) topics.set(name, kept); else topics.delete(name);
+  }
   const filedLines = [...topics.values()].flat().filter((l) => !l.startsWith("# "));
-  if (filedLines.length > TIDY.filed) return { refused: "It filed too many lines for one night." };
-  const diff = change(before, index);
+  const replacing = new Set(draft.replaced.map((l) => keyOf(l)));
+  const whole = unfiled.length ? apply(index, { added: unfiled.filter((l) => !replacing.has(keyOf(l))) }) : index;
+  const diff = change(before, whole);
   const undated = new Set(parseFacts(before).filter((f) => f.date === null).map((f) => f.key)); // never taken out
   const removed = diff.removed.filter((x) => !undated.has(x.key));
   const filed = new Set(filedLines.map((l) => keyOf(l)));
@@ -627,7 +645,7 @@ export async function tidyUp(b) {
   let state = await tidyState(b);
   const startedAt = Date.now();
   // This night's turn is taken before the run: a run that fails is not tried again until the next night.
-  state = { ...state, slot: startedAt };
+  state = { ...state, slot: startedAt, at: tidyAt(b) };
   await saveTidy(b, state);
   const path = `${b.home}/MEMORY.md`;
   const before = (await readTextFile(path)) ?? "";
@@ -758,7 +776,7 @@ export async function dropOffer(b, id) { await update(`${stateDir(b)}/offers.jso
  * around change is saved, and a new Home Chat starts once its turn has ended. Returns what happened,
  * for the owner to be told: [{ kind: "offer" | "look" | "newchat", ... }].
  */
-export async function processRequests(b) {
+export async function processRequests(b, bots = []) {
   const dir = `${b.home}/requests`, did = [];
   await recover(dir, "doing");
   // A new Home Chat asked for long ago must not end today's conversation.
@@ -779,6 +797,16 @@ export async function processRequests(b) {
         await exec("mkdir", ["-p", stateDir(b)]);
         await update(`${stateDir(b)}/offers.json`, (now) => [...now, offer].slice(-5));
         did.push({ kind: "offer", offer });
+      } else if (/^reassign[\w-]*\.json$/.test(name)) {
+        const want = String(data.to ?? "").trim().toLowerCase();
+        const to = want === "owner" ? "owner" : bots.find((x) => x.name.toLowerCase() === want || x.slug === want);
+        const item = (await listItems(b)).find((i) => i.n === Number(data.item));
+        const why = !item ? `You have no item ${data.item}.` : !to ? `There is no bot named "${data.to}" (bots.md lists them; "owner" hands it to your owner).` : "";
+        try {
+          if (why) throw new Error(why);
+          await reassignItem(b, item, to, { by: "bot", why: String(data.note ?? "").trim().slice(0, 300) });
+          did.push({ kind: "reassign", n: item.n, to: to === "owner" ? "you" : to.name });
+        } catch (e) { await mail(b, `[Herdr from Herdr · status] Item ${data.item} was not handed on. ${e?.message ?? e}`); }
       } else if (name === "look-around.json" && !LOOK_AROUND) {
         // Taken off the disk, its settings left as they were; the bot hears once, with its next message.
         const told = `${stateDir(b)}/look-off`;

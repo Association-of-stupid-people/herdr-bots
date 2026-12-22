@@ -45,7 +45,7 @@ export function renderRoom(v, t) {
         .when(Boolean(m.took), (el) => el.child(div().text_size(12).child(`Worked for ${span(m.took)}`)))
         .when(!b, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Member removed")))
         .child(div().flex_1())
-        .when(Boolean(b), (el) => el.child(iconButton(`rm-reply-${m.id}`, "corner-up-left", t, (cx) => { v.roomMsg.set_value(`@${m.author.name} ${v.roomMsg.value()}`); v.roomMsg.focus(); cx.notify(); }).tooltip(`Reply to ${m.author.name}`))))
+        .when(Boolean(b), (el) => el.child(iconButton(`rm-reply-${m.id}`, "corner-up-left", t, (cx) => { v.roomMsg.set_value(G.replyTo(m.author.name, v.roomMsg.value(), v.bots.map((x) => x.name))); v.roomMsg.focus(); cx.notify(); }).tooltip(`Reply to ${m.author.name}`))))
       .child(div().pl(28).text_size(13.5).child(md(`rm-${m.id}`, m.text)))));
     } catch (e) { rows.push(row(div().py(4).text_size(12).text_color(t.ansi1).child(`Couldn’t draw this message: ${e?.message ?? e}`))); }
   }

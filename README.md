@@ -39,7 +39,7 @@ The bot in these pictures ("Scout") is a made-up demo bot.
 
 - The Herdr desktop app (`herdr-app`) with herdr-core (`hc`), on macOS or Windows. Start Herdr once so `~/.config/herdr-app` exists. The installer cannot install Herdr.
 - [Claude Code](https://claude.com/claude-code) (`claude`), signed in. Bots run on it by default. The installer can install it for you.
-- On Windows: Git for Windows, for its Unix tools (`sh`, `cp`, `tail`, ...). The installer can fetch a private copy, without admin rights. Picking or pasting a bot picture uses macOS tools and is not available on Windows yet.
+- On Windows: Git for Windows, for its Unix tools (`sh`, `cp`, `tail`, ...). The installer can fetch a private copy, without admin rights.
 - Optional: `git` for your projects; OpenCode or oh-my-pi (`omp`) for bots on those agents; `gh` for pull-request state on workers.
 
 ## Install
@@ -113,7 +113,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 
 - A bot with **Full access** edits files and runs commands without asking. Give it only to bots you trust, with folders you are happy for them to change. The permission levels are in each bot's Settings.
 - Bots never get your secrets from this mod. Do not put API keys in `SOUL.md`, `MEMORY.md` or `tools.json`: those are plain files. The memory guard refuses lines that look like secrets, but it is a guard, not a vault.
-- *Look around* is switched off in 0.2.0, until its read-only guard has had another security check.
+- *Look around* is switched off (since 0.2.0), until its read-only guard has had another security check.
 
 ## Troubleshooting
 
@@ -149,7 +149,7 @@ Thư mục không do installer đặt vào, và layout khác với bản đi kè
 
 **Gỡ:** `./install.sh --uninstall` (Windows: `.\install.cmd -Uninstall`) (bot của bạn trong `~/.herdr/bots` được giữ nguyên).
 
-**Look around:** đang tắt hoàn toàn trong 0.2.0, cho đến khi lớp chặn "chỉ đọc" của nó được kiểm tra bảo mật lại.
+**Look around:** đang tắt hoàn toàn (từ 0.2.0), cho đến khi lớp chặn "chỉ đọc" của nó được kiểm tra bảo mật lại.
 
 **Lưu ý an toàn:** bot đặt quyền **Full access** sẽ sửa file và chạy lệnh mà không hỏi, chỉ cấp cho bot bạn tin. Đừng ghi API key vào `SOUL.md`, `MEMORY.md` hay `tools.json`.
 

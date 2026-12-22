@@ -32,7 +32,7 @@ Written 2026-11-24, after rebuilding the mod against three audits of Orca's sour
 
 ## Different on purpose
 
-- **Look around is switched off in 0.2.0**, until its read-only guard has had another security check.
+- **Look around is switched off** (since 0.2.0), until its read-only guard has had another security check.
 - **Memory upkeep is off until turned on** (Orca: on). Each run uses the owner's plan.
 - **The hover card opens from a bot's picture**, not its whole row, and an item row shows a plain
   tooltip: nothing here could confirm that a press passes through a hover card.

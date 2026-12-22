@@ -402,7 +402,11 @@ export function send(b, message, chat = HOME, opts = {}) {
     if (chat !== HOME) {
       let meta = null;
       try { meta = JSON.parse((await readTextFile(`${b.home}/bot.json`)) ?? "null"); } catch {}
-      if (meta && !allChats({ ...b, ...meta }).some((c) => c.id === chat)) return send(b, message, HOME, opts);
+      if (meta && !allChats({ ...b, ...meta }).some((c) => c.id === chat)) {
+        // Closed for being finished or quiet: what is sent to it opens it again. Removed: the Home Chat.
+        if (!closedChats({ ...b, ...meta }).some((c) => c.id === chat)) return send(b, message, HOME, opts);
+        await reopenChat(b, chat);
+      }
     }
     // Before anything is written or started: is what it takes there? (NotReady says what to do.)
     const agent = driverOf(b) === "screen" ? agentOf(b) : driverOf(b);
@@ -700,6 +704,27 @@ export async function removeChat(b, chat) {
   await saveMeta(b, (now) => ({ chats: (now.chats ?? []).filter((c) => c.id !== chat) }));
 }
 
+// A side chat that is finished or quiet is closed, not removed: its run ends and it moves from
+// bot.json `chats` to `closed`, with its session, so it opens again as it was (care.js decides which).
+/** The bot's closed chats its agent can still open, oldest closed first. */
+export const closedChats = (b) => (Array.isArray(b.closed) ? b.closed : []).filter((c) => c.agent === agentOf(b));
+export async function closeChat(b, chat) {
+  if (chat === HOME) return;
+  await stop(b, chat);
+  await saveMeta(b, (now) => {
+    const c = (now.chats ?? []).find((x) => x.id === chat);
+    return c ? { chats: now.chats.filter((x) => x !== c), closed: [...(now.closed ?? []).filter((x) => x.id !== chat), { ...c, agent: agentOf(b), closedAt: isoNow() }] } : {};
+  });
+}
+export async function reopenChat(b, chat) {
+  await saveMeta(b, (now) => {
+    const c = (now.closed ?? []).find((x) => x.id === chat);
+    if (!c) return {};
+    const { agent: _a, closedAt: _c, ...back } = c;
+    return { closed: now.closed.filter((x) => x !== c), chats: [...(now.chats ?? []).filter((x) => x.id !== chat), { ...back, reopenedAt: Date.now() }] };
+  });
+}
+
 /** Where a deleted bot's folder is kept: ~/.herdr/bots-removed. */
 export const removedDir = () => `${home()}/.herdr/bots-removed`;
 /**
@@ -982,6 +1007,7 @@ export async function listItems(b, live = new Set(), listed = null) {
       close_note: data.close_note ? String(data.close_note) : "",
       asks: status === "needs_you" ? asks : [], ask: status === "needs_you" ? asks[0] ?? null : null,
       snoozed, stale, chat: data.chat ? String(data.chat) : HOME,
+      assignee: data.assignee === "owner" ? "owner" : "", // handed back: the bot leaves it alone
       links: Array.isArray(data.links) ? data.links.map(String).slice(0, ITEM_LIMITS.links) : [],
       activity: Array.isArray(data.activity) ? data.activity.filter((a) => a && a.text).map((a) => ({ at: a.at ? String(a.at) : "", text: String(a.text), by: ["bot", "owner", "herdr"].includes(a.by) ? a.by : "" })) : [],
     };
@@ -994,7 +1020,7 @@ export async function listItems(b, live = new Set(), listed = null) {
  * `workers`: work.js `listWorkers`.
  */
 export async function writeDigest(b, items, workers = []) {
-  const line = (i) => `- #${i.n} ${i.title}${i.status === "needs_you" && i.ask ? ` — asked: ${i.ask.question}` : ""}${i.status === "waiting" && i.waiting_on ? ` — waiting on: ${i.waiting_on}` : ""}${i.snoozed ? ` — snoozed until ${isoNow(new Date(i.snoozed)).replace("T", " ").slice(0, 16)}` : ""}${i.stale ? " — stale" : ""}${i.close_note ? ` — ${i.status}: ${i.close_note}` : ""}`;
+  const line = (i) => `- #${i.n} ${i.title}${i.status === "needs_you" && i.ask ? ` — asked: ${i.ask.question}` : ""}${i.status === "waiting" && i.waiting_on ? ` — waiting on: ${i.waiting_on}` : ""}${i.snoozed ? ` — snoozed until ${isoNow(new Date(i.snoozed)).replace("T", " ").slice(0, 16)}` : ""}${i.assignee ? " — handed to your owner: leave it" : ""}${i.stale ? " — stale" : ""}${i.close_note ? ` — ${i.status}: ${i.close_note}` : ""}`;
   const open = items.filter((i) => i.status !== "done" && i.status !== "canceled").sort((x, y) => x.n - y.n);
   const shut = items.filter((i) => i.status === "done" || i.status === "canceled").slice(0, 20);
   const part = (title, list) => (list.length ? [`## ${title}`, ...list.map(line), ""] : []);
@@ -1038,7 +1064,7 @@ export async function answerItem(b, item, answers) {
     left = rest.length;
     d.ask = rest.length ? rest : null;
     if (!rest.length) d.status = "working"; // nothing left to decide
-    d.snoozed_until = null;
+    d.snoozed_until = null; delete d.assignee;
     note(d, { by: "owner", text: lines });
   });
   await tell(b, `[Herdr item #${item.n} answered] ${lines}\n\n${left
@@ -1052,6 +1078,7 @@ export async function commentItem(b, item, text) {
   await patchItem(b, item, (d) => {
     note(d, { by: "owner", text });
     if (replied) { d.status = "working"; d.ask = null; }
+    delete d.assignee; // the owner writes to the bot about it: it is the bot's again
     if (d.snoozed_until) { d.snoozed_until = null; note(d, { by: "herdr", text: "Back from snooze early" }); }
   });
   await tell(b, `[Herdr item #${item.n} comment] ${text}${replied
@@ -1074,7 +1101,7 @@ export async function setItemStatus(b, items, status, note_ = "") {
     const was = item.status === "done" || item.status === "canceled";
     const verb = VERBS[status] ?? (was ? `reopened it as ${STATUS_NAMES[status]}` : `moved it to ${STATUS_NAMES[status]}${note_ ? `: "${note_}"` : ""}`);
     await patchItem(b, item, (d) => {
-      d.status = status; d.snoozed_until = null;
+      d.status = status; d.snoozed_until = null; delete d.assignee;
       if (status !== "needs_you") d.ask = null;
       if (status === "done" || status === "canceled") d.close_note = note_ || d.close_note || null;
       if (status === "waiting") d.waiting_on = note_;
@@ -1102,6 +1129,73 @@ export async function snoozeItem(b, items, until) {
       d.snoozed_until = until ? isoNow(new Date(until)) : null;
       note(d, { by: "owner", text: until ? `snoozed this until ${isoNow(new Date(until)).replace("T", " ").slice(0, 16)}` : "unsnoozed this" });
     });
+  }
+}
+
+// ---- handing an item on ----
+
+const HELD_BY_WORKER = ["requested", "starting", "running", "asked"];
+/**
+ * Hands an item of `from` to another bot (`to`: that bot) or back to the owner (`to`: "owner").
+ * Returns { slug, n }: where it is now. The file is renamed aside first and removed only once the
+ * copy is written, so a handover cut short neither loses nor doubles it (see recoverMoves).
+ * `by`: "owner" (the app) or "bot" (requests/reassign.json); `why` rides along.
+ */
+export async function reassignItem(from, item, to, { by = "owner", why: reason = "" } = {}) {
+  const workers = await readJsonDir(`${from.home}/workers`);
+  if (workers.some((w) => Number(w.data.item) === item.n && HELD_BY_WORKER.includes(w.data.status ?? "requested")))
+    throw new Error(`A worker is still on #${item.n}. Stop it, or let it finish, then hand the item on.`);
+  const more = reason ? ` ${reason}` : "";
+  if (to === "owner") {
+    await patchItem(from, item, (d) => {
+      d.assignee = "owner"; d.status = "needs_you"; d.ask = null; d.waiting_on = null; d.snoozed_until = null;
+      note(d, { by, text: `handed this ${by === "bot" ? "to you" : "back to yourself"}${reason ? `: ${reason}` : ""}` });
+    });
+    if (by === "owner") await tell(from, `[Herdr from Herdr · status] Your owner took item ${item.n} "${item.title}" back.${more} Stop work on it and remove any wait you set for it; leave it to them.`, item.chat);
+    return { slug: from.slug, n: item.n };
+  }
+  if (to.slug === from.slug) return { slug: from.slug, n: item.n };
+  const dir = `${from.home}/items`, src = `${dir}/${item.file}`, moving = `${dir}/.moving-${item.file}`;
+  if (!(await claim(src, moving))) throw new Error(`#${item.n} just changed. Try again.`);
+  let n;
+  try {
+    const raw = await readTextFile(moving);
+    const data = JSON.parse(raw);
+    data.handoff = { id: uuid(), from: from.slug, n: item.n, to: to.slug };
+    await writeTextFile(moving, JSON.stringify(data, null, 2) + "\n", raw);
+    await exec("mkdir", ["-p", `${to.home}/items`]);
+    const there = (await listDirs([`${to.home}/items`]))?.get(`${to.home}/items`);
+    if (!there) throw new Error(`Couldn't read ${to.name}'s items.`);
+    n = Math.max(0, ...there.map((f) => Number(/^(\d+)\b/.exec(f.file)?.[1] ?? 0))) + 1;
+    const copy = { ...data, n, chat: undefined, assignee: undefined, snoozed_until: null };
+    note(copy, { by, text: `handed over from ${from.name}${reason ? `: ${reason}` : ""}` });
+    for (let i = 0; ; i++, n++) {
+      try { await writeTextFile(`${to.home}/items/${n}.json`, JSON.stringify({ ...copy, n }, null, 2) + "\n", null); break; }
+      catch (e) { if (i >= 5) throw e; } // the bot made one with that number meanwhile
+    }
+  } catch (e) {
+    await exec("mv", ["-n", "--", moving, src]);
+    throw e;
+  }
+  await exec("rm", ["-f", "--", moving]);
+  // Both are told; one that can't be doesn't undo the handover.
+  let untold = null;
+  await tell(to, `[Herdr from ${from.name} · status] Item ${n} "${item.title}" is yours now (it was ${from.name}'s item ${item.n}).${more} Read items/${n}.json and take it from there.`).catch((e) => { untold = e; });
+  if (by === "owner") await tell(from, `[Herdr from Herdr · status] Your owner handed item ${item.n} "${item.title}" to ${to.name}. It is off your list: stop work on it and remove any wait you set for it.`, item.chat).catch((e) => { untold ??= e; });
+  if (untold) throw new Error(`#${item.n} is ${to.name}'s now, but not every bot was told. ${untold.message}`);
+  return { slug: to.slug, n };
+}
+/** Ends handovers the app closed in the middle of: the copy is there, so the old file goes; else it comes back. */
+export async function recoverMoves(b, bots) {
+  const dir = `${b.home}/items`;
+  const old = await exec("sh", ["-c", 'for f in "$1"/.moving-*.json; do [ -f "$f" ] && [ -n "$(find "$f" -mmin +10)" ] && printf "%s\\n" "${f##*/}"; done; true', "sh", dir]);
+  for (const file of old.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    let h = null;
+    try { h = JSON.parse(await readTextFile(`${dir}/${file}`))?.handoff ?? null; } catch {}
+    const to = h && bots.find((x) => x.slug === h.to);
+    const arrived = to && (await readJsonDir(`${to.home}/items`)).some((x) => x.data.handoff?.id === h.id);
+    if (arrived) await exec("rm", ["-f", "--", `${dir}/${file}`]);
+    else await exec("mv", ["-n", "--", `${dir}/${file}`, `${dir}/${file.slice(".moving-".length)}`]);
   }
 }
 
