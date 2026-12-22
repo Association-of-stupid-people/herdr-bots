@@ -49,6 +49,7 @@ export function reset(options = {}) {
     timedOut: "reject",    // a program past its timeout: "reject", or "resolve" with code 124
     makeParents: true,     // whether writeTextFile creates missing folders (the real one is unknown)
     env: {},               // extra environment for programs
+    stubs: true,           // on Windows, where.exe names the fake hc and claude
     commands: {},          // name -> (args, options) => result, instead of spawning (also hc's)
     terminals: [], panes: [], spaces: [], agents: [], machines: [], knownAgents: [],
     focused: null, layout: null, props: {}, checking: false, pickFolder: null,
@@ -106,7 +107,7 @@ export function exec(command_, args = [], options = {}) {
   count("exec");
   fake.log.exec.push({ command: command_, args, options });
   return tracked(async () => {
-    const handler = fake.commands[command_] ?? (process.platform === "win32" ? windowsStub(command_) : undefined);
+    const handler = fake.commands[command_] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
     if (handler) return handler(args, options);
     return new Promise((resolve, reject) => {
       const env = programEnv();

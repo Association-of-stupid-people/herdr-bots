@@ -41,7 +41,8 @@ jobs:
           ./install.sh --uninstall
           test ! -e "$HERDR_APP_HOME/mods/bots"
 
-  windows:
+  # Two jobs, so that a failing test does not hide a failing installer, or the other way round.
+  windows-tests:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +52,13 @@ jobs:
         with:
           node-version: 24
       - run: node --test tests/
+
+  windows-install:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Package
         shell: bash
         run: scripts/package.sh
