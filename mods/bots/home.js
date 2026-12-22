@@ -135,8 +135,8 @@ function homeTab(v, b, t) {
       : [...list].sort((x, y) => Number(v.unseen(b, y)) - Number(v.unseen(b, x)) || y.mtime - x.mtime);
     const extra = key === "needs_you" ? asking : [];
     if (!list.length && !extra.length) continue;
-    out.push(header(key, title, list, key === "stale" && !v.foldOf(b, key) ? (v.staleAsk
-      ? h_flex().gap(6).child(small("stale-keep", "Keep", t, (cx) => { v.staleAsk = false; cx.notify(); })).child(small("stale-yes", `Cancel ${list.length}`, t, (cx) => { v.staleAsk = false; v.cancelStale(b, cx); }))
+    out.push(header(key, title, list, key === "stale" && !q && !v.foldOf(b, key) ? (v.staleAsk
+      ? h_flex().gap(6).child(small("stale-keep", "Keep", t, (cx) => { v.staleAsk = false; cx.notify(); })).child(small("stale-yes", `Cancel ${list.length}`, t, (cx) => { v.staleAsk = false; v.cancelStale(b, cx, list); }))
       : small("stale-cancel", "Cancel all", t, (cx) => { v.staleAsk = true; cx.notify(); })) : null));
     // The section's rows slide open and shut: they stay drawn until they have slid away.
     const folded = !q && v.foldOf(b, key), moving = Date.now() - (v.movedAt?.[key] ?? 0) < 190;
@@ -159,7 +159,7 @@ function homeTab(v, b, t) {
         .on_click((_e, cx) => { v.more = { ...(v.more ?? {}), [key]: page + (key === "closed" ? PAGE.closed : 20) }; cx.notify(); }).child(`Show ${Math.min(list.length - page, key === "closed" ? PAGE.closed : 20)} more`));
       tall += 27;
     }
-    if (key === "stale" && v.staleAsk && !folded) out.push(div().px(8).pb(4).text_size(11.5).text_color(t.muted)
+    if (key === "stale" && v.staleAsk && !q && !folded) out.push(div().px(8).pb(4).text_size(11.5).text_color(t.muted)
       .child(`Cancel ${list.length} stale ${list.length === 1 ? "item" : "items"}? Reason sent to the bot: “No activity for ${S.staleDays(b)} days.” Nothing is deleted.`));
     out.push(v_flex().id(`sec-rows-${key}`).flex_none().overflow_hidden().gap(1).h(folded ? 0 : tall).transition("height", QUICK).children(inner));
     } catch (e) { broken(`“${title}”`, e); }
@@ -275,22 +275,21 @@ function homeTab(v, b, t) {
 // One question: its options whole (they wrap), the recommended one first marked. Among several, an
 // answered or skipped one folds to a line that undoes it, and one taking several picks stays open.
 function questionLine(v, b, i, t, q, at, { key, held, several, typing, multi }) {
-  const filled = q.question in held, id = several ? `${at}-` : "";
-  // (A typed answer to one that takes picks folds too, or nothing would show it.)
-  const picks = q.multi && held[q.question] != null && held[q.question].split(", ").every((x) => q.options.some((o) => o.label === x));
-  if (several && filled && !picks) return h_flex().id(`held-${at}`).gap(6).items_start().rounded(6).px(4).py(2).cursor_pointer().hover((s) => s.bg(t.hover))
+  const filled = q.question in held, id = several ? `${at}-` : "", value = held[q.question];
+  // Picks are held as a list (a label may itself hold ", "); a typed answer is words, and folds, or nothing would show it.
+  if (several && filled && !(q.multi && Array.isArray(value))) return h_flex().id(`held-${at}`).gap(6).items_start().rounded(6).px(4).py(2).cursor_pointer().hover((s) => s.bg(t.hover))
     .tooltip("Change").on_click((_e, cx) => { v.unhold(key, q.question); cx.notify(); })
-    .child(div().pt(2).flex_none().child(ic(held[q.question] == null ? "circle-slash" : "check", 12, t.muted)))
-    .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child(`${q.question} → ${held[q.question] ?? "Skipped"}`));
-  const picked = several ? new Set(q.options.map((o) => o.label).filter((l) => ` ${held[q.question] ?? ""},`.includes(` ${l},`))) : multi;
+    .child(div().pt(2).flex_none().child(ic(value == null ? "circle-slash" : "check", 12, t.muted)))
+    .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child(`${q.question} → ${value ?? "Skipped"}`));
+  const picked = several ? new Set(Array.isArray(value) ? value : []) : multi;
+  const aim = () => { v.aims[key] = { question: q.question }; v.reply.focus(); };
   const press = (o) => (e, cx) => {
-    if (e?.modifiers?.alt || e?.modifiers?.shift) { v.askAt = pendingAt(i, held, q); v.reply.set_value(o.label); v.reply.focus(); cx.notify(); return; }
+    if (e?.modifiers?.alt || e?.modifiers?.shift) { v.reply.set_value(o.label); aim(); cx.notify(); return; }
     if (q.multi) {
       const set = new Set(picked); if (set.has(o.label)) set.delete(o.label); else set.add(o.label);
       if (several) v.pickSeveral(b, i, q.question, [...set]); else v.multi = { ...(v.multi ?? {}), [key]: set };
       cx.notify();
-    } else if (several) v.fill(b, i, q.question, o.label, cx);
-    else v.answer(o.label, cx);
+    } else v.fill(b, i, q.question, o.label, cx);
   };
   return v_flex().gap(8)
     .when(Boolean(q.context) && !v.hideAsk, (x) => x.child(div().text_size(12.5).text_color(t.muted).child(TextView.markdown(`ask-ctx-${i.n}-${at}`, q.context).selectable())))
@@ -299,7 +298,7 @@ function questionLine(v, b, i, t, q, at, { key, held, several, typing, multi }) 
         .on_click((_e, cx) => v.fill(b, i, q.question, null, cx)).child("Skip"))))
     .when(q.options.length > 0, (x) => x.child(h_flex().flex_wrap().gap(6).children(q.options.map((o, n) => {
       const best = q.recommended === n, on = picked.has(o.label), col = o.label.length > 28 || Boolean(o.detail);
-      return v_flex().id(`opt-${id}${n}`).max_w_full().px(12).py(col ? 7 : 6).gap(2).rounded(col ? 10 : 18).cursor_pointer().when(col, (y) => y.w_full())
+      return v_flex().id(`opt-${id}${n}`).px(12).py(col ? 7 : 6).gap(2).rounded(col ? 10 : 18).cursor_pointer().when(col, (y) => y.w_full())
         .border_1().border_color(on ? t.accent : best ? t.solid : t.input).bg(best && !q.multi ? t.solid : on ? t.selected : CLEAR)
         .text_size(13).text_color(best && !q.multi ? t.solid_foreground : t.foreground).hover((s) => s.opacity(0.85))
         // A quick reply answers its question; with Alt or Shift its words go to the box instead.
@@ -310,14 +309,12 @@ function questionLine(v, b, i, t, q, at, { key, held, several, typing, multi }) 
         .when(Boolean(o.detail), (y) => y.child(div().text_size(12).opacity(0.75).child(o.detail)));
     }))))
     .child(h_flex().gap(8)
-      .when(!several && q.multi && multi.size > 0, (x) => x.child(button("ask-multi-send", `Answer with ${multi.size}`, t, (cx) => { const text = [...multi].join(", "); v.multi = { ...(v.multi ?? {}), [key]: new Set() }; v.answer(text, cx); }, true)))
-      .child(small(`ask-type-${at}`, several && typing ? "Typing below" : "Type your answer", t, (cx) => { v.askAt = pendingAt(i, held, q); v.reply.focus(); cx.notify(); })));
+      .when(!several && q.multi && multi.size > 0, (x) => x.child(button("ask-multi-send", `Answer with ${multi.size}`, t, (cx) => { const text = [...multi].join(", "); v.multi = { ...(v.multi ?? {}), [key]: new Set() }; v.fill(b, i, q.question, text, cx); }, true)))
+      .child(small(`ask-type-${at}`, several && typing ? "Typing below" : "Type your answer", t, (cx) => { aim(); cx.notify(); })));
 }
-// Where a question stands among those still open: what the reply box answers.
-const pendingAt = (i, held, q) => Math.max(0, i.asks.filter((x) => !(x.question in held)).indexOf(q));
 
 function sendBar(v, b, i, t, held) {
-  const values = Object.values(held), skipped = values.filter((a) => a == null).length, ready = values.length > 0;
+  const values = i.asks.filter((q) => q.question in held).map((q) => held[q.question]), skipped = values.filter((a) => a == null).length, ready = values.length > 0;
   return h_flex().gap(8).items_center()
     .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(skipped ? `${values.length - skipped} answered, ${skipped} skipped` : `${values.length} of ${i.asks.length} answered`))
     .child(button("asks-send", "Send", t, (cx) => { if (ready) v.sendAnswers(b, i, cx); }, true).when(!ready, (el) => el.opacity(0.45)));
@@ -330,13 +327,14 @@ function itemTab(v, b, i, t) {
   const open = all.filter((x) => !closed(x)).sort((x, y) => x.n - y.n), list = closed(i) ? all.filter(closed) : open;
   const at = list.findIndex((x) => x.n === i.n);
   const key = `${b.slug}#${i.n}`, held = v.held?.[key] ?? {}; // question -> the answer not sent yet
-  const pending = i.asks.filter((q) => !(q.question in held));
-  const step = Math.min(v.askAt ?? 0, Math.max(0, pending.length - 1)), ask = pending[step] ?? null;
+  v.pin(i, key);
+  const { q: ask, gone } = v.target(i, key);
   const actor = (a) => (a.by === "owner" ? "You" : a.by === "herdr" ? "Herdr" : b.name);
   const shown = v.earlier?.[key] ?? 12, acts = i.activity;
   const chatTitle = S.chatsOf(b).find((c) => c.id === i.chat)?.title ?? "Home Chat";
   const isLong = (text) => text.length > 500 || text.split("\n").length > 8;
-  const several = i.asks.length > 1;
+  // A held answer keeps the list form: its Send is there even when the other questions went.
+  const several = i.asks.length > 1 || i.asks.some((q) => q.question in held);
   const long = i.description.length > 260 || i.description.split("\n").length > 4;
   const multi = v.multi?.[key] ?? new Set();
   return v_flex().flex_1().min_h(0)
@@ -396,6 +394,7 @@ function itemTab(v, b, i, t) {
         .when(several, (x) => x.child(sendBar(v, b, i, t, held))))))
     .child(v_flex().mx(14).mb(10).p(6).gap(4).flex_none().rounded(12).border_1().border_color(t.input).bg(t.surface)
       .on_drop((e, cx) => { const had = v.reply.value(); v.reply.set_value(`${had}${had && !had.endsWith(" ") ? " " : ""}${(e.paths ?? []).slice(0, 10).map((p) => `@${p}`).join(" ")} `); cx.notify(); })
+      .when(gone, (el) => el.child(div().px(8).text_size(11.5).text_color(t.muted).child("That question is no longer asked. Your text is kept.")))
       .when(Boolean(ask), (el) => el.child(h_flex().id("ask-reply").h(22).px(8).gap(6).items_center().rounded(6).bg(t.background).text_size(11.5).text_color(t.muted).cursor_pointer()
         .on_click((_e, cx) => { v.hideAsk = !v.hideAsk; cx.notify(); })
         .child(div().size(6).rounded(6).flex_none().bg(ORANGE)).child(div().flex_1().truncate().child(`Replying to: ${ask?.question ?? ""}`)).child(div().flex_none().text_color(t.dim).child(v.hideAsk ? "Show question" : "Hide question"))))

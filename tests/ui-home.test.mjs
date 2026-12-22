@@ -65,7 +65,7 @@ test("several questions show at once; one is skipped and one Send takes them all
   assert.ok(texts(el).includes("Which one? → B") && texts(el).includes("When? → Skipped"), texts(el).join("|"));
   assert.ok(texts(el).includes("2 answered, 1 skipped"));
   fire(byId(el, "asks-send"), "on_click", {}, cx);
-  assert.deepEqual(sent, [{ "Which one?": "B", "When?": null, "Who else?": "Kim, Lee" }]);
+  assert.deepEqual(sent, [{ "Which one?": "B", "When?": null, "Who else?": ["Kim", "Lee"] }]);
 });
 
 test("an answer handed to the agent is marked delivered; a queued one is not", async () => {
@@ -104,4 +104,85 @@ test("memory upkeep's time of day is checked and saved", async () => {
   v.sTidyAt.set_value("9:30"); v.saveTidyAt(cx);
   await idle();
   assert.equal(JSON.parse(await readFile(join(dir, "bot.json"), "utf8")).tidy_at, "09:30");
+});
+
+test("Cancel stale counts what it cancels, and is not offered under a search", async () => {
+  const { v, cx, home } = await shown([item(1, { stale: true, title: "Old one" }), item(2, { stale: true, title: "Other" })]);
+  v.setFold(bot("ann"), "stale", false);
+  assert.ok(byId(home(), "stale-cancel"));
+  v.toggleItemSearch(cx); v.itemQuery.set_value("old");
+  assert.ok(!byId(home(), "stale-cancel"));
+  v.toggleItemSearch(cx);
+  let got;
+  v.cancelStale = (_b, _cx, list) => { got = list; };
+  fire(byId(home(), "stale-cancel"), "on_click", {}, cx);
+  const yes = byId(home(), "stale-yes");
+  assert.ok(texts(yes).includes("Cancel 2"));
+  fire(yes, "on_click", {}, cx);
+  assert.deepEqual(got.map((i) => i.n).sort(), [1, 2]);
+});
+
+const q = (question, options = [], multi = false) => ({ question, context: "", options: options.map((label) => ({ label, detail: "" })), recommended: null, multi });
+async function asked(list) {
+  const s = await shown([item(1, { status: "needs_you", asks: list, ask: list[0] })]);
+  s.v.item = 1;
+  const sent = [], comments = [];
+  s.v.sendAnswers = (_b, i) => sent.push({ ...s.v.held["ann#1"] });
+  s.v.comment = (_b, _i, text) => comments.push(text);
+  const change = (next) => { s.v.itemsBy.ann = [item(1, { status: "needs_you", asks: next, ask: next[0] })]; };
+  const type = (text) => { s.v.reply.set_value(text); s.home(); };
+  const send = () => s.v.answer(s.v.reply.value().trim(), s.cx);
+  return { ...s, sent, comments, change, type, send, press: (id) => fire(byId(s.home(), id), "on_click", {}, s.cx) };
+}
+
+test("a held answer whose other question was dropped can still be sent", async () => {
+  const { home, press, change, sent } = await asked([q("One?", ["A"]), q("Two?", ["B"])]);
+  press("opt-0-0");
+  change([q("One?", ["A"])]);
+  assert.ok(byId(home(), "asks-send"));
+  assert.ok(texts(home()).includes("1 of 1 answered"), texts(home()).join("|"));
+  press("asks-send");
+  assert.deepEqual(sent, [{ "One?": "A" }]);
+});
+
+test("a typed answer goes to the question it was asked for, picks held or not", async () => {
+  const { v, press, type, send, sent } = await asked([q("One?"), q("Two?", ["x", "y"], true)]);
+  press("opt-1-0");
+  press("ask-type-1");
+  type("z");
+  send();
+  assert.equal(v.held["ann#1"]["Two?"], "z");
+  assert.ok(!("One?" in v.held["ann#1"]));
+  assert.equal(sent.length, 0);
+});
+
+test("Skip or an option elsewhere leaves a typed reply aimed where it was", async () => {
+  const { v, press, type, send } = await asked([q("One?"), q("Two?"), q("Three?", ["c"]), q("Four?", ["m"], true)]);
+  press("ask-type-1");
+  type("for two");
+  press("opt-2-0");
+  press("ask-skip-3");
+  send();
+  assert.equal(v.held["ann#1"]["Two?"], "for two");
+});
+
+test("a reply for a question that is gone is kept and said, never sent to another", async () => {
+  const { v, press, type, send, change, comments, sent } = await asked([q("One?"), q("Two?")]);
+  press("ask-type-1");
+  type("for two");
+  change([q("One?")]);
+  send();
+  assert.equal(v.reply.value(), "for two");
+  assert.match(v.note, /no longer asked/);
+  assert.deepEqual([sent, comments, v.held["ann#1"] ?? {}], [[], [], {}]);
+  send();
+  assert.deepEqual(comments, ["for two"]);
+  assert.deepEqual(sent, []);
+});
+
+test("an option with a comma in it stays one pick", async () => {
+  const { v, press, home, sent } = await asked([q("One?"), q("Two?", ["Red", "Red, blue"], true)]);
+  press("opt-1-1");
+  assert.ok(byId(home(), "opt-1-1"));
+  assert.deepEqual(v.held["ann#1"]["Two?"], ["Red, blue"]);
 });
