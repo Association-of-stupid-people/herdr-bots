@@ -11,7 +11,7 @@ import { v_flex, h_flex, Input, HoverCard } from "gpui-base";
 import { run, shared, setShared, terminals } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
-import { ORANGE, CLEAR, TILES, QUICK, clip, ago, ic, picture, button, iconButton, lookOf, spinner, setupCard, setupHeight } from "./ui.js";
+import { ORANGE, CLEAR, TILES, QUICK, clip, ago, dayTime, ic, picture, button, iconButton, lookOf, spinner, setupCard, setupHeight } from "./ui.js";
 import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
 
 /** What a row and what one nested line take of the section's height. */
@@ -114,7 +114,7 @@ function infoOf(s, v, b) {
 /**
  * A bot's second line, as Orca orders it: paused, an agent asking, what needs you, a usage limit,
  * what it is doing now, its workers, what it last said, what it waits for, else what it is for.
- * Returns [text, strong?].
+ * Returns [text, strong?, color?]: a color where the line must stand out.
  */
 export function lineOf(v, b, s = snapshot(v)) {
   const info = s.of(b), n = info.needs;
@@ -123,7 +123,7 @@ export function lineOf(v, b, s = snapshot(v)) {
   if (asking) return [asking.labels?.worker ? "A worker asks for your approval" : "Wants your approval", true];
   if (n) return [n === 1 ? "1 needs you" : `${n} need you`, true];
   const limit = info.limit;
-  if (limit) return [limit.reset ? `${limit.continued ? "Continued" : "Continues"} at ${hhmm(limit.reset)}` : "Hit its usage limit", false];
+  if (limit) return [`Usage limit · ${!limit.reset ? "send a message to go on" : `${limit.continued ? "continued" : "continues"} ${limit.reset - Date.now() > 72000000 ? dayTime(limit.reset) : `at ${hhmm(limit.reset)}`}`}`, false, AMBER];
   if (info.overall === "starting") return ["Reading your message", false];
   const at = info.chats.find((c) => info.statusOf(c.id) === "working");
   if (at) return [v.liveStep?.[b.slug] || (at.id === S.HOME ? "Replying" : `Replying in ${at.title}`), false];
@@ -140,10 +140,12 @@ export function face(v, b, t, size, ring, s) {
   const tile = picture(lookOf(b), size);
   if (!ring) return tile;
   const info = (s ?? snapshot(v)).of(b);
-  const mark = info.needs ? ["?", ORANGE] : info.limit ? ["!", AMBER] : b.paused ? ["", t.dim] : null;
+  // Stopped on a usage limit: the picture fades and an amber gauge carries the row.
+  const stopped = !info.needs && Boolean(info.limit);
+  const mark = info.needs ? ["?", ORANGE] : stopped ? [ic("gauge", Math.round(size * 0.3), "#ffffff"), AMBER] : b.paused ? ["", t.dim] : null;
   if (!mark) return tile;
   const d = Math.max(11, Math.round(size * 0.4));
-  return div().relative().size(size).flex_none().child(tile)
+  return div().relative().size(size).flex_none().child(stopped ? tile.opacity(0.4) : tile)
     .child(h_flex().absolute().right(-3).bottom(-3).size(d).rounded(d).border(2).border_color(ring).bg(mark[1]).items_center().justify_center()
       .text_size(d * 0.62).font_bold().text_color("#ffffff").child(mark[0]));
 }
@@ -243,7 +245,7 @@ function plainRow(t, id, name, open, why) {
     .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.muted).child(String(name)));
   return why ? row.tooltip(`Couldn’t draw this row: ${why}`).child(div().flex_none().text_size(10.5).text_color(t.ansi1).child("error")) : row;
 }
-const openOf = (e) => () => (e.kind === "bot" ? openPanel({ slug: e.b.slug }, e.b.name) : openRoom(e.g.id, e.g.name));
+const openOf = (v, e) => (_e, cx) => (e.kind === "folder" ? v.foldFolder(e.folder.id, !e.folder.folded, cx) : e.kind === "bot" ? openPanel({ slug: e.b.slug }, e.b.name) : openRoom(e.g.id, e.g.name));
 
 // The pointer may cross other rows on its way from a picture into the open card, so the card it left stays a moment.
 const KEPT = 800;
@@ -258,7 +260,7 @@ function botRow(v, b, t, ctx) {
   const s = ctx.snap, info = s.of(b);
   const on = ctx.front?.slug === b.slug, last = info.last;
   const st = info.overall, working = busy(st) && !info.needs;
-  const unread = v.unread(b, s), [line, strong] = ctx.snippet ? [ctx.snippet, false] : lineOf(v, b, s);
+  const unread = v.unread(b, s), [line, strong, color] = ctx.snippet ? [ctx.snippet, false] : lineOf(v, b, s);
   const open = info.unfolded, renaming = v.renaming === b.slug;
   const flash = v.flash?.key === b.slug && v.flash.until > Date.now();
   const tips = v.suggBy?.[b.slug] ?? 0;
@@ -287,7 +289,7 @@ function botRow(v, b, t, ctx) {
           .child(ic("lightbulb", 11, AMBER)).child(String(tips))))
         .when(unread && !renaming, (x) => x.child(div().size(6).rounded(6).flex_none().bg(t.foreground)))
         .when(Boolean(last?.at) && !working && !unread && !renaming, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.dim).child(ago(last.at)))))
-      .child(div().text_size(12).truncate().text_color(strong ? t.foreground : b.paused ? t.dim : t.muted).child(line)))
+      .child(div().text_size(12).truncate().text_color(color ?? (strong ? t.foreground : b.paused ? t.dim : t.muted)).child(line)))
     // The strip at the row's end: its working spinner, else what folds and unfolds it.
     .child(h_flex().id(`side-fold-${b.slug}`).w(20).h_full().flex_none().items_center().justify_center().rounded(6).hover((s) => s.bg(t.hover))
       .tooltip(`${open ? "Fold" : "Unfold"} ${b.name}`).on_click((_e, cx) => { v.dragged = Date.now(); v.toggleFold(b.slug, cx); cx.notify(); })
@@ -342,6 +344,61 @@ function groupRow(v, g, t, ctx) {
     .when(working && !needs, (x) => x.child(spinner(12, t.working)));
 }
 
+// ---- a folder's row ----
+
+// What a folder's members add up to: the bots whose faces it shows, how many need the owner, news, work.
+function folderState(v, e, ctx) {
+  const faces_ = new Map();
+  let needs = 0, unread = false, working = false;
+  for (const m of e.members) {
+    try {
+      if (m.kind === "bot") {
+        const info = ctx.snap.of(m.b);
+        faces_.set(m.b.slug, m.b);
+        needs += info.needs; unread ||= v.unread(m.b, ctx.snap); working ||= busy(info.overall);
+      } else {
+        for (const slug of m.g.members) {
+          const b = v.bots.find((x) => x.slug === slug);
+          if (!b) continue;
+          faces_.set(slug, b);
+          const st = ctx.snap.of(b).statusOf(`g-${m.g.id}`);
+          if (st === "blocked") needs++;
+          working ||= busy(st);
+        }
+        unread ||= (m.g.latest?.at ?? 0) > ((ctx.snap.get("bots.seen") ?? {})[`g:${m.g.id}`] ?? 0) && ctx.room !== m.g.id;
+      }
+    } catch {} // its own row says what is wrong
+  }
+  return { bots: [...faces_.values()], needs, unread, working };
+}
+
+function folderRow(v, e, t, ctx) {
+  const f = e.folder, n = e.members.length, st = folderState(v, e, ctx);
+  const renaming = v.renaming === e.key, dragging = v.drag?.active && v.drag.key === e.key, into = v.drag?.active && v.drag.drop?.into === f.id;
+  const shut = f.folded, unread = shut && st.unread, needs = shut ? st.needs : 0, working = shut && st.working && !needs;
+  const size = `${n} ${e.members.some((m) => m.kind === "group") ? (n === 1 ? "item" : "items") : n === 1 ? "bot" : "bots"}`;
+  const icon = shut && st.bots.length ? faces(st.bots, 28, t, t.chrome)
+    : h_flex().size(28).rounded(6).items_center().justify_center().bg(t.surface).child(ic("folder", 15, t.muted));
+  const row = h_flex().id(`side-folder-${f.id}`).h(ROW - 2).pl(6).gap(8).flex_none().items_center().rounded(8).cursor_pointer()
+    .bg(into ? t.selected : CLEAR).hover((s) => s.bg(t.hover)).when(dragging, (el) => el.opacity(0.45))
+    .on_click((_e, cx) => { if (Date.now() - (v.dragged ?? 0) < 350 || renaming) return; v.foldFolder(f.id, !shut, cx); })
+    .on_mouse_down("left", (ev) => v.dragDown(e.key, ev))
+    .on_mouse_down("right", () => v.folderMenu(f))
+    // What needs the owner inside rings the faces.
+    .child(h_flex().size(32).flex_none().items_center().justify_center().rounded(9).border(1.5).border_color(needs ? ORANGE : CLEAR).child(icon))
+    .child(v_flex().flex_1().min_w(0)
+      .child(h_flex().gap(6).items_center()
+        .child(renaming ? renameField(v, t, e.key)
+          : div().flex_1().min_w(0).text_size(13).truncate().text_color(unread ? t.foreground : t.muted).when(unread, (x) => x.font_semibold()).when(!unread, (x) => x.font_medium()).child(f.name))
+        .when(unread && !renaming, (x) => x.child(div().size(6).rounded(6).flex_none().bg(t.foreground))))
+      .child(div().text_size(12).truncate().text_color(needs ? t.foreground : t.dim).child(needs ? (needs === 1 ? "1 needs you" : `${needs} need you`) : size)))
+    .child(h_flex().w(20).h_full().flex_none().items_center().justify_center()
+      .child(working ? spinner(12, t.working) : ic(shut ? "chevron-right" : "chevron-down", 12, t.dim)));
+  if (shut || n) return row;
+  return v_flex().flex_none().child(row).child(h_flex().id(`side-fadd-${f.id}`).h(SUB - 1).ml(27).pl(24).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
+    .hover((s) => s.bg(t.hover)).on_click(() => v.folderAddMenu(f.id)).child("+ Add bots or groups"));
+}
+
 // ---- the section ----
 
 /** How tall the section is for what it shows now, in pixels (up to about nine rows; past that it scrolls). */
@@ -350,14 +407,12 @@ export function heightOf(v) {
   const extra = setupHeight(v);
   if (!v.bots.length) return 152 + extra;
   const s = snapshot(v);
-  const list = v.searching && v.query.value().trim() ? v.results(s) : v.entries(s);
+  const list = v.searching && v.query.value().trim() ? v.results(s) : v.rows(s);
   let rows = 0;
   // Only as far as the section can grow: what is below the fold costs nothing.
   for (let i = 0; i < list.length && rows < 9 * ROW; i++) {
     const e = list[i];
-    let nest = 0;
-    if (e.kind === "bot" && !v.searching) { try { nest = nestedCount(v, e.b, s); } catch {} } // its row says what is wrong
-    rows += ROW + nest * SUB;
+    rows += v.searching ? ROW : v.rowHeight(e, s);
   }
   return 40 + (v.searching ? 34 : 0) + Math.max(34, Math.min(rows, 9 * ROW)) + 4 + extra;
 }
@@ -371,15 +426,16 @@ function preview(v, t, s) {
     } catch { return { b, needs: 0, unread: false, working: false, rank: 3 }; } // its row says what is wrong
   };
   const sorted = v.bots.map(of).sort((x, y) => x.rank - y.rank);
-  const fit = Math.max(1, Math.min(5, Math.floor(((v.width ?? 300) - 120) / 24)));
+  const fit = Math.max(1, Math.min(5, Math.floor(((v.width ?? 300) - 120) / 28)));
   const shown = sorted.slice(0, fit), rest = sorted.length - shown.length;
   const says = ({ b }) => { try { return `${b.name} · ${lineOf(v, b, s)[0]}`; } catch { return String(b.name); } };
   return h_flex().gap(4).flex_none().items_center()
-    .children(shown.map((x) => div().id(`side-face-${x.b.slug}`).relative().size(20).flex_none().cursor_pointer().tooltip(says(x))
+    // A ring round a face that needs the owner; the border turns while it works.
+    .children(shown.map((x) => h_flex().id(`side-face-${x.b.slug}`).relative().size(24).flex_none().items_center().justify_center().rounded(7).border(1.5)
+      .border_color(x.needs > 0 ? ORANGE : CLEAR).cursor_pointer().tooltip(says(x))
       .on_click(() => openPanel({ slug: x.b.slug }, x.b.name)).child(picture(lookOf(x.b), 20))
-      .when(x.needs > 0, (el) => el.child(div().absolute().right(-2).bottom(-2).size(8).rounded(8).border(1.5).border_color(t.chrome).bg(ORANGE)))
       .when(!x.needs && x.unread, (el) => el.child(div().absolute().right(-2).bottom(-2).size(8).rounded(8).border(1.5).border_color(t.chrome).bg(t.foreground)))
-      .when(!x.needs && !x.unread && x.working, (el) => el.child(div().absolute().right(-3).bottom(-3).child(spinner(9, t.working))))))
+      .when(!x.needs && x.working, (el) => el.child(div().absolute().top(-3).left(-3).child(spinner(27, t.working))))))
     .when(rest > 0, (el) => el.child(h_flex().id("side-face-more").size(20).rounded(20).flex_none().items_center().justify_center().bg(t.surface).text_size(9.5).text_color(t.muted)
       .cursor_pointer().tooltip([...sorted.slice(fit, fit + 10).map(says), ...(rest > 10 ? [`and ${rest - 10} more`] : [])].join("\n")).on_click(() => setShared("bots.folded", false)).child(`+${rest}`)));
 }
@@ -409,32 +465,34 @@ export function renderSidebar(v, t) {
         .on_click((_e, cx) => showMore(cx)).child(`+${bots.length - limit}`))));
   }
   const q = v.searching ? v.query.value().trim() : "";
-  const list = q ? v.results(s) : v.entries(s);
+  const list = q ? v.results(s) : v.rows(s);
   const filters = (s.get("bots.hidePaused") ? 1 : 0) + (s.get("bots.hideSleeping") ? 1 : 0);
   const anyOpen = v.bots.some((b) => Boolean((s.get("bots.unfolded") ?? {})[b.slug]));
   const hiddenPaused = q && s.get("bots.hidePaused") ? v.bots.filter((b) => b.paused && (matchOf(b.name, q) || matchOf(v.purpose[b.slug] ?? "", q))).length : 0;
   const rows = [];
-  const dropLine = () => div().h(2).mx(8).flex_none().rounded(2).bg(t.accent);
+  const drop = v.drag?.active ? v.drag.drop : null;
+  // Where a dragged row would land: set in when that is inside a folder.
+  const dropLine = () => div().h(2).mx(8).when(Boolean(drop?.folder), (el) => el.ml(24)).flex_none().rounded(2).bg(t.accent);
   let lines = 0, drawn = 0;
   // What the search has selected is always listed.
   const least = q ? (v.searchAt ?? 0) + 1 : 1;
   for (let i = 0; !folded && i < list.length && (lines < limit || i < least); i++, drawn++) {
-    const e = list[i], key = e.kind === "bot" ? `side-${e.b.slug}` : `side-group-${e.g.id}`;
-    // Where a dragged row would land.
-    if (v.drag?.active && v.drag.target === i) rows.push(dropLine());
+    const e = list[i], key = e.kind === "folder" ? `side-folder-${e.folder.id}` : e.kind === "bot" ? `side-${e.b.slug}` : `side-group-${e.g.id}`;
+    if (drop?.line === i) rows.push(dropLine());
     const ctx = { front, room, snap: s, searching: Boolean(q), match: e.match ?? null, snippet: e.snippet ?? null };
     let row;
     lines += 1;
-    if (Date.now() - started > LIMITS.ms) row = plainRow(t, key, e.name, openOf(e));
+    if (Date.now() - started > LIMITS.ms) row = plainRow(t, key, e.name, openOf(v, e));
     else {
       try {
-        row = e.kind === "bot" ? botRow(v, e.b, t, ctx) : groupRow(v, e.g, t, ctx);
+        row = e.kind === "folder" ? folderRow(v, e, t, ctx) : e.kind === "bot" ? botRow(v, e.b, t, ctx) : groupRow(v, e.g, t, ctx);
         if (e.kind === "bot" && !q) lines += nestedCount(v, e.b, s);
-      } catch (err) { row = plainRow(t, key, e.name, openOf(e), String(err?.message ?? err)); }
+      } catch (err) { row = plainRow(t, key, e.name, openOf(v, e), String(err?.message ?? err)); }
     }
+    if (e.in && !q) row = div().flex_none().pl(14).child(row);
     rows.push(q && i === (v.searchAt ?? 0) ? div().flex_none().rounded(8).border_1().border_color(t.accent).child(row) : row);
   }
-  if (v.drag?.active && v.drag.target === list.length && drawn === list.length) rows.push(dropLine());
+  if (drop?.line === list.length && drawn === list.length) rows.push(dropLine());
   if (!folded && drawn < list.length) rows.push(h_flex().id("side-showmore").h(28).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
     .hover((x) => x.bg(t.hover)).on_click((_e, cx) => showMore(cx)).child(`Show ${list.length - drawn} more`));
   return root

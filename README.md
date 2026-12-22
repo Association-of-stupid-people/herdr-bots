@@ -13,6 +13,13 @@ A mod for the [Herdr](https://herdr.dev) desktop app that brings [Orca](https://
 
 > Status: built against Herdr **0.1.18** and Claude Code. See [docs/GAPS.md](docs/GAPS.md) for what still differs from Orca.
 
+## New in 0.3.0
+
+- **Bot folders** in the sidebar. **+ → New folder**, or **Move to folder…** in a bot's or group's menu; drag rows in and out, and folders among bots (in the *Manual* sort). Right-click a folder to add to it, rename, move or delete it; deleting one keeps its bots. A folded folder shows its bots' faces and what needs you. Search looks inside.
+- **Items:** search in Home (arrow keys and Enter), *Cancel* on a row under the pointer, hand an item to another bot or take it over, several questions answered or skipped with one **Send**, and *Delivered* on an answer the agent was handed.
+- **Upkeep:** quiet side chats close by themselves and can be reopened; an item that only waits is checked again; a bot can't close an item that still has a worker, a wait or an open pull request; memory upkeep runs at a time of day you choose.
+- A usage limit stands out in amber, with when the bot goes on.
+
 ## Screenshots
 
 The bot in these pictures ("Scout") is a made-up demo bot.
@@ -105,6 +112,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 | What | Where |
 | --- | --- |
 | A bot | `~/.herdr/bots/<slug>/` (`SOUL.md`, `MEMORY.md`, `items/`, `automations/`, `workers/`, ...) |
+| Your bot folders | `~/.herdr/bots-state/folders.json` (names and who is in them; no bot is moved on disk) |
 | The mod's own state for a bot | `~/.herdr/bots-state/<slug>/` |
 | Group rooms | `~/.herdr/bot-groups/` |
 | Deleted bots | `~/.herdr/bots-removed/` (deleting moves the folder, it does not erase it) |
@@ -113,7 +121,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 
 - A bot with **Full access** edits files and runs commands without asking. Give it only to bots you trust, with folders you are happy for them to change. The permission levels are in each bot's Settings.
 - Bots never get your secrets from this mod. Do not put API keys in `SOUL.md`, `MEMORY.md` or `tools.json`: those are plain files. The memory guard refuses lines that look like secrets, but it is a guard, not a vault.
-- *Look around* is switched off in 0.2.0, until its read-only guard has had another security check.
+- *Look around* is still switched off in 0.3.0, until its read-only guard has had another security check.
 
 ## Troubleshooting
 
@@ -147,9 +155,13 @@ Thư mục không do installer đặt vào, và layout khác với bản đi kè
 
 **Tạo bot đầu tiên:** bấm **+** ở mục Bots, chọn template (hoặc để trống), đặt tên và agent. Lần đầu chạy trong một thư mục, Claude Code hỏi "trust this folder?": mod tự trả lời cho thư mục riêng của bot, và cho worker trong project bạn đang mở thành space. Với thư mục khác, mod hiện thẻ **Trust and start** và bạn tự bấm.
 
+**Thư mục bot (từ 0.3.0):** bấm **+ → New folder**, hoặc **Move to folder…** trong menu của bot hay group; kéo thả bot vào/ra và sắp xếp chung với thư mục (khi sắp xếp *Manual*). Chuột phải vào thư mục để thêm, đổi tên, chuyển chỗ hoặc xoá; xoá thư mục không xoá bot. Thư mục đang gập hiện mặt các bot và việc đang chờ bạn; ô tìm kiếm tìm cả bên trong.
+
+**Mới khác trong 0.3.0:** tìm kiếm item trong Home, nút *Cancel* trên dòng item, giao item cho bot khác, trả lời hoặc bỏ qua nhiều câu hỏi rồi bấm **Send** một lần, chat phụ lâu không dùng tự đóng (mở lại được), chọn giờ dọn memory, và dòng báo hết hạn mức nổi bật kèm giờ chạy tiếp.
+
 **Gỡ:** `./install.sh --uninstall` (Windows: `.\install.cmd -Uninstall`) (bot của bạn trong `~/.herdr/bots` được giữ nguyên).
 
-**Look around:** đang tắt hoàn toàn trong 0.2.0, cho đến khi lớp chặn "chỉ đọc" của nó được kiểm tra bảo mật lại.
+**Look around:** vẫn đang tắt hoàn toàn trong 0.3.0, cho đến khi lớp chặn "chỉ đọc" của nó được kiểm tra bảo mật lại.
 
 **Lưu ý an toàn:** bot đặt quyền **Full access** sẽ sửa file và chạy lệnh mà không hỏi, chỉ cấp cho bot bạn tin. Đừng ghi API key vào `SOUL.md`, `MEMORY.md` hay `tools.json`.
 
