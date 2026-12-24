@@ -139,7 +139,7 @@ export function fileEntry(b, f) {
 }
 
 export const botEntries = (bots, me) => bots.filter((x) => x.slug !== me).map((x) => ({ kind: "bot", label: x.name, detail: x.slug, slug: x.slug, insert: `@${x.name}` }));
-export const itemEntries = (items) => (items ?? []).filter((i) => i.status !== "canceled").map((i) => ({ kind: "item", label: `#${i.n} ${i.title}`, detail: i.status, n: i.n, insert: `#${i.n}` }));
+export const itemEntries = (items) => (items ?? []).filter((i) => i.status !== "canceled").map((i) => ({ kind: "item", label: `#${i.n} ${i.title}`, detail: String(i.status ?? "").replace(/_/g, " "), n: i.n, insert: `#${i.n}` }));
 export const chatEntries = (chats, current) => (chats ?? []).filter((c) => c.id !== current).map((c) => ({ kind: "chat", label: c.title || "Untitled chat", detail: "chat", id: c.id, insert: `[chat: ${String(c.title || c.id).replace(/[\[\]]/g, "")}]` }));
 
 // The strength of a name's score, on the scale the file search ranks by (fileindex.js).

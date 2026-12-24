@@ -26,10 +26,23 @@ const SETTLED = 10000;
 // A dialog's request is written around the moment its terminal is noted as blocked (measured: up to a
 // second before). One this much older belongs to an earlier dialog.
 const EARLIER = 5000;
+// hc says the whole of what a terminal asks (seen to about 330 characters): a request that only begins
+// that way is another one. A longer or an ellipsed saying may have been shortened.
+const WHOLE = 300;
 
 const hash = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0; return h.toString(36); };
 const whoOf = (b, t) => (t.labels?.worker ? `Worker #${t.labels.worker}` : t.labels?.run ? "Routine" : b.name);
 const safe = (name) => String(name).replace(/[^A-Za-z0-9_-]/g, (c) => `~${c.charCodeAt(0).toString(16)}~`) || "~";
+
+// What is made of a hook's input is made once: it can be 300 KB, and the asks are read every 1.5 s.
+// (permits.js hands the same object back for as long as the request is the same.)
+const MADE = new WeakMap();
+const once = (input, name, make) => {
+  if (!input || typeof input !== "object") return make();
+  const kept = MADE.get(input) ?? MADE.set(input, new Map()).get(input);
+  return kept.get(name) ?? kept.set(name, make()).get(name);
+};
+const inputHash = (input) => once(input, "hash", () => hash(JSON.stringify(input)));
 
 // ---- what is written on a card ----
 
@@ -41,9 +54,10 @@ const EMOJI = /(?<=\p{Extended_Pictographic})[\ufe0e\ufe0f]|(?<=[#*0-9])\ufe0f(?
 const UNSEEN = new RegExp(`(${EMOJI.source})|${HIDDEN.source}`, "gu");
 const NAMES = { 13: "CR", 27: "ESC" };
 const mark = (c) => { const n = c.codePointAt(0); return `⟨${NAMES[n] ?? `U+${n.toString(16).toUpperCase().padStart(4, "0")}`}⟩`; };
+// The pass that tells an emoji's joiner from a hidden one is slow: only where there is such a character.
+const written = (text) => (HIDDEN.test(text) ? text.replace(UNSEEN, (c, emoji) => emoji ?? mark(c)) : text);
 /** A text with nothing unseen in it: such characters written out, long blank stretches counted. */
-export const visible = (text) => String(text ?? "")
-  .replace(UNSEEN, (c, emoji) => emoji ?? mark(c))
+export const visible = (text) => written(String(text ?? ""))
   .replace(/(\p{M}{6})(\p{M}+)/gu, (_, kept, more) => kept + [...more].map(mark).join("")) // marks piled over other lines
   .replace(/(⟨[^⟩\n]{1,8}⟩)\1{3,}/g, (run, one) => `${one}×${run.length / one.length}`)
   .replace(/(^|\n)((?:[ \t]*\n){3,})/g, (_, start, run) => `${start}⟨${run.split("\n").length - 1} blank lines⟩\n`)
@@ -182,7 +196,7 @@ function ofRequest(r, id) {
     const one = questions.length === 1 ? questions[0] : null;
     return { kind: "question", title: one ? one.header || "A question" : "Questions", question: one?.question ?? "", detail, cut, options: one?.options ?? [], multi: Boolean(one?.multi), questions };
   }
-  const { full, ...content } = cardOf(r.tool, r.input);
+  const { full, ...content } = once(r.input, `card ${r.tool}`, () => cardOf(r.tool, r.input));
   if (r.tool === "ExitPlanMode") {
     return { kind: "plan", title: "Plan approval", question: "Approve this plan?", ...content,
       options: [option(`${id}#allow`, "Approve plan", "once", "allow", { description: "Claude Code picks the permission mode that follows; its terminal offers the choice." }), option(`${id}#deny`, "Keep planning", "no", "deny")] };
@@ -191,7 +205,8 @@ function ofRequest(r, id) {
     options: [option(`${id}#allow`, "Allow once", "once", "allow"), option(`${id}#deny`, "Deny", "no", "deny")] };
 }
 
-const squash = (s) => String(s).replace(/\s+/g, "");
+// (Spaces and what draws nothing: hc may write them otherwise.)
+const squash = (s) => String(s).replace(/[\s\p{Cc}\p{Cf}]+/gu, "");
 const unclipped = (s) => squash(String(s).replace(/(…|\.\.\.)$/, ""));
 // Every text a tool's input holds.
 const textsOf = (v) => (typeof v === "string" ? [v] : v && typeof v === "object" ? Object.values(v).flatMap(textsOf) : []);
@@ -212,7 +227,9 @@ function fits(state, r) {
   // What it names besides must be in the request (hc writes it with its spaces run together).
   if (!said) return true;
   const subject = r.input?.command ?? r.input?.file_path, words = unclipped(said);
-  return (typeof subject === "string" ? [subject] : textsOf(r.input)).some((t) => squash(t).startsWith(words));
+  const whole = said.length <= WHOLE && words === squash(said);
+  const squashed = (t) => once(r.input, `squash ${t}`, () => squash(t));
+  return (typeof subject === "string" ? [subject] : textsOf(r.input)).some((t) => (whole ? squashed(t) === words : squashed(t).startsWith(words)));
 }
 
 /**
@@ -223,7 +240,7 @@ export function terminalAsk(b, t, state, request = null) {
   const base = { bot: b.slug, botName: b.name, chat: t.labels?.chat ?? S.HOME, terminal: t.address, who: whoOf(b, t), item: null, since: state.since ?? 0 };
   const make = (kind, how, id, content) => ({ ...base, id, stamp: id, kind, how, title: "", question: "", detail: "", cut: false, options: [], multi: false, ...content });
   // (With what it asks in the id, a button can't come to mean something else.)
-  const id = request && `${b.slug}/h/${request.chat}/${request.name}/${hash(JSON.stringify(request.input))}`;
+  const id = request && `${b.slug}/h/${request.chat}/${request.name}/${inputHash(request.input)}`;
   const content = request && fits(state, request) ? ofRequest(request, id) : null;
   if (content) {
     const { kind, ...rest } = content;
@@ -340,10 +357,13 @@ export function decisionFor(ask, choice, input) {
     const g = given[n];
     // (A key handed over as words is a mistake, not an answer.)
     let said = typeof g === "string" && !g.includes(`${ask.id}#`) ? g.trim() : "";
-    if (Array.isArray(g)) {
-      const at = g.map((key) => q.options.findIndex((o) => o.key === key));
+    // Where several may be picked, own words may go with the picks: { picks, text }.
+    const picks = Array.isArray(g) ? g : q.multi && Array.isArray(g?.picks) ? g.picks : null;
+    if (picks) {
+      const at = picks.map((key) => q.options.findIndex((o) => o.key === key));
       if (!at.length || at.includes(-1) || (!q.multi && at.length > 1)) return null;
-      said = at.map((m) => String(optionsOf(raw[n])[m]?.label ?? "")).join(", ");
+      const own = Array.isArray(g) ? "" : String(g.text ?? "").trim();
+      said = [...at.map((m) => String(optionsOf(raw[n])[m]?.label ?? "")), ...(own ? [own] : [])].join(", ");
     }
     if (!said) return null;
     answers[String(raw[n].question)] = said;
@@ -399,14 +419,19 @@ async function stillAsked(b, ask) {
   } catch { return false; }
 }
 
+/** One request: the same ask with other content is another. */
+export const requestKey = (ask) => `${ask.id}@${ask.stamp ?? ""}`;
+
 /**
- * Answers an ask. Resolves to { ok: true } or { ok: false } with one of `stale` (it asks something
+ * Answers an ask. `choice.on`: the `requestKey` of the request the person's press was for; one that is
+ * not this ask's is refused as stale, whatever handed the two over. Resolves to { ok: true } or { ok: false } with one of `stale` (it asks something
  * else now, or nothing: the answer was not taken), `terminal` (only its terminal can, or the choice is
  * none of the ask's), `unread` (open the whole of a cut one first), `busy` (another copy is at it),
  * `unsure`.
  * Throws when the answer could not be sent.
  */
 export async function answer(b, ask, choice) {
+  if (choice?.on !== undefined && choice.on !== requestKey(ask)) return { ok: false, stale: true };
   if (ask.how === "hook") return answerHook(b, ask, choice);
   if (ask.how === "trust") return answerTrust(ask, choice);
   if (ask.how !== "item") return { ok: false, terminal: true };

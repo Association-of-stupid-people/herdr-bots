@@ -240,7 +240,10 @@ export async function platform() {
 // would be read over, every one is given a space in front (which quotes it) that sh takes off again.
 // They also cut a quoted argument at 8,186 characters and report success: long ones go by a file.
 const SPACED = /[ \t]/;
-const PLAIN = /^[\w\\\/.:=,+-]*$/; // arrives as it is without quotes (backslashes too: a Windows path)
+// (Letters and digits of any script too: a folder named Nguyễn needs nothing.)
+const PLAIN = /^[\p{L}\p{M}\p{N}_\\\/.:=,+%-]*$/u; // arrives as it is without quotes (backslashes too: a Windows path)
+// Tools that do not wait for anything: not worth a program that watches the time.
+const QUICK = new Set(["basename", "chmod", "date", "dirname", "ln", "mkdir", "mv", "rm", "rmdir", "stat", "test", "touch", "uname"]);
 const asIs = (a) => SPACED.test(a) || PLAIN.test(a); // needs nothing done to it
 const kept = (a) => (SPACED.test(a) ? a.replace(/\\{2,}(?!["\\]|$)/g, (run) => run + run) : a); // (one alone arrives as it is)
 // The longest quoted argument handed over, and the longest command line: Windows takes 32,767.
@@ -278,7 +281,8 @@ function gitTool(bin, command, args, seconds) {
   const rest = script == null ? all : all.slice(2);
   // Another tool is started by sh when its arguments need it. Herdr's time limit then ends only sh,
   // so `timeout` ends the tool itself, a second later.
-  const run = script ?? `PATH="/usr/bin:$PATH"; command -v timeout >/dev/null 2>&1 && exec timeout -k 5 ${seconds + 1} "$@"; exec "$@"`;
+  const timed = QUICK.has(command) ? "" : `command -v timeout >/dev/null 2>&1 && exec timeout -k 5 ${seconds + 1} "$@"; `;
+  const run = script ?? `PATH="/usr/bin:$PATH"; ${timed}exec "$@"`;
   const given = script == null ? ["sh", command, ...all] : rest.length ? rest : ["sh"];
   let path = `${bin}/sh.exe`, list;
   if (rest.every(asIs)) {

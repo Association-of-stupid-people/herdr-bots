@@ -125,6 +125,7 @@ for f in "$d"/*/*.req; do
 done
 true`;
 
+const READ = new Map(); // slug → the requests of its last listing, by file
 const parse = (raw) => { try { const d = JSON.parse(raw); return d?.hook_event_name === "PermissionRequest" && typeof d.tool_name === "string" ? d : null; } catch { return null; } };
 
 /**
@@ -134,13 +135,16 @@ const parse = (raw) => { try { const d = JSON.parse(raw); return d?.hook_event_n
  */
 export async function requests(b) {
   const r = await exec("sh", ["-c", LIST, "sh", `${root()}/${safe(b.slug)} `, String(MOST), String(CLAIMED)]);
-  const out = [];
+  const out = [], had = READ.get(b.slug), now = new Map();
+  READ.set(b.slug, now);
   for (const part of r.stdout.split("\x01").slice(1)) {
     const nl = part.indexOf("\n"), [size, held, file] = part.slice(0, nl).split("\t");
     const [, chat, name, pid, seconds] = /\/([^/]+)\/((\d+)\.(\d+))\.req$/.exec(file ?? "") ?? [];
     if (!name) continue;
     const body = part.slice(nl + 1).replace(/\n$/, ""), big = Number(size) > MOST;
-    const d = big ? null : parse(body);
+    // A request seen before keeps its objects, so what was made of them isn't made again.
+    const d = big ? null : had?.get(file)?.body === body ? had.get(file).d : parse(body);
+    if (d) now.set(file, { body, d });
     const tool = d?.tool_name ?? (big ? /"tool_name":"([^"]+)"/.exec(body)?.[1] : null);
     if (!tool) continue;
     out.push({ file, chat, name, pid: Number(pid), at: Number(seconds) * 1000, tool, input: d?.tool_input ?? null, big, held: held === "1" });

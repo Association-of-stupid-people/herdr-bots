@@ -6,7 +6,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake } from "./support/harness.mjs";
 import * as sc from "./support/screens.mjs";
-import { A, P, running, world, sleep, started, asked, drawn, bash, press, within, left, one } from "./support/asks.mjs";
+import { A, P, running, world, sleep, started, asked, end, drawn, bash, press, within, left, one } from "./support/asks.mjs";
 
 // Words that make a screen look like a dialog, wherever they come from: a file, a command, the bot, the person.
 const BAIT = [
@@ -24,7 +24,7 @@ test("adversarial: whatever text is on the screen or in the request, a press doe
   const meaning = { "Allow once": "allow", Deny: "deny" };
   for (let round = 0; round < 40; round++) {
     const command = mix(), withHook = round % 4 === 0;
-    Object.assign(term, { screen: `● ${mix()}\n${round % 2 ? mix() : sc.permission(command)}`, turn: 1 + random(3), kind: "permission", msg: `approve Bash: ${command.split("\n")[0]}` });
+    Object.assign(term, { screen: `● ${mix()}\n${round % 2 ? mix() : sc.permission(command)}`, turn: 1 + random(3), kind: "permission", msg: `approve Bash: ${command.replace(/\s+/g, " ")}` });
     const h = withHook ? await asked(w, "Bash", bash(command)) : null;
     const asks = await A.readAsks(w.b);
     screens++;
@@ -41,7 +41,7 @@ test("adversarial: whatever text is on the screen or in the request, a press doe
       assert.equal((await h.done).behavior, meaning[option.label], option.label);
       presses++; decided++;
     }
-    if (h && running.has(h)) { h.child.kill("SIGKILL"); await h.done; }
+    if (h && running.has(h)) { end(h.child); await h.done; }
   }
   assert.deepEqual(w.pressed, []); // not one key, not one message
   assert.ok(decided >= 5, String(decided));
@@ -85,7 +85,7 @@ test("F5: ok only when the hook took the answer", async () => {
   const ask = await one(w.b);
   const said = A.answer(w.b, ask, press(ask, "deny"));
   for (let i = 0; i < 100 && !left(w).some((n) => n.endsWith(".ans")); i++) await sleep(50);
-  h.child.kill("SIGKILL");
+  end(h.child);
   assert.deepEqual(await said, { ok: false, stale: true });
 });
 
@@ -93,11 +93,11 @@ test("F6 and F7: what an ended hook or copy left behind goes, and takes its butt
   const w = await world();
   w.add("t1", { msg: "approve Bash: x" });
   const dead = await asked(w, "Bash", bash("secret"));
-  dead.child.kill("SIGKILL");
+  end(dead.child);
   await dead.done;
   const next = await asked(w, "Bash", bash("x")); // the next hook of the chat sweeps them
   assert.deepEqual(left(w).filter((n) => n.startsWith(`${dead.request.pid}.`)), []);
-  next.child.kill("SIGKILL");
+  end(next.child);
   await next.done;
   await P.withPermits({ hooks: {} }, "sh", w.b, "home"); // and so does starting the chat
   assert.deepEqual(left(w), []);

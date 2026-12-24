@@ -183,59 +183,6 @@ test("F9: what was never sent goes with its draft, and a stale bot sweeps no new
   assert.deepEqual([(await drafts.load(b, "c3")).text, existsSync(late.path)], ["", false]);
 });
 
-test("what was sent leaves the draft on disk, so a reload can't bring it back and take its files", async () => {
-  const b = await scout(), drafts = D.createDrafts();
-  const paste = await D.keepPaste(b, "x".repeat(30000), { draft: none() });
-  drafts.set(b, "c1", { text: "look", attachments: [paste] });
-  await drafts.flush({ all: true });
-  const send = drafts.sending(b, "c1", { text: "look", attachments: [paste] });
-  assert.equal(await send.sent(), false);
-  const after = D.createDrafts(); // the window reloads
-  assert.deepEqual(await after.load(b, "c1"), { text: "", attachments: [] });
-  await after.drop(b, "c1");
-  assert.ok(existsSync(paste.path), "the message that was sent still names it");
-});
-
-test("a slow send clears what was sent and nothing typed since; a failed one gives it back", async () => {
-  const b = await scout(), drafts = D.createDrafts();
-  const one = await D.keepPaste(b, "1".repeat(30000), { draft: none() }), two = await D.keepPaste(b, "2".repeat(30000), { draft: none() });
-  const first = { text: "look", attachments: [one] };
-  const shown = async () => { const d = await drafts.load(b, "c1"); return [d.text, d.attachments.map((a) => a.id)]; };
-  // Typed while it went: the box was emptied and written in again.
-  drafts.set(b, "c1", first);
-  let send = drafts.sending(b, "c1", first);
-  drafts.set(b, "c1", { text: "" });
-  drafts.set(b, "c1", { text: "and another thing", attachments: [two] });
-  await send.sent();
-  assert.deepEqual(await shown(), ["and another thing", [two.id]]);
-  // A box that kept its chips: the sent one leaves, the new one stays.
-  drafts.set(b, "c1", first);
-  send = drafts.sending(b, "c1", first);
-  drafts.set(b, "c1", { text: "more", attachments: [one, two] });
-  await send.sent();
-  assert.deepEqual(await shown(), ["more", [two.id]]);
-  // The same words typed again are new words.
-  drafts.set(b, "c1", { text: "continue" });
-  send = drafts.sending(b, "c1", { text: "continue" });
-  drafts.set(b, "c1", { text: "continue" });
-  await send.sent();
-  assert.deepEqual(await shown(), ["continue", []]);
-  // It failed: what was sent is back, before what was typed since, with its chips.
-  drafts.set(b, "c1", first);
-  send = drafts.sending(b, "c1", first);
-  drafts.set(b, "c1", { text: "" });
-  drafts.set(b, "c1", { text: "later words", attachments: [two] });
-  const back = await send.failed();
-  assert.deepEqual([back.text, back.attachments.map((a) => a.id)], ["look\nlater words", [one.id, two.id]]);
-  assert.deepEqual(await shown(), ["look\nlater words", [one.id, two.id]]);
-  assert.equal((await D.createDrafts().load(b, "c1")).text, "look\nlater words"); // on disk
-  // Nothing typed: it is simply still there.
-  drafts.set(b, "c1", first);
-  send = drafts.sending(b, "c1", first);
-  assert.deepEqual([(await send.failed()).text, (await shown())[1]], ["look", [one.id]]);
-  assert.throws(() => drafts.sending(b, "c1"), /draft/);
-});
-
 test("a draft that could not be removed is not taken for removed", async () => {
   const b = await scout(), drafts = D.createDrafts();
   const paste = await D.keepPaste(b, "x".repeat(30000), { draft: none() });
@@ -243,7 +190,6 @@ test("a draft that could not be removed is not taken for removed", async () => {
   await drafts.flush({ all: true });
   const real = fake.commands;
   fake.commands = new Proxy(real, { get: (all, name) => (/(^|[\\/])rm(\.exe)?$/.test(String(name)) ? () => ({ code: 1, stdout: "", stderr: "rm: Permission denied" }) : all[name]) });
-  assert.equal(await drafts.sending(b, "c1", { text: "look", attachments: [paste] }).sent(), true); // still to be written
   await assert.rejects(drafts.drop(b, "c1"), /Permission denied/);
   assert.ok(existsSync(paste.path), "its chip is still on disk");
   fake.commands = real;
@@ -270,4 +216,13 @@ test("attaching needs the draft it goes on, and a long paste becomes a file befo
   await assert.rejects(D.attach(b, file("n.txt", "x")), /draft/);
   await assert.rejects(D.keepPaste(b, "x"), /draft/);
   assert.ok(D.LIMITS.paste <= 24000);
+});
+
+test("removing a bot's small pictures leaves those of a bot whose name starts with it", async () => {
+  const b = await scout(), dir = join(fake.appHome, "bot-thumbs");
+  mkdirSync(dir, { recursive: true });
+  const id = "01234567-89ab-4cde-8f01-23456789abcd";
+  for (const slug of ["scout", "scout-2"]) writeFileSync(join(dir, `thumb-${slug}-${id}.png`), "x");
+  await D.dropThumbs(b);
+  assert.deepEqual(readdirSync(dir), [`thumb-scout-2-${id}.png`]);
 });

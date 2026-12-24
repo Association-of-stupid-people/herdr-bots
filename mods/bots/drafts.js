@@ -11,7 +11,7 @@
 // that was never sent.
 
 import { exec } from "./win.js";
-import { readTextFile, writeTextFile } from "herdr";
+import { readTextFile, writeTextFile, appHome, shared, setShared } from "herdr";
 import * as S from "./store.js";
 import { uuid } from "./bot.js";
 
@@ -33,16 +33,25 @@ export const draftPath = (b, chat) => `${S.stateDir(b)}/draft-${safe(chat)}.json
 const empty = () => ({ text: "", attachments: [] });
 export const isEmpty = (d) => !String(d?.text ?? "").trim() && !d?.attachments?.length;
 
+// Chats removed for good, as "slug/chat" -> when, known to every copy: a box made before that
+// writes nothing for them again.
+const GONE = "bots.gone";
+export const goneAt = (id) => shared(GONE)?.[id] ?? 0;
+export function markGone(ids, now = Date.now()) {
+  const kept = Object.entries(shared(GONE) ?? {}).filter(([, at]) => now - at < 86400000);
+  setShared(GONE, Object.fromEntries([...kept, ...ids.map((id) => [id, now])]));
+}
+
 const clean = (d) => {
   const text = String(d?.text ?? "");
-  return { text: text.slice(0, LIMITS.text), ...(text.length > LIMITS.text ? { cut: true } : {}),
+  // `unsure`: written while its words were being sent; left so, they may have gone.
+  return { text: text.slice(0, LIMITS.text), ...(text.length > LIMITS.text ? { cut: true } : {}), ...(d?.unsure === true ? { unsure: true } : {}),
     attachments: (Array.isArray(d?.attachments) ? d.attachments : []).filter((a) => a && typeof a.path === "string").slice(0, 2 * LIMITS.attachments) };
 };
 
 /** One per copy of the mod. */
 export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
   const waiting = new Map(); // path -> { draft, at }: typed, not written yet
-  const typedSince = new Map(); // path -> how often the box has been kept
   let writing = Promise.resolve();
 
   // A file that could not be removed would bring its draft back: said, and tried again.
@@ -63,11 +72,7 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
     try { return clean(JSON.parse((await readTextFile(path)) ?? "null")); } catch { return empty(); }
   }
   /** Keeps what the box holds now. It is written by a `flush` once typing has paused. */
-  const set = (b, chat, draft) => {
-    const path = draftPath(b, chat);
-    typedSince.set(path, (typedSince.get(path) ?? 0) + 1);
-    waiting.set(path, { draft: clean(draft), at: now() });
-  };
+  const set = (b, chat, draft) => { waiting.set(draftPath(b, chat), { draft: clean(draft), at: now(), b, id: `${b.slug}/${chat}` }); };
   /**
    * Writes the drafts that have rested (all of them with `all`: switching away, or closing). True
    * while some still wait, to be called again. A write that fails is tried at the next flush.
@@ -75,6 +80,13 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
   function flush({ all = false } = {}) {
     writing = writing.then(async () => {
       for (const [path, entry] of [...waiting]) {
+        // Its chat was removed since: nothing is written, and the copies made for it go.
+        const at = goneAt(entry.id);
+        if (at && at >= entry.at) {
+          waiting.delete(path);
+          for (const a of entry.draft.attachments) await discard(entry.b, a).catch(() => {});
+          continue;
+        }
         if (!all && now() - entry.at < pause) continue;
         try {
           await save(path, entry.draft);
@@ -86,39 +98,8 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
     return writing;
   }
   /**
-   * The draft is being sent (or queued): call this as Send is pressed, before the box is emptied,
-   * and then one of the two: `sent()` once it has gone, `failed()` when it didn't.
-   * `sent()` takes what was sent off the draft on disk, so that a reload can't bring it back and take
-   * its files; what was typed or attached since stays. True while some draft is still to be written.
-   * `failed()` puts words and attachments back, before what was typed since, and resolves to the
-   * draft the box should now show.
-   */
-  function sending(b, chat, draft) {
-    if (!draft) throw new Error("sending needs the draft being sent.");
-    const path = draftPath(b, chat), mine = clean(draft), before = typedSince.get(path) ?? 0;
-    const ids = new Set(mine.attachments.map((a) => a.id));
-    // What is in the draft now: read first, then whatever was typed during the read wins.
-    const current = async () => { const read = await load(b, chat), newer = waiting.get(path)?.draft; return newer ?? read; };
-    const keepNow = (next) => { waiting.set(path, { draft: clean(next), at: now() }); };
-    return {
-      async sent() {
-        const had = await current(), untouched = (typedSince.get(path) ?? 0) === before;
-        keepNow(untouched ? empty() : { text: had.text, attachments: had.attachments.filter((a) => !ids.has(a.id)) });
-        return flush({ all: true });
-      },
-      async failed() {
-        const had = await current(), untouched = (typedSince.get(path) ?? 0) === before;
-        const text = untouched || !had.text.trim() || had.text === mine.text ? mine.text : [mine.text, had.text].filter((t) => t.trim()).join("\n");
-        keepNow({ text, attachments: [...mine.attachments, ...(untouched ? [] : had.attachments.filter((a) => !ids.has(a.id)))] });
-        const back = clean(waiting.get(path).draft);
-        await flush({ all: true });
-        return back;
-      },
-    };
-  }
-  /**
    * The chat is gone for good: its draft goes, and the copies made for it. (What was sent has left the
-   * draft: `sent`.)
+   * draft: the composer keeps it.)
    */
   async function drop(b, chat) {
     const path = draftPath(b, chat), had = await load(b, chat);
@@ -143,7 +124,7 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
     for (const chat of await chats(b)) if (!have.has(chat)) await drop(b, chat);
   }
 
-  return { load, set, sending, flush, drop, chats, sweep };
+  return { load, set, flush, drop, chats, sweep };
 }
 
 // ---- attachments ----
@@ -207,8 +188,17 @@ async function pasteFile(b, text, now) {
 // inside this bot's own attachments folder.
 const REMOVE = 'h=$(cd -P -- "$1" 2>/dev/null && pwd -P) || exit 0; d=$(cd -P -- "$1/attachments" 2>/dev/null && pwd -P) || exit 0; [ "$d" = "$h/attachments" ] || exit 0; f=$d/$2; [ -f "$f" ] && [ ! -L "$f" ] && rm -f -- "$f"; true';
 
-/** An attachment taken off before sending: a copy made for it is removed. */
+/** Where the small picture of a bot's attachment goes, under the app's folder (the only place Herdr draws from). */
+export const thumbName = (b, a) => `bot-thumbs/thumb-${safe(b.slug)}-${safe(a.id)}.png`;
+/** The small picture of an attachment that is no longer waiting anywhere. */
+export const unthumb = async (b, a) => { if (a.kind === "image") await exec("rm", ["-f", `${slashes(appHome())}/${thumbName(b, a)}`]); };
+/** Every small picture of a bot: for when it is removed. */
+// (The id is matched by its shape: "scout-*" would take "scout-2"'s too.)
+export const dropThumbs = (b) => exec("sh", ["-c", 'for f in "$1"/bot-thumbs/thumb-"$2"-????????-????-????-????-????????????.png; do [ -f "$f" ] && rm -f -- "$f"; done; true', "sh", slashes(appHome()), safe(b.slug)]);
+
+/** An attachment taken off before sending: a copy made for it is removed, and its small picture. */
 export async function discard(b, a) {
+  await unthumb(b, a);
   const name = nameOf(a.path);
   // Only as this module wrote it down: no other spelling of the path, and only its own names.
   if (a.stored && OWN.test(name) && slashes(a.path) === `${attachments(b)}/${name}`) await exec("sh", ["-c", REMOVE, "sh", slashes(b.home), name]);

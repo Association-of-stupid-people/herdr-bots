@@ -363,9 +363,11 @@ const shown = (c) => !(c.kind === "thinking" && c.empty);
 /**
  * The list to draw: two or more finished steps in a row become one
  * { kind: "run", id, cards, steps, label, added, removed }. A step that runs, failed, or asks
- * the person something stays by itself. Thinking between the steps goes in with them.
+ * the person something stays by itself. Thinking between the steps goes in with them. `kept`: ids of
+ * cards that stay by themselves though they are done (chatsteps.js: what was opened while it stood
+ * alone), so that nothing open is folded away.
  */
-export function group(cards) {
+export function group(cards, kept = null) {
   const out = [];
   let run = [];
   const flush = () => {
@@ -380,12 +382,15 @@ export function group(cards) {
   };
   for (const c of cards) {
     if (!shown(c)) continue;
-    if (c.kind === "thinking" || (isStep(c) && c.status === "done" && c.kind !== "ask" && c.kind !== "plan")) run.push(c);
+    if (!kept?.has(c.id) && (c.kind === "thinking" || (isStep(c) && c.status === "done" && c.kind !== "ask" && c.kind !== "plan"))) run.push(c);
     else { flush(); out.push(c); }
   }
   flush();
   return out;
 }
+
+/** Is a chat's agent running, so that what runs in its session still is? (`readDeck`'s `live`.) */
+export const isLive = (status) => ["working", "starting", "blocked"].includes(status);
 
 // What only a deck knows about, and is put among store.js's items.
 const ONLY = new Set(["thinking", "error", "compact"]);

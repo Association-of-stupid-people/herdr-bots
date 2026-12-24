@@ -2,7 +2,7 @@
 // PermissionRequest hook run for real, with sh.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./harness.mjs";
@@ -14,7 +14,12 @@ export const S = await mod("bots/store.js");
 export const W = await mod("bots/win.js");
 
 export const running = new Set();
-test.afterEach(async () => { for (const h of running) h.child.kill("SIGKILL"); running.clear(); });
+export const end = (child) => {
+  if (process.platform === "win32") spawnSync(`${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`, ["/pid", String(child.pid), "/t", "/f"]);
+  child.kill("SIGKILL");
+  for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy();
+};
+test.afterEach(async () => { for (const h of running) end(h.child); running.clear(); });
 
 /** A bot with terminals. `status` is what hc says of each; `screen` what it shows. */
 export async function world() {

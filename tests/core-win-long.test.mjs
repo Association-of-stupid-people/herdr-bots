@@ -185,6 +185,23 @@ test("a program ended at its limit is known as timed out, in Herdr's own words",
   assert.equal(S.failed(r, "hc send failed").unsure, true);
 });
 
+test("a name in any script goes to its tool directly; a tool that cannot wait is not timed", { skip: !W.IS_WINDOWS }, async () => {
+  const dir = folder();
+  const named = `${dir}/Nguyễn-Đỗ-日本.txt`, odd = `${dir}/O'Brien[1].txt`;
+  writeFileSync(named, "a");
+  writeFileSync(odd, "bb");
+  const started = () => fake.log.exec.at(-1);
+  assert.equal((await W.exec("cat", [named])).stdout, "a");
+  assert.match(started().command, /\/cat\.exe$/);
+  assert.equal((await W.exec("stat", ["-c", "%s", named])).stdout.trim(), "1");
+  assert.match(started().command, /\/stat\.exe$/);
+  // A quoted name goes by sh; only what can be left waiting is put under timeout.
+  assert.equal((await W.exec("stat", ["-c", "%s", odd])).stdout.trim(), "2");
+  assert.doesNotMatch(started().args.join(" "), /timeout/);
+  assert.equal((await W.exec("cat", [odd])).stdout, "bb");
+  assert.match(started().args.join(" "), /timeout/);
+});
+
 test("$0 is handed over as it is when it needs no quoting", { skip: !W.IS_WINDOWS }, async () => {
   folder();
   // A bash before 5 cannot take the added space off $0.

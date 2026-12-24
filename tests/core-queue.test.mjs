@@ -584,3 +584,25 @@ test("the chats that have a queue can be listed", async () => {
   writeFileSync(Q.queuePath(b, "c1"), "{half");
   assert.equal(await Q.waits(b, "c1"), true); // what can't be read may hold something
 });
+
+test("words typed over a queued message outlive the app, and the old ones don't go meanwhile", async () => {
+  const b = await scout(), w = rig(), q = w.open();
+  const item = await q.add(b, "home", "old words");
+  await q.hold(b, "home", item.id, true);
+  await q.keep(b, "home", item.id, "new words");
+  w.clock.t += 3 * Q.HOLD; // the app was closed, and is open again much later
+  const again = w.open();
+  assert.equal((await again.pump(b, "home", { status: "idle" })).why, "held");
+  assert.deepEqual(await again.pumpAll([b], { status: () => "idle" }), []);
+  assert.equal((await again.list(b, "home")).items[0].typed, "new words");
+  await again.edit(b, "home", item.id, "new words");
+  assert.equal((await again.list(b, "home")).items[0].typed, undefined);
+  await again.pump(b, "home", { status: "idle" });
+  assert.deepEqual(w.sent.map((s) => s.text), ["new words"]);
+  // Put away without saving: the old words go as before.
+  const other = await again.add(b, "home", "second");
+  await again.hold(b, "home", other.id, true);
+  await again.keep(b, "home", other.id, "half");
+  await again.hold(b, "home", other.id, false);
+  assert.equal((await again.list(b, "home")).items[0].typed, undefined);
+});

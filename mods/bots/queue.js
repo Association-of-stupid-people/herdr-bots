@@ -4,7 +4,8 @@
 // The queue never types into a terminal. The one thing it does with a message is hand it to
 // store.js `send`, and only `pump` and `sendNow` do that.
 //
-// <state dir>/queue-<chat>.json: { paused, sentAt, items: [{ id, at, text, state, error?, by?, sentAt?, before?, session? }] }
+// <state dir>/queue-<chat>.json: { paused, sentAt, items: [{ id, at, text, state, held?, error?, by?, sentAt?, before?, session? }] }
+//   held      the time somebody began to change its words: it doesn't go meanwhile
 //   waiting   not handed over yet
 //   sending   marked, then handed over; one a chat at a time, and by nobody else
 //   unsure    it may or may not have arrived: never sent again without the person saying so
@@ -18,7 +19,7 @@
 // whose mark it is writes down how its send went.
 
 import { exec, IS_WINDOWS } from "./win.js";
-import { readTextFile, writeTextFile } from "herdr";
+import { readTextFile, writeTextFile, shared, setShared } from "herdr";
 import * as S from "./store.js";
 import { uuid } from "./bot.js";
 
@@ -26,6 +27,8 @@ import { uuid } from "./bot.js";
 export const STALE = 6 * 60000;
 /** A chat reads idle for a moment after a message is handed over: the next one waits this long. */
 export const SETTLE = 5000;
+/** A message being changed waits this long: an editor left open, or lost, holds nothing for ever. */
+export const HOLD = 10 * 60000;
 export const MOST = 50;
 // Windows can't start a program with more than about 32,000 characters, and a message is typed as an
 // argument, its quotes and backslashes doubled, after a header and what rides along.
@@ -36,6 +39,15 @@ const ROOM = 700 * 1024;
 const bytes = (s) => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 0x80 ? 1 : c < 0x800 || (c >= 0xd800 && c < 0xe000) ? 2 : 3; } return n; };
 
 const FREE = [null, undefined, "idle", "done"];
+// Which chats have had something queued, shared by the copies of the mod.
+const MARKS = "bots.queued";
+const sharedMarks = {
+  add(slug, chat) {
+    const all = shared(MARKS) ?? {};
+    if (!all[slug]?.includes(chat)) setShared(MARKS, { ...all, [slug]: [...(all[slug] ?? []), chat] });
+  },
+  of: (slug) => shared(MARKS)?.[slug] ?? [],
+};
 /** Should a message typed now wait in the queue rather than go? */
 export const shouldQueue = (status, q) => !FREE.includes(status) || Boolean(q?.items?.length);
 export const queuePath = (b, chat) => `${S.stateDir(b)}/queue-${String(chat).replace(/[^\w.-]/g, "_")}.json`;
@@ -134,8 +146,9 @@ const disk = {
  * Stopping an agent and removing a chat go through `stop` and `drop`, which take what does it: the
  * queue is held first, so no copy types a message into what is being stopped or removed.
  */
-export function createQueue({ send = S.send, seen = seenInSession, session = sessionOf, exists = stillThere, io = disk, now = Date.now, me = uuid() } = {}) {
+export function createQueue({ send = S.send, seen = seenInSession, session = sessionOf, exists = stillThere, io = disk, now = Date.now, me = uuid(), marks = sharedMarks } = {}) {
   const inflight = new Set(); // ids this copy is handing over right now
+  const listed = new Set(), known = new Map(); // bots looked into once; slug -> chats that may have a queue
 
   const parse = (raw) => {
     let q = null;
@@ -175,7 +188,10 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     return s;
   };
   const fits = (q) => { if (bytes(JSON.stringify(q)) > ROOM) throw new Error("Too much waits in the queue already."); };
-  const clean = (item) => { for (const k of ["error", "by", "sentAt", "before", "session"]) delete item[k]; item.state = "waiting"; };
+  const clean = (item) => { for (const k of ["held", "typed", "error", "by", "sentAt", "before", "session"]) delete item[k]; item.state = "waiting"; };
+  // Held while an editor is open, and while words typed over it were neither saved nor put away.
+  const held = (item) => item.typed !== undefined || (Boolean(item.held) && Math.abs(now() - item.held) <= HOLD);
+  const note = (slug, chat) => { if (!known.has(slug)) known.set(slug, new Set()); known.get(slug).add(chat); };
 
   /** Adds a message at the end (`front`: before what waits). Returns it. */
   const add = (b, chat, text, { front = false } = {}) => change(b, chat, async (q) => {
@@ -185,6 +201,8 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     // Ahead of what waits, never ahead of the one being sent.
     if (front) q.items.splice(q.items[0]?.state === "sending" ? 1 : 0, 0, item); else q.items.push(item);
     fits(q);
+    note(b.slug, chat);
+    marks.add(b.slug, chat);
     return item;
   });
   const arrived = async (b, chat, item) => { try { return (await seen(b, chat, item)) > (item.before ?? 0); } catch { return false; } }; // false: not known to
@@ -203,9 +221,27 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     const item = itemIn(q, id);
     if (!item || item.state === "sending" || (await dropArrived(b, chat, q, item))) return false;
     item.text = bounded(text);
+    delete item.held;
+    delete item.typed;
     fits(q);
     if (item.state !== "unsure") clean(item);
     else try { item.before = await seen(b, chat, item); } catch {} // only what arrives from here on counts for the new words
+    return true;
+  });
+  /** An editor opens on a message (`on`) or is put away. False when it is being sent, or is gone. */
+  const hold = (b, chat, id, on) => change(b, chat, (q) => {
+    const item = itemIn(q, id);
+    if (!item || item.state === "sending") return false;
+    if (on) item.held = now(); else { delete item.held; delete item.typed; }
+    return true;
+  });
+  /** What is being typed over a message, so that it is there after the app was closed. */
+  const keep = (b, chat, id, text) => change(b, chat, (q) => {
+    const item = itemIn(q, id);
+    if (!item || item.state === "sending") return false;
+    const s = String(text ?? "").slice(0, LONGEST);
+    if (!s.trim() || s === item.text) delete item.typed; else item.typed = s;
+    fits(q);
     return true;
   });
   const remove = (b, chat, id) => change(b, chat, (q) => {
@@ -226,9 +262,9 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
   const resume = (b, chat) => change(b, chat, (q) => { q.paused = false; });
   // Somebody is handing this one over right now.
   const going = (item) => item.state === "sending" && (inflight.has(item.id) || (item.by !== me && Math.abs(now() - item.sentAt) <= STALE));
-  // Holds a chat's queue, then waits (about ten seconds) for a message already on its way. False when
+  // Stops a chat's queue, then waits (about ten seconds) for a message already on its way. False when
   // one still is.
-  async function hold(b, chat) {
+  async function pause(b, chat) {
     await change(b, chat, (q) => { q.paused = true; });
     for (let i = 0; i < 100; i++) {
       if (!(await list(b, chat)).items.some(going)) return true;
@@ -244,7 +280,7 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
   async function stop(b, chat, halt) {
     if (typeof halt !== "function") throw new Error("stop needs what stops the agent.");
     let settled = false;
-    try { settled = await hold(b, chat); }
+    try { settled = await pause(b, chat); }
     finally { await halt(); } // a queue that can't be held doesn't keep the agent from being stopped
     return settled ? {} : { late: true };
   }
@@ -277,6 +313,7 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     const item = id ? itemIn(q, id) : q.items[0];
     if (!item) return { why: "empty" };
     if (item.state !== "waiting") return { why: item.state };
+    if (held(item)) return { why: "held" };
     if (!id) {
       if (q.paused) return { why: "paused" };
       if (!FREE.includes(status)) return { why: "working" };
@@ -350,7 +387,7 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     if (typeof end !== "function") throw new Error("drop needs what removes the chat.");
     const all = [].concat(chats);
     for (const chat of all) {
-      if (!(await hold(b, chat))) throw Object.assign(new Error("A message is still being sent. Try again."), { busy: true });
+      if (!(await pause(b, chat))) throw Object.assign(new Error("A message is still being sent. Try again."), { busy: true });
     }
     await end();
     for (const chat of all) {
@@ -367,5 +404,30 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     return r.stdout.split("\n").map((n) => /^queue-(.+)\.json\r?$/.exec(n)?.[1]).filter(Boolean);
   }
 
-  return { me, chats, list, add, edit, remove, move, pump, sendNow, resend, reconcile, stop, resume, drop };
+  /**
+   * Sends what waits in any chat of any of `bots`, shown or not: call it on a timer. `status(b, chat)`:
+   * store.statusOf. While nothing waits nothing is started: each bot's folder is listed once, and
+   * after that only files are read. Returns what was tried, as `pump` answers it, with b and chat.
+   */
+  async function pumpAll(bots, { status, alive } = {}) {
+    const out = [];
+    for (const b of bots) {
+      try {
+        if (!listed.has(b.slug)) { for (const chat of await chats(b)) note(b.slug, chat); listed.add(b.slug); }
+      } catch {}
+      for (const chat of new Set([...(known.get(b.slug) ?? []), ...marks.of(b.slug)])) {
+        try {
+          const q = await list(b, chat), head = q.items[0];
+          if (!head) continue;
+          // What plainly waits for the chat to be free needs no lock and no look at the session.
+          const at = status(b, chat);
+          if (q.items.every((i) => i.state === "waiting") && (q.paused || held(head) || !FREE.includes(at))) continue;
+          out.push({ b, chat, ...(await pump(b, chat, { status: at, alive })) });
+        } catch (e) { out.push({ b, chat, why: "failed", error: e }); }
+      }
+    }
+    return out;
+  }
+
+  return { me, chats, list, add, edit, hold, keep, remove, move, pump, pumpAll, sendNow, resend, reconcile, stop, resume, drop };
 }

@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake } from "./support/harness.mjs";
 import * as sc from "./support/screens.mjs";
-import { A, P, S, world, sleep, asked, drawn, bash, press, within, one } from "./support/asks.mjs";
+import { A, P, S, world, sleep, asked, end, drawn, bash, press, within, one } from "./support/asks.mjs";
 
 test("a permission is shown whole and answered through the hook: allow once, or deny", async () => {
   const w = await world();
@@ -31,10 +31,26 @@ test("a permission is shown whole and answered through the hook: allow once, or 
   assert.deepEqual(w.pressed, []);
 });
 
+test("what is made of a request's input is made once, however often the asks are read", async () => {
+  const w = await world();
+  w.add("t1", { msg: "approve Bash: touch a" });
+  const h = await asked(w, "Bash", bash("touch a"));
+  const first = await one(w.b), again = await one(w.b);
+  assert.equal(again.blocks, first.blocks, "not worked out again: a request of 300 KB is read every 1.5 s");
+  assert.equal(again.id, first.id);
+  assert.deepEqual(await A.answer(w.b, again, press(again, "deny")), { ok: true });
+  await h.done;
+  const next = await asked(w, "Bash", bash("touch b"));
+  w.terms.t1.msg = "approve Bash: touch b";
+  assert.equal(drawn((await one(w.b)).blocks), "touch b");
+  assert.deepEqual(await A.answer(w.b, await one(w.b), { dismiss: true }), { ok: true });
+  await next.done;
+});
+
 test("a long command or file says it is cut, and 'Allow once' waits for the whole of it to be opened", async () => {
   const w = await world();
-  w.add("t1", { msg: "approve Bash: echo step-0 echo step-1" });
   const command = `${Array.from({ length: 600 }, (_, i) => `echo step-${i}`).join("\n")}\ntouch last-line`;
+  w.add("t1", { msg: `approve Bash: ${command.replace(/\s+/g, " ").slice(0, 330)}` });
   const h = await asked(w, "Bash", bash(command));
   const ask = await one(w.b);
   assert.equal(ask.cut, true);
@@ -56,7 +72,7 @@ test("a long command or file says it is cut, and 'Allow once' waits for the whol
   const huge = await asked(w, "Write", { file_path: "D:/w/b.txt", content: "x".repeat(400000) });
   const big = await one(w.b);
   assert.deepEqual([big.how, big.options], ["terminal", []]);
-  huge.child.kill("SIGKILL");
+  end(huge.child);
 });
 
 const QUESTIONS = { questions: [
@@ -144,7 +160,7 @@ test("one request takes one decision, from whichever copy is first; an ended hoo
   const gone = await asked(w, "Bash", bash("y"));
   w.terms.t1.msg = "approve Bash: y";
   const before = await one(w.b);
-  gone.child.kill("SIGKILL"); // Claude ends the hook when the person refuses in the terminal
+  end(gone.child); // Claude ends the hook when the person refuses in the terminal
   await gone.done;
   assert.equal((await A.answer(w.b, before, press(before, "allow"))).stale, true);
   assert.equal((await one(w.b)).how, "terminal");
@@ -234,7 +250,7 @@ const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00a0\u00ad\u200b-\u200
 
 test("F4: a command cannot hide its own text, and Vietnamese shows as it is", async () => {
   const w = await world();
-  w.add("t1", { msg: "approve Bash: echo" });
+  w.add("t1", { msg: "approve Bash" }); // (naming nothing: the commands below differ)
   const show = async (input) => {
     const h = await asked(w, "Bash", input);
     const ask = await one(w.b);
@@ -294,6 +310,22 @@ test("a card is its own dialog's: not an answered one's, whatever the tool", asy
   assert.equal((await c2()).how, "hook");
   q.msg = "answer: Delete everything? (Yes · No)";
   assert.deepEqual([(await c2()).how, (await c2()).options], ["terminal", []]);
+});
+
+test("a card shows only the request that hc's whole words are about", async () => {
+  const w = await world();
+  const t = w.add("t1", { msg: "approve Bash: npm test && npm publish" });
+  await asked(w, "Bash", bash("npm test && npm publish"));
+  assert.equal((await one(w.b)).how, "hook");
+  t.msg = "approve Bash: npm test"; // a helper's dialog, which has no hook
+  assert.deepEqual([(await one(w.b)).how, (await one(w.b)).options], ["terminal", []]);
+  // hc writes a command's lines as one; a long one may be shortened, and then its beginning is enough.
+  const long = `cd work\n${"echo step\n".repeat(60)}echo end`, flat = long.replace(/\s+/g, " ");
+  await asked(w, "Bash", bash(long));
+  for (const words of [flat, flat.slice(0, 320), "cd work echo step…", "cd work echo step..."]) {
+    t.msg = `approve Bash: ${words}`;
+    assert.equal((await one(w.b)).how, "hook", words.slice(0, 40));
+  }
 });
 
 test("what draws nothing is written out; emoji and Vietnamese stay as they are", () => {
