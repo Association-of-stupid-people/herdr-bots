@@ -10,7 +10,7 @@ import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
 import { describe, next } from "./cron.js";
-import { ORANGE, CLEAR, QUICK, clip, ago, ic, picture, button, iconButton, small, lookOf, spinner, guard, openPath } from "./ui.js";
+import { ORANGE, CLEAR, QUICK, clip, ago, ic, picture, button, iconButton, small, lookOf, spinner, guard, openPath, awaited } from "./ui.js";
 import { whenLabel } from "./dialogs.js";
 import { matchOf } from "./side.js";
 import { soulTab, memoryTab, settingsTab } from "./files.js";
@@ -66,6 +66,7 @@ async function stopWorker(address) {
 // ---- Home ----
 
 function homeTab(v, b, t) {
+  const read = v.itemsBy[b.slug] !== undefined; // until then "no items" is not said
   const all = v.itemsBy[b.slug] ?? [];
   // A search looks at every item's title and number, in all sections, folded or not.
   const q = v.searchingItems ? v.itemQuery.value().trim() : "";
@@ -145,7 +146,7 @@ function homeTab(v, b, t) {
     let tall = 0;
     for (const x of extra) {
       inner.push(h_flex().id(`ask-${x.address}`).h(32).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { v.narrowPanel = false; v.toBottom = true; cx.notify(); })
+        .on_click((_e, cx) => { v.narrowPanel = false; v.toEnd(); cx.notify(); })
         .child(glyph("needs_you", t))
         .child(div().flex_1().min_w(0).truncate().text_size(13)
           .child(`${x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? "An automation run" : b.name} ${v.asks[x.address] === "trust" ? "asks to trust its folder" : "asks for permission"} (see the chat)`)));
@@ -165,8 +166,9 @@ function homeTab(v, b, t) {
     } catch (e) { broken(`“${title}”`, e); }
   }
   v.matches = matches;
-  if (q && !items.length) out.push(div().px(8).py(8).flex_none().text_size(12.5).text_color(t.dim).child("No matching items."));
-  if (!q && !items.length && !asking.length) out.push(h_flex().px(8).py(10).gap(8).items_center()
+  if (!read) out.push(awaited(t, v.botErrors?.[b.slug]));
+  if (read && q && !items.length) out.push(div().px(8).py(8).flex_none().text_size(12.5).text_color(t.dim).child("No matching items."));
+  if (read && !q && !items.length && !asking.length) out.push(h_flex().px(8).py(10).gap(8).items_center()
     .child(div().opacity(0.6).child(picture(lookOf(b), 22)))
     .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child(v.filterNeeds ? (all.length ? "Nothing needs you." : "No items match.") : `Items appear here when ${b.name} needs you or takes something on.`)));
 

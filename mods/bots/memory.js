@@ -199,7 +199,8 @@ export async function undo(b, id) {
 
 /** The bot's topic files: memory/*.md, without the archive and the journal: [{ name, lines }]. */
 export async function topicFiles(b) {
-  const r = await exec("sh", ["-c", 'cd "$1/memory" 2>/dev/null || exit 0; for f in *.md; do [ -f "$f" ] && printf "%s\\t%s\\n" "$f" "$(wc -l < "$f" | tr -d " ")"; done', "sh", b.home]);
+  const r = await exec("sh", ["-c", '[ -e "$1/memory" ] && { ls "$1/memory" >/dev/null || exit 2; }; cd "$1/memory" 2>/dev/null || exit 0; for f in *.md; do [ -f "$f" ] && printf "%s\\t%s\\n" "$f" "$(wc -l < "$f" | tr -d " ")"; done; true', "sh", b.home]);
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "the memory folder can't be listed");
   return r.stdout.split("\n").filter(Boolean).map((l) => { const [name, lines] = l.split("\t"); return { name, lines: Number(lines) || 0 }; });
 }
 

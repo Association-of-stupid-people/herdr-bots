@@ -11,7 +11,7 @@ import { v_flex, h_flex, Input, HoverCard } from "gpui-base";
 import { run, shared, setShared, terminals } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
-import { ORANGE, CLEAR, TILES, QUICK, clip, ago, dayTime, ic, picture, button, iconButton, lookOf, spinner, setupCard, setupHeight } from "./ui.js";
+import { ORANGE, CLEAR, TILES, QUICK, clip, ago, dayTime, ic, picture, button, iconButton, lookOf, spinner, setupCard, setupHeight, awaited } from "./ui.js";
 import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
 
 /** What a row and what one nested line take of the section's height. */
@@ -405,7 +405,7 @@ function folderRow(v, e, t, ctx) {
 export function heightOf(v) {
   if (shared("bots.folded")) return 40;
   const extra = setupHeight(v);
-  if (!v.bots.length) return 152 + extra;
+  if (!v.bots.length) return (v.listed && !v.listError ? 152 : 40 + ROW + 4) + extra; // not read yet: no welcome card
   const s = snapshot(v);
   const list = v.searching && v.query.value().trim() ? v.results(s) : v.rows(s);
   let rows = 0;
@@ -516,7 +516,10 @@ export function renderSidebar(v, t) {
         .on_key_down((e, cx) => v.searchKey(e, cx))
         .child(Input.new(v.query).h_full().flex_1().text_size(12))
         .when(Boolean(q), (x) => x.child(iconButton("side-search-clear", "x", t, (cx) => { v.query.set_value(""); v.searchAt = 0; cx.notify(); })))))))
-    .when(!folded && v.bots.length === 0, (el) => el.child(v_flex().mx(8).p(12).gap(8).rounded(10).border_1().border_color(t.border)
+    // Before the bots are read there is no welcome: a spinner, or why they couldn't be.
+    .when(!folded && v.bots.length === 0 && !v.listed, (el) => el.child(v_flex().h(ROW).flex_none().child(awaited(t, v.listError))))
+    .when(!folded && v.bots.length === 0 && v.listed && Boolean(v.listError) && !v.problems.length, (el) => el.child(div().px(12).py(6).flex_none().text_size(12).text_color(t.ansi1).child(v.listError)))
+    .when(!folded && v.bots.length === 0 && v.listed && !v.listError, (el) => el.child(v_flex().mx(8).p(12).gap(8).rounded(10).border_1().border_color(t.border)
       .child(h_flex().children(["A1", "E1", "M1"].map((id, n) => div().ml(n ? -4 : 0).rounded(7).border(2).border_color(t.chrome).child(picture(id, TILES[n * 3][1], 20)))))
       .child(div().text_size(13).font_semibold().child("Your AI teammate"))
       .child(h_flex().gap(6).child(button("side-first", "+ New bot", t, () => newBotDialog(), true)).child(button("side-templates", "Templates", t, () => templatesDialog())))))

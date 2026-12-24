@@ -17,6 +17,7 @@ A mod for the [Herdr](https://herdr.dev) desktop app that brings [Orca](https://
 
 - **Bot folders** in the sidebar. **+ → New folder**, or **Move to folder…** in a bot's or group's menu; drag rows in and out, and folders among bots (in the *Manual* sort). Right-click a folder to add to it, rename, move or delete it; deleting one keeps its bots. A folded folder shows its bots' faces and what needs you. Search looks inside.
 - **Items:** search in Home (arrow keys and Enter), *Cancel* on a row under the pointer, hand an item to another bot or take it over, several questions answered or skipped with one **Send**, and *Delivered* on an answer the agent was handed.
+- **Steady reading:** a chat or room follows new messages only while you are at its end. Scrolled up, you are left where you are: when something new arrives a *Latest ↓* pill (*Needs your answer ↓* when a permission or trust card waits) takes you back. A chat already read opens at once, where you left it. The **×** on a side chat closes it (reopen it from the bot's **⋯** menu; an agent whose chat is only its terminal screen loses what was on it); *Delete chat…* in its right-click menu asks first. **Stop** stays beside **Send** while a bot works.
 - **Upkeep:** quiet side chats close by themselves and can be reopened; an item that only waits is checked again; a bot can't close an item that still has a worker, a wait or an open pull request; memory upkeep runs at a time of day you choose.
 - A usage limit stands out in amber, with when the bot goes on.
 

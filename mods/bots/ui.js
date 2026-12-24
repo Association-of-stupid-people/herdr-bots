@@ -126,6 +126,39 @@ export function guard(draw, t, what) {
   catch (e) { return div().px(12).py(6).flex_none().text_size(12).text_color(t.ansi1).child(`Couldn’t draw ${what}: ${e?.message ?? e}`); }
 }
 
+/** Where something is not read yet: a quiet spinner, or why it couldn't be read. */
+export function awaited(t, error, retry) {
+  const box = v_flex().flex_1().w_full().min_h(0).py(24).px(24).gap(8).items_center().justify_center();
+  if (!error) return box.child(div().id("reading").child(spinner(16, t.dim)));
+  return box.child(div().id("read-error").max_w(460).text_size(12.5).text_color(t.ansi1).child(error))
+    .when(Boolean(retry), (el) => el.child(button("read-retry", "Try again", t, retry)));
+}
+
+// A conversation starts with a spacer of LEAD and ends with one of FOOT; where it stops short, of
+// FOOT_SHORT, so that "Show newer" clears the pill over the foot. The row over or under the drawn ones
+// ("Show earlier", "Show newer") is EARLIER tall.
+export const LEAD = 8, EARLIER = 40, FOOT = 12, FOOT_SHORT = 36;
+/**
+ * After "Show earlier" or "Show newer" the rows above the reader changed, and what they were looking
+ * at is put back. A scroll handle can only reveal a direct child by the smallest scroll, so a marker
+ * one view tall is laid where the view should be, taking no room, and revealed. The app draws one
+ * frame of the new rows before it scrolls.
+ * `at.anchor`: { id, down, index }: the row of item `id`, at `index` in this draw, was `down` pixels
+ * under the view's top.
+ */
+export function holdPlace(rows, at) {
+  const anchor = at.anchor;
+  if (anchor?.index == null) return;
+  const { index, down } = anchor, view = at.handle.viewport_size().height;
+  rows.splice(index, 0, div().id("held-place").h(view).flex_none().mt(-down).mb(down - view));
+  if (!anchor.asked) { anchor.asked = true; at.handle.scroll_to_item(index); }
+}
+
+/** Over the foot of a conversation the reader is up in: the way to its end. `asking`: something there waits for an answer. */
+export const latest = (id, asking, t, action) => h_flex().absolute().left(0).right(0).bottom(6).justify_center()
+  .child(h_flex().id(id).h(26).px(12).flex_none().items_center().rounded(26).border_1().border_color(asking ? ORANGE : t.border).bg(t.popover)
+    .text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => action(cx)).child(asking ? "Needs your answer ↓" : "Latest ↓"));
+
 /** Puts a text on the clipboard. True only when it got there. */
 export async function copyWorked(text) {
   try {

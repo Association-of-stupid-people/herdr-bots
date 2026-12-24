@@ -116,8 +116,9 @@ let lastBots = [];
  */
 export async function listBots() {
   const dir = root(home());
-  const r = await exec("sh", ["-c", 'for d in "$1"/*/; do [ -f "${d}bot.json" ] && basename "$d"; done; true', "sh", dir]);
-  // A listing that failed is not an empty one: the bots seen last stay.
+  const r = await exec("sh", ["-c", 'if [ -e "$1" ]; then ls "$1" >/dev/null || exit 2; fi; for d in "$1"/*/; do [ -f "${d}bot.json" ] && basename "$d"; done; true', "sh", dir]);
+  // A listing that failed is not an empty one: the bots seen last stay. (A glob over a folder that
+  // can't be listed matches nothing and fails nothing, so it is listed first.)
   if (r.code !== 0) { listBots.problems = [{ slug: "", error: `Couldn't read the bots folder: ${why(r, "sh failed")}` }]; return lastBots; }
   const found = [], problems = [];
   for (const slug of r.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
@@ -271,7 +272,8 @@ export async function setTool(b, name, server) {
 }
 /** The bot's own skills (.claude/skills/<name>/SKILL.md): [{ name, about }]. */
 export async function listSkills(b) {
-  const r = await exec("sh", ["-c", 'cd "$1/.claude/skills" 2>/dev/null || exit 0; for d in */; do [ -f "${d}SKILL.md" ] && printf "%s\\t%s\\n" "${d%/}" "$(grep -m1 "^description:" "${d}SKILL.md" | sed "s/^description:[[:space:]]*//")"; done; true', "sh", b.home]);
+  const r = await exec("sh", ["-c", '[ -e "$1/.claude/skills" ] && { ls "$1/.claude/skills" >/dev/null || exit 2; }; cd "$1/.claude/skills" 2>/dev/null || exit 0; for d in */; do [ -f "${d}SKILL.md" ] && printf "%s\\t%s\\n" "${d%/}" "$(grep -m1 "^description:" "${d}SKILL.md" | sed "s/^description:[[:space:]]*//")"; done; true', "sh", b.home]);
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "the skills folder can't be listed");
   return r.stdout.split("\n").filter(Boolean).map((l) => { const [name, about] = l.split("\t"); return { name, about: about ?? "" }; });
 }
 
@@ -844,12 +846,13 @@ export function limitOf(text) {
 }
 
 /** A Claude session's conversation (see `transcript`). `last`: only its final lines. */
-export async function claudeTranscript(session, last = 400) {
+export async function claudeTranscript(session, last = 400, strict = false) {
   const path = await sessionFile(session);
   if (!path) return [];
   // Claude's file also holds whole API requests (hundreds of KB a turn): keep only the turns.
   // A message sent while it works is no user line but a "queued_command" attachment.
-  const r = await exec("sh", ["-c", `grep -v '"type":"api-request' "$1" | grep -E '"type":"(user|assistant|queued_command)"' | tail -n ${Number(last) || 400}`, "sh", path]);
+  const r = await exec("sh", ["-c", `head -c 1 "$1" >/dev/null || exit 2; grep -v '"type":"api-request' "$1" | grep -E '"type":"(user|assistant|queued_command)"' | tail -n ${Number(last) || 400}`, "sh", path]);
+  if (strict && r.code !== 0) throw new Error(r.stderr.trim() || `reading ${path} failed (${r.code})`);
   const items = [];
   const textOf = (content) => (typeof content === "string" ? content : (content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n"));
   // One delivery can be logged both ways: its lines name each other. The same words sent twice are two.
@@ -918,11 +921,12 @@ async function opencodeTranscript(b, session) {
  * A chat's conversation so far, oldest first:
  * { id, kind: "user" | "text" | "step" | "item" | "note" | "sched" | "mail" | "worker" | "error" | "screen", text, at }.
  */
-export async function transcript(b, chat = HOME) {
+/** `strict` (the chat being looked at): a read that fails throws, where the others take it for nothing said. */
+export async function transcript(b, chat = HOME, { strict = false } = {}) {
   const session = chatOf(b, chat).session;
   const driver = driverOf(b);
   if (driver === "opencode") return opencodeTranscript(b, session);
-  if (driver === "claude") return claudeTranscript(session);
+  if (driver === "claude") return claudeTranscript(session, 400, strict);
   const t = term(b, chat); // any other agent: its chat is what its terminal shows
   return t ? [{ id: `screen-${t.address}`, kind: "screen", text: (await screenAt(t.address, 200)).trimEnd(), at: Date.now() }] : [];
 }

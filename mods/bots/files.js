@@ -8,7 +8,7 @@ import * as S from "./store.js";
 import * as W from "./work.js";
 import * as M from "./memory.js";
 import { MEMORY_CAP } from "./bot.js";
-import { ORANGE, CLEAR, ago, ic, picture, button, iconButton, small, pills, label, lookOf, openPath } from "./ui.js";
+import { ORANGE, CLEAR, ago, ic, picture, button, iconButton, small, pills, label, lookOf, openPath, awaited } from "./ui.js";
 import { picker } from "./pictures.js";
 import { setPicture } from "./create.js";
 import { reviewDialog } from "./nav.js";
@@ -36,9 +36,17 @@ function editor(v, t, file) {
         .child(button("file-save", "Save", t, (cx) => v.save(cx), true))));
 }
 
+// Until the shown bot's file is read, what the editor holds is another's: nothing of it is shown.
+const fileRead = (v, b, side) => v.shownFile === `${b.slug}/${side}`;
+const unread = (v, b, t, side) => {
+  const why = v.fileError?.key === `${b.slug}/${side}` ? v.fileError.text : null;
+  return awaited(t, why, why ? (cx) => { v.fileError = null; v.tab(side, cx); } : null);
+};
+
 // ---- Soul: read it, or edit it ----
 
 export function soulTab(v, b, t) {
+  if (!fileRead(v, b, "soul")) return v_flex().flex_1().min_h(0).child(unread(v, b, t, "soul"));
   const text = v.dirty ? v.editor.value() : v.disk ?? "";
   const lines = text.trim() ? text.trim().split("\n").length : 0, words = text.trim() ? text.trim().split(/\s+/).length : 0;
   const head = h_flex().px(14).pb(8).gap(8).flex_none().items_center()
@@ -57,11 +65,15 @@ export function soulTab(v, b, t) {
 
 export function memoryTab(v, b, t) {
   const tab = v.memTab ?? "knows";
-  const facts = M.parseFacts(v.disk ?? "");
+  const read = fileRead(v, b, "memory");
+  const facts = read ? M.parseFacts(v.disk ?? "") : [];
   const tabs = h_flex().px(14).pb(8).gap(4).flex_none().items_center()
     .child(pills("mem-tab", [["knows", "What it knows"], ["history", "History"], ["file", "Open as file"]], tab, t, (key, cx) => { v.memTab = key; v.note = null; v.factEdit = null; cx.notify(); }))
     .child(div().flex_1())
-    .child(div().text_size(11).text_color(facts.length > MEMORY_CAP ? ORANGE : t.dim).tooltip("A session loads the first 200 lines.").child(`${facts.length} / ${MEMORY_CAP} lines`));
+    .child(div().text_size(11).text_color(facts.length > MEMORY_CAP ? ORANGE : t.dim).tooltip("A session loads the first 200 lines.").child(read ? `${facts.length} / ${MEMORY_CAP} lines` : ""));
+  if (tab !== "history" && !read) return v_flex().flex_1().min_h(0).child(tabs).child(unread(v, b, t, "memory"));
+  if (tab === "history" && v.history == null) return v_flex().flex_1().min_h(0).child(tabs)
+    .child(awaited(t, v.unreadable?.history, v.unreadable?.history ? (cx) => { v.reloadPanel(cx).then(() => cx.notify()); } : null));
   if (tab === "file") return v_flex().flex_1().min_h(0).child(tabs).child(editor(v, t, "MEMORY.md"));
   if (tab === "history") {
     const all = v.history ?? [], limit = v.historyLimit ?? 60, rows = all.slice(0, limit);
@@ -105,6 +117,7 @@ export function memoryTab(v, b, t) {
               .child(iconButton(`fact-edit-${n}`, "pencil", t, (cx) => { v.factEdit = f.key; v.factInput.set_value(f.text); v.factInput.focus(); cx.notify(); }).tooltip("Edit"))
               .child(iconButton(`fact-forget-${n}`, "trash", t, (cx) => v.act(cx, () => M.forgetFact(b, f))).tooltip("Forget")));
       }))
+      .when(Boolean(v.unreadable?.["topic files"]), (el) => el.child(div().px(4).pt(8).text_size(12).text_color(t.ansi1).child(v.unreadable["topic files"])))
       .when((v.topics ?? []).length > 0, (el) => el
         .child(div().px(4).pt(12).pb(2).text_size(11).font_semibold().text_color(t.dim).child(`TOPIC FILES · ${v.topics.length} ${v.topics.length === 1 ? "file" : "files"}`))
         .children(v.topics.map((f) => h_flex().id(`topic-${f.name}`).h(28).px(4).gap(8).flex_none().items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
@@ -181,7 +194,7 @@ export function settingsTab(v, b, t) {
     .child(hint(`${b.name} reads its chats since the last tidy-up, adds what you told it, merges repeated lines and files details into topic files. Lines without a date are never taken out, and nothing is erased.`))
     .child(h_flex().pt(6).gap(8).items_center()
       .child(div().flex_1().text_size(11.5).text_color(v.tidy?.note && !v.tidy?.last ? t.ansi1 : t.dim)
-        .child(v.tidy?.last ? `Last tidied ${dayOf(v.tidy.last)}, ${hhmm(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : v.tidy?.note || "It hasn't tidied yet."))
+        .child(!v.tidy ? "" : v.tidy.last ? `Last tidied ${dayOf(v.tidy.last)}, ${hhmm(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : v.tidy.note || "It hasn't tidied yet."))
       .when(Boolean(v.tidy?.last), (el) => el.child(small("set-tidy-review", "Review", t, () => reviewDialog(b.slug))))
       .child(running === "tidy" ? div().text_size(11.5).text_color(t.muted).child("Tidying…") : small("set-tidy-now", "Tidy now", t, (cx) => v.background(b, "tidy", cx))))
     .child(label("ITEMS", t))
@@ -196,7 +209,8 @@ export function settingsTab(v, b, t) {
       .child(div().flex_1().h(28).px(8).flex().items_center().rounded(7).border_1().border_color(t.input).bg(t.surface).child(Input.new(v.toolIn).h_full().w_full().text_size(12.5)))
       .when(Boolean(v.toolIn.value().trim()), (el) => el.child(button("tool-add", "Add", t, (cx) => { const text = v.toolIn.value().trim(); v.toolIn.set_value(""); v.act(cx, () => S.addTool(b, text)); }, true))))
     .child(label("SKILLS", t))
-    .when(!(v.skills ?? []).length, (el) => el.child(hint(`${b.name} has no skills of its own yet. It writes one when you ask it to remember how to do a job.`)))
+    .when(Boolean(v.unreadable?.skills), (el) => el.child(div().text_size(12).text_color(t.ansi1).child(v.unreadable.skills)))
+    .when(v.skills != null && !v.skills.length, (el) => el.child(hint(`${b.name} has no skills of its own yet. It writes one when you ask it to remember how to do a job.`)))
     .children((v.skills ?? []).map((x) => h_flex().id(`skill-${x.name}`).pt(4).gap(8).items_center().cursor_pointer()
       .on_click(() => openPath(`${b.home}/.claude/skills/${x.name}/SKILL.md`))
       .child(ic("sparkles", 13, t.muted)).child(div().flex_none().text_size(12.5).child(x.name)).child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(x.about))))

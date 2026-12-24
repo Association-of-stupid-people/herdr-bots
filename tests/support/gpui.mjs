@@ -79,7 +79,11 @@ function state(kind, options = {}) {
 }
 export const InputState = { new: (options) => state("input", options) };
 export const TextareaState = { new: (options) => state("textarea", options) };
-export const ScrollHandle = { new: () => ({ scrolled: [], scroll_to_item(i) { this.scrolled.push(i); }, scroll_to_bottom() { this.scrolled.push("bottom"); } }) };
+// Where the area is (`y`, `view`, `content`, all zero before the first frame) is what a test says it is.
+export const ScrollHandle = { new: () => ({ scrolled: [], y: 0, view: 0, content: 0, released: false,
+  offset() { return { x: 0, y: this.y }; }, viewport_size() { return { width: 600, height: this.view }; }, content_size() { return { width: 600, height: this.content }; },
+  release() { this.released = true; return true; },
+  scroll_to_item(i) { this.scrolled.push(i); }, scroll_to_bottom() { this.scrolled.push("bottom"); } }) };
 
 export class View {}
 

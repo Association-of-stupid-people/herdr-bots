@@ -9,7 +9,8 @@ import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
 import * as M from "./memory.js";
-import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, ic, picture, button, iconButton, small, pills, find, lookOf, spinner, guard, openPath, setupCard } from "./ui.js";
+import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, ic, picture, button, iconButton, small, pills, find, lookOf, spinner, guard, openPath, setupCard, awaited, latest, holdPlace, EARLIER, FOOT, FOOT_SHORT } from "./ui.js";
+import { firstDrawn, stops, drew, DRAWN } from "./reading.js";
 import { closeView, newBotDialog, templatesDialog, reviewDialog } from "./nav.js";
 import { side } from "./home.js";
 import { renderRoom } from "./room.js";
@@ -23,10 +24,17 @@ export const CHAT_PAGE = 60;
 const SLOW_START = 45000; // an agent this long without a word gets a card with what to do
 
 // What is missing, above whatever the view shows.
-const setup = (v, t) => setupCard(v, t, "view").map((card) => div().w_full().px(24).pt(8).flex_none().child(card));
+const setup = (v, t) => setupCard(v, t, "view").map((card) => div().w_full().min_w(0).px(24).pt(8).flex_none().child(card));
 
 export function renderBot(v, t) {
   const b = v.bot;
+  // Until the bots have been looked for, and the picked one found, "none yet" is not said.
+  const error = v.bots.length ? null : v.listError;
+  // min_w(0): a long path in an error must not set the view's width.
+  if (!b && (!v.listed || error || v.sel)) return v_flex().flex_1().min_w(0).h_full().items_center().justify_center().gap(12)
+    .children(setup(v, t))
+    .child(awaited(t, error ?? (v.sel ? v.note : null), error ? (cx) => { v.reload(cx); } : null))
+    .when(v.inView, (el) => el.child(button("first-close", "Close", t, (cx) => v.leave(cx))));
   if (!b) return v_flex().flex_1().h_full().items_center().justify_center().gap(12)
     .children(setup(v, t))
     .child(h_flex().children(["A1", "E1", "M1"].map((id, n) => div().ml(n ? -8 : 0).rounded(13).border(3).border_color(t.background).child(picture(id, TILES[n * 3][1], 40)))))
@@ -74,16 +82,20 @@ function strip(v, b, t, wide) {
   const live = S.term(b, v.chat);
   const tab = (c) => {
     const on = c.id === v.chat, st = S.statusOf(b, c.id);
-    return h_flex().id(`chat-tab-${c.id}`).h(29).px(10).gap(7).flex_none().items_center().rounded(7).cursor_pointer().text_size(12.8)
+    // Tabs give way, names cut, before the bar's buttons are pushed off a narrow window.
+    return h_flex().id(`chat-tab-${c.id}`).h(29).px(10).gap(7).min_w(0).items_center().rounded(7).cursor_pointer().text_size(12.8)
       .border(1).border_color(on ? t.border : t.chrome).bg(on ? t.raised : t.chrome).text_color(on ? t.foreground : t.muted)
       .hover((s) => s.bg(on ? t.raised : t.hover))
       .on_click((_e, cx) => v.selectChat(c.id, cx))
+      .when(c.id !== S.HOME, (el) => el.on_mouse_down("right", () => v.chatMenu(b, c)))
       .child(c.id === S.HOME ? picture(lookOf(b), 16) : ic(c.past ? "history" : "message-square", 14, t.muted))
-      .child(div().max_w(170).truncate().child(c.id === S.HOME ? b.name : c.title))
+      .child(div().min_w(0).max_w(170).truncate().child(c.id === S.HOME ? b.name : c.title))
       .when(st === "working" || st === "starting", (el) => el.child(spinner(12, t.working)))
       .when(st === "blocked", (el) => el.child(div().size(6).rounded(3).flex_none().bg(ORANGE)))
-      // A chat other than Home closes from its own tab, as a tab of the app does.
+      // A chat other than Home closes from its own tab, as a tab of the app does; it can be opened again.
       .when(c.id !== S.HOME && on, (el) => el.child(div().id(`chat-close-${c.id}`).flex_none().text_color(t.dim).hover((s) => s.text_color(t.foreground))
+        // A chat that is only its terminal's screen (another agent's) has nothing to come back to.
+        .tooltip(S.driverOf(b) === "screen" ? "Close chat (ends its terminal: what is on screen is not kept)" : "Close chat (reopen it from the bot’s ⋯ menu)")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => v.closeChat(b, c.id, cx)).child(ic("x", 13, t.dim))));
   };
   const fresh = (cx) => (v.items.length && shared("bots.askNewChat") !== false
@@ -104,9 +116,10 @@ function strip(v, b, t, wide) {
 }
 
 // One row of the conversation, centered in a readable column.
-const row = (el) => h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(760).child(el));
+const row = (el) => h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(760).min_w(0).child(el));
 
 function chat(v, b, t) {
+  const at = v.at; // where the reader is in this conversation
   const st = S.statusOf(b, v.chat);
   const mine = S.term(b, v.chat);
   const ask = mine ? v.asks[mine.address] ?? null : null;
@@ -114,7 +127,7 @@ function chat(v, b, t) {
   const busy = st === "working" || (st === "starting" && !stuck);
   const rows = [div().h(8).flex_none()];
   const bubble = (id, text, faint) => row(h_flex().w_full().justify_end().pt(14).pb(2)
-    .child(div().id(id).max_w(600).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised)
+    .child(div().id(id).max_w(600).min_w(0).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised)
       .text_size(13.5).opacity(faint ? 0.55 : 1).child(text)));
   const md = (id, text) => TextView.markdown(id, text).selectable();
   // A turn: what the bot did after one message. As in Orca, only its last message stays in view
@@ -123,7 +136,13 @@ function chat(v, b, t) {
   const known = new Set(); // items this conversation has already named
   const flush = (live) => {
     if (!turn || (!turn.entries.length && !live)) { turn = null; return; }
-    const id = turn.id, open = live || v.turns[id];
+    const id = turn.id;
+    // A reader who was up while this turn ran keeps it as it was when it ends: the same steps, at the
+    // same sizes. Folding or restyling it would move the text they are reading.
+    const kept = at.live?.id === id ? at.live.step : at.held[id]; // the first step drawn last time
+    if (!live && at.live?.id === id) { if (at.following) delete at.held[id]; else at.held[id] = at.live.step; at.live = null; }
+    const held = !live && Object.hasOwn(at.held, id), asLive = live || held;
+    const open = asLive || v.turns[id];
     const took = (turn.end || Date.now()) - (turn.start || Date.now());
     // One note per item a turn touched, worded by the most telling thing it did to it.
     const verbs = new Map();
@@ -143,23 +162,40 @@ function chat(v, b, t) {
       return true;
     });
     const texts = entries.filter((x) => x.kind === "text");
-    const final = live ? null : texts[texts.length - 1] ?? null;
+    const final = asLive ? null : texts[texts.length - 1] ?? null;
     const folded = entries.some((x) => x.kind === "step" || (x.kind === "text" && x !== final));
     rows.push(row(h_flex().id(`turn-${id}`).h(30).gap(8).items_center().text_size(13).text_color(t.muted)
       .when(folded && !live, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => { v.turns[id] = !v.turns[id]; cx.notify(); }))
+        .on_click((_e, cx) => { if (held) delete at.held[id]; v.turns[id] = !open; v.recheckSoon(cx); cx.notify(); }))
       .child(v.avatar(b, t, 20))
       .when(live, (el) => el.child(spinner(12, t.working)))
       .child(live ? `Working for ${span(took)}` : `Worked for ${span(took)}`)
       .when(folded && !live, (el) => el.child(ic(open ? "chevron-down" : "chevron-right", 13, t.dim)))));
     const steps = entries.filter((x) => x.kind === "step");
-    const shown = new Set(live ? steps.slice(-8) : steps);
+    // No turn is drawn past DRAWN parts, so a very long one can't stall the draw. Only what folds away
+    // once it has ended counts, its steps and notes on the way: never its answer.
+    const answer = live ? null : texts[texts.length - 1];
+    let parts = 0, more = 0, cutAt = 0;
+    const room = () => {
+      if ((live && at.following) || parts++ < DRAWN) return true;
+      if (!more++) cutAt = rows.length;
+      return false;
+    };
+    // Its last eight steps while it works; a reader up in it keeps the ones they had.
+    const had = steps.findIndex((x) => x.id === kept);
+    let start = 0;
+    if (live) {
+      start = Math.max(0, steps.length - 8);
+      if (!at.following && had >= 0 && had < start) start = had;
+      at.live = { id, step: steps[start]?.id ?? null };
+    } else if (held && had >= 0) start = had;
+    const shown = new Set(steps.slice(start));
     for (const x of entries) {
       if (x === final) continue;
-      if (x.kind === "step") { if (open && shown.has(x)) rows.push(row(h_flex().pl(28).py(2).gap(8).items_center().text_size(12).text_color(t.dim).child(div().truncate().child(x.text)))); }
+      if (x.kind === "step") { if (open && shown.has(x) && room()) rows.push(row(h_flex().pl(28).py(2).gap(8).items_center().text_size(12).text_color(t.dim).child(div().truncate().child(x.text)))); }
       else if (x.kind === "text") {
-        if (live) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${x.id}`, x.text))));
-        else if (open) rows.push(row(div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(md(`m-${x.id}`, x.text))));
+        if (asLive) { if (x === answer || room()) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${x.id}`, x.text)))); }
+        else if (open && room()) rows.push(row(div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(md(`m-${x.id}`, x.text))));
       }
       else if (x.kind === "item") rows.push(row(h_flex().id(`note-${x.id}`).h(26).gap(6).items_center().cursor_pointer().text_size(13).text_color(t.muted)
         .on_click((_e, cx) => { v.side = "home"; v.narrowPanel = true; v.openTheItem(x.n, cx); })
@@ -169,24 +205,34 @@ function chat(v, b, t) {
         .when(Boolean(x.tail), (el) => el.child(x.tail))));
       else if (x.kind === "error") rows.push(row(div().py(5).text_size(12.5).text_color(t.ansi1).child(x.text)));
     }
+    if (more) rows.splice(cutAt, 0, row(div().pl(28).py(2).text_size(12).text_color(t.dim).child(`${more} more in this turn`)));
     if (final) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${final.id}`, final.text))));
     turn = null;
   };
   const head = (icon, text) => h_flex().gap(6).items_center().text_size(13).text_color(t.muted).child(ic(icon, 14, t.muted)).child(div().truncate().child(text));
   const title = S.chatsOf(b).find((c) => c.id === v.chat)?.title ?? "Home Chat";
   const all = derived(v, title);
-  // The newest, counting what takes a line of its own: a turn's steps are folded away.
+  // The newest, or what a reader who is up has in front of them: a line each but for a turn's steps, folded away.
+  const inTurn = (i) => i.kind === "step" || i.kind === "text" || i.kind === "error" || i.kind === "item";
+  const lines = { line: (i) => i.kind !== "step", joined: inTurn };
   const limit = v.chatLimit ?? CHAT_PAGE;
-  let from = all.length;
-  for (let n = 0; from > 0 && n < limit && all.length - from < limit * 6; from--) if (all[from - 1].kind !== "step") n++;
-  if (from > 0) rows.push(row(h_flex().w_full().justify_center().py(8).child(small("chat-earlier", "Show earlier", t, (cx) => { v.chatLimit = limit + CHAT_PAGE; cx.notify(); }))));
+  const from = firstDrawn(at, all, limit, lines);
+  const turnOf = (id, text, action) => row(h_flex().w_full().h(EARLIER).justify_center().items_center().child(small(id, text, t, action)));
+  if (from > 0) rows.push(turnOf("chat-earlier", "Show earlier", (cx) => { v.chatLimit = Math.min(DRAWN, limit + CHAT_PAGE); v.showEarlier(at, cx, all, from, lines); }));
   const chip = (n) => h_flex().h(20).max_w(300).px(6).flex_none().items_center().rounded(6).bg(t.raised).text_size(12).text_color(t.foreground)
     .child(div().truncate().child(`#${n} ${(v.itemsBy[b.slug] ?? []).find((i) => i.n === n)?.title ?? ""}`));
   // One entry that can't be drawn says so; the rest of the conversation stays.
   const lost = (e) => { turn = null; rows.push(row(div().py(4).text_size(12).text_color(t.ansi1).child(`Couldn’t draw this part: ${e?.message ?? e}`))); };
-  for (const i of all.slice(from)) {
+  if (at.anchor) at.anchor.index = null;
+  const stop = stops(at, all, CHAT_PAGE), marks = []; // where a later draw may start: [row, id]
+  let end = from;
+  for (; end < all.length; end++) {
+    const i = all[end];
     try {
-    if (i.kind === "step" || i.kind === "text" || i.kind === "error" || i.kind === "item") {
+    if (!inTurn(i)) { flush(false); if (stop(end, rows.length)) break; marks.push([rows.length, i.id]); }
+    // The row to put back in place: its turn's first, or its own.
+    if (at.anchor?.id === i.id) at.anchor.index = rows.length;
+    if (inTurn(i)) {
       if (!turn) turn = { id: i.id, start: i.at, end: i.at, entries: [] };
       // What follows a note (the bot was created, or stopped) starts when it starts, not when the note was made.
       if (turn.loose && !turn.entries.length) turn.start = i.at;
@@ -253,8 +299,12 @@ function chat(v, b, t) {
     turn = { id: i.id, start: i.at, end: i.at, entries: [], loose: i.kind === "note" && i.text !== "Bot created" };
     } catch (e) { lost(e); }
   }
+  drew(at, all, from, end);
   const sent = v.pending.length > 0;
-  if (!sent) { try { flush(busy); } catch (e) { lost(e); } }
+  // Where the drawn part stops short, what belongs to the end (the running turn, cards) is not drawn.
+  let foot = null;
+  if (at.cut) { try { flush(false); } catch (e) { lost(e); } foot = rows.length; }
+  else if (!sent) { try { flush(busy); } catch (e) { lost(e); } }
   else {
     flush(false);
     v.pending.forEach((p, n) => rows.push(bubble(`p-${n}`, p.text, true)));
@@ -262,27 +312,27 @@ function chat(v, b, t) {
   }
   // What its agents ask in their terminals: this chat's, and its workers'. The owner answers here.
   const card = (id, title, body, mono, buttons) => row(v_flex().id(id).my(8).p(12).gap(10).rounded(10).border_1().border_color(ORANGE).bg(t.surface)
-    .child(h_flex().gap(8).items_center().child(div().size(8).rounded(8).flex_none().bg(ORANGE)).child(div().text_size(13).font_semibold().child(title)))
+    .child(h_flex().gap(8).items_center().child(div().size(8).rounded(8).flex_none().bg(ORANGE)).child(div().min_w(0).text_size(13).font_semibold().child(title)))
     .when(Boolean(body), (el) => el.child(mono
       ? div().p(8).rounded(8).bg(t.background).text_size(12).text_color(t.muted).font_family(settings().font_family ?? "monospace").child(body)
       : div().text_size(12).text_color(t.muted).child(body)))
     .child(h_flex().gap(8).flex_wrap().justify_end().children(buttons)));
-  let cards = 0;
+  let cards = 0, asking = 0; // asking: the cards that wait for an answer
   for (const x of v.askers(b)) {
     const a = x.address, who = x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? `${b.name}'s automation run` : b.name;
     const open = button(`peek-${a}`, "Open terminal", t, () => v.peek(a));
     const own = a === mine?.address;
     const again = own && !v.isSending(b, v.chat) ? [button(`retry-${a}`, "Try again", t, (cx) => v.retryStart(b, cx, a))] : [];
     const late = own && st === "starting" && v.startingAt?.[a] != null && Date.now() - v.startingAt[a] > SLOW_START;
-    if (v.asks[a] === "trust") { cards++; rows.push(card(`trust-${a}`, `Let ${who} work in its folder?`,
+    if (v.asks[a] === "trust") { cards++; asking++; rows.push(card(`trust-${a}`, `Let ${who} work in its folder?`,
       `Claude Code asks this once for a new folder. It will be able to read, edit and run files in ${String(x.cwd ?? b.home).replace(home(), "~")}.`, false,
       [button(`trust-no-${a}`, "Not now", t, (cx) => v.answerTrust(a, false, cx)), button(`trust-yes-${a}`, "Trust and start", t, (cx) => v.answerTrust(a, true, cx), true)])); }
-    else if (v.asks[a] === "bypass") { cards++; rows.push(card(`bypass-${a}`, `${who}: Claude Code's Bypass Permissions warning`,
+    else if (v.asks[a] === "bypass") { cards++; asking++; rows.push(card(`bypass-${a}`, `${who}: Claude Code's Bypass Permissions warning`,
       "Full access runs Claude Code in Bypass Permissions mode, where it asks before nothing. It warns once and waits for your answer. Herdr doesn't accept it for you: read it in the terminal and choose there.", false, [open])); }
-    else if (v.asks[a] === "other" || late) { cards++; rows.push(card(`other-${a}`, v.asks[a] === "other" ? `${who} needs you` : `${who} is taking long to start`,
+    else if (v.asks[a] === "other" || late) { cards++; if (v.asks[a]) asking++; rows.push(card(`other-${a}`, v.asks[a] === "other" ? `${who} needs you` : `${who} is taking long to start`,
       v.asks[a] === "other" ? `${S.agentName(S.agentOf(b))} is asking something in its terminal before it starts. Answer it there.`
         : `${S.agentName(S.agentOf(b))} hasn't answered yet. Look at its terminal, or start it again.`, false, [...again, open])); }
-    else if (S.statusAt(x) === "blocked") { cards++; rows.push(v.perms[a]
+    else if (S.statusAt(x) === "blocked") { cards++; asking++; rows.push(v.perms[a]
       ? card(`perm-${a}`, `${who} asks for permission`, v.perms[a], true,
         [open, button(`perm-no-${a}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(a, false), `perm-${a}`)), button(`perm-yes-${a}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(a, true), `perm-${a}`), true)])
       : card(`perm-${a}`, `${who} needs you`, "It is waiting for your answer in its terminal.", false, [open])); }
@@ -300,12 +350,24 @@ function chat(v, b, t) {
         .child(button(`offer-no-${o.id}`, "Not now", t, (cx) => v.takeOffer(b, o, false, cx)))
         .child(button(`offer-yes-${o.id}`, "Create bot", t, (cx) => v.takeOffer(b, o, true, cx), true)))));
   }
-  rows.push(div().h(12).flex_none());
-  if (v.toBottom) { v.toBottom = false; v.scroll.scroll_to_item(rows.length - 1); }
+  if (foot != null) {
+    rows.length = foot;
+    rows.push(turnOf("chat-newer", "Show newer", (cx) => v.showNewer(at, cx, marks, foot, all[end]?.id)));
+  }
+  rows.push(div().h(at.cut ? FOOT_SHORT : FOOT).flex_none());
+  // A card that has just come up, or an automation's result: a reader at the end is taken to it.
+  const extra = all.length - v.items.length, news = at.extra != null && extra > at.extra;
+  if (at.following && (cards > at.cards || news)) at.jump = true;
+  else if (news) at.below = true;
+  at.cards = cards; at.extra = extra;
+  if (at.jump) { at.jump = false; at.anchor = null; at.handle.scroll_to_item(rows.length - 1); }
+  else holdPlace(rows, at);
 
   // A new bot whose first turn ended with nothing said can be greeted again.
   const silent = v.chat === S.HOME && !sent && !busy && !cards && v.items.length > 0 && v.items.every((i) => i.kind === "note") && st == null && S.driverOf(b) === "claude";
-  const read = v.loadedKey === `${b.slug}/${v.chat}/${S.chatsOf(b).find((c) => c.id === v.chat)?.session}`;
+  const key = v.chatKey(b), read = v.loadedKey === key;
+  const failed = !read && v.readError?.key === key ? v.readError.text : null;
+  const running = st === "working" || st === "starting";
   const empty = read && (v.items.length === 0 || silent) && !sent && !busy && !cards;
   const glow = (v.glow ?? 0) > Date.now();
   const ready = Boolean(v.msg.value().trim());
@@ -325,9 +387,13 @@ function chat(v, b, t) {
           .child(silent ? "Couldn’t finish setting up: its first message got no answer." : v.chat !== S.HOME ? `A side chat: a separate topic with ${b.name}. It knows the same soul and memory.`
             : clip(v.purpose[b.slug], 240) || `Ask ${b.name} anything. It remembers what matters across chats.`))
         .when(silent, (el) => el.child(button("kick-again", "Try again", t, (cx) => v.retryKickoff(b, cx), true)))
-      // The conversation fades in once it has been read.
-      : v_flex().id("chat-rows").flex_1().min_h(0).track_scroll(v.scroll).overflow_y_scrollbar().opacity(read || sent ? 1 : 0).transition("opacity", FADE).children(rows))
-    .when(Boolean(v.note), (el) => el.child(row(div().pb(6).text_size(12).text_color(t.ansi1).child(v.note))))
+      // The conversation fades in the first time it is read. Each chat is its own element: a switch to one already read doesn't.
+      : v_flex().relative().flex_1().min_h(0)
+        .child(v_flex().id(`chat-rows-${b.slug}-${v.chat}`).flex_1().min_h(0).track_scroll(at.handle).overflow_y_scrollbar().opacity(read || sent || cards ? 1 : 0).transition("opacity", FADE).children(rows))
+        .when(!read && !sent && !cards, (el) => el.child(v_flex().absolute().top(0).left(0).size_full()
+          .child(awaited(t, failed, failed ? (cx) => { v.readError = null; v.unreadFrom = null; v.loadChat(cx); cx.notify(); } : null))))
+        .when(!at.following && (at.below || at.cut || asking > 0), (el) => el.child(latest("chat-latest", asking > 0, t, (cx) => { v.toEnd(); cx.notify(); }))))
+    .when(Boolean(v.note) && v.note !== failed, (el) => el.child(row(div().pb(6).text_size(12).text_color(t.ansi1).child(v.note))))
     .child(h_flex().w_full().flex_none().justify_center().px(24)
       // Files dropped on the composer are named in the message, for the bot to read.
       .child(v_flex().id("composer").w_full().max_w(760).p(6).gap(4).rounded(12).border_1().border_color(glow ? t.accent : t.input).bg(t.surface)
@@ -344,12 +410,12 @@ function chat(v, b, t) {
             .text_size(12).text_color(v.menu ? t.foreground : t.muted).bg(v.menu ? t.selected : CLEAR)
             .hover((s) => s.bg(t.hover)).on_click((_e, cx) => v.openMenu(b, cx))
             .child(picked).child(ic("chevron-down", 12, t.dim)))
-          .child(st === "working" && !ready
-            ? h_flex().id("stop").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer().bg(t.solid)
-              .on_click((_e, cx) => v.act(cx, () => S.interrupt(b, v.chat))).child(ic("square", 11, t.solid_foreground))
-            : h_flex().id("send").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer()
-              .bg(ready ? t.solid : t.raised).on_click((_e, cx) => v.sendMsg(cx))
-              .child(ic("arrow-up", 14, ready ? t.solid_foreground : t.dim))))))
+          // Stop is there all the while it works or starts, beside Send.
+          .when(running, (el) => el.child(h_flex().id("stop").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer().bg(t.solid)
+            .tooltip(`Stop ${b.name}`).on_click((_e, cx) => v.act(cx, () => S.interrupt(b, v.chat))).child(ic("square", 11, t.solid_foreground))))
+          .child(h_flex().id("send").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer()
+            .bg(ready ? t.solid : t.raised).on_click((_e, cx) => v.sendMsg(cx))
+            .child(ic("arrow-up", 14, ready ? t.solid_foreground : t.dim))))))
     .child(row(div().h(24).px(8).pt(4).text_size(10.5).text_color(t.dim).truncate()
       .child(`This computer · ${b.home.replace(home(), "~")}`)));
 }

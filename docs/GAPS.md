@@ -24,7 +24,8 @@ memory upkeep time, closing quiet chats, rechecking a bare wait, and the guard o
   computers. Approvals show in the room as a row with Allow once / Deny, not in a dock.
 - **Generated pictures.** They need an image-making agent (codex, grok or agy).
 - **Composer:** the `@` and `/` menus, image pills, the list of queued messages (Steer, Edit,
-  Delete, reorder), the context meter. A message sent while the bot works shows as a faint bubble;
+  Delete, reorder), the context meter. A message sent while the bot works shows as a faint bubble
+  (**Stop** is beside **Send** all that while);
   a dropped or pasted file is named in the message by its path.
 - **Item comments:** image grid and viewer, file and skill pickers, Retry / Discard on a failed send
   (the text comes back to the box with a note).
@@ -44,6 +45,16 @@ memory upkeep time, closing quiet chats, rechecking a bare wait, and the guard o
 
 ## Different on purpose
 
+- **Where you are in a chat** is kept for the last 12 chats and rooms looked at; older ones open at
+  their end. The mod can't see the scrollbar being dragged, so it looks ten times a second.
+- **Show earlier** draws one frame of the added rows before your place is put back: a scroll area can
+  only be moved after the layout that added them.
+- A reader up in a chat longer than one read (its newest 400 lines) keeps what was above, up to 3000
+  items; past that the oldest ones above the reader, or the ones between them and the newest read,
+  give way, and a line says where.
+- A reader up is drawn about 240 rows around their place, so a draw stays quick; **Show newer** and
+  **Latest ↓** reach the rest. One very long turn shows only its first 240 steps and notes on the way;
+  its answer is always shown.
 - **Look around is switched off** (since 0.2.0), until its read-only guard has had another security check.
 - **Memory upkeep is off until turned on** (Orca: on). Each run uses the owner's plan.
 - **The hover card opens from a bot's picture**, not its whole row, and an item row shows a plain
