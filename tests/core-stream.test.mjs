@@ -336,7 +336,7 @@ test("the partial grows by whole batches in order and the saved message takes it
   run(show, shown(at, "p1", "m", 0, "one\n"));
   const first = await T.poll(b, "home", [], busy);
   assert.notEqual(first, empty);
-  assert.deepEqual(T.partial(b, "home", []), [{ id: "m", text: "one", done: false }]);
+  assert.deepEqual(T.partial(b, "home", []).map(({ id, text, done, asked, before }) => ({ id, text, done, asked, before })), [{ id: "m", text: "one", done: false, asked: false, before: null }]);
   assert.equal(await T.poll(b, "home", [], busy), first);
   // A batch still being written is waited for, and what follows it is read meanwhile.
   const second = join(T.filesOf(b, "home").dir, "p1.1");

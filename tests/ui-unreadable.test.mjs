@@ -64,3 +64,26 @@ test("a conversation file that can't be read is an error, not an empty chat", { 
     assert.doesNotMatch(textOf(el), /A side chat/);
   } finally { unlock(); }
 });
+
+test("an items or automations folder that can't be listed says so, and calls nothing empty", { skip: root }, async () => {
+  const m = await view("view");
+  const { v, cx, draw } = m;
+  const dir = await makeBot("shut", { first: false });
+  await mkdir(`${dir}/automations`, { recursive: true });
+  const S = await mod("bots/store.js");
+  const locks = [lock(`${dir}/items`), lock(`${dir}/automations`)];
+  try {
+    await v.reload(cx); await idle();
+    v.pick("shut", cx); await idle();
+    let shown = textOf(draw());
+    assert.match(shown, /Couldn't read the items: .*shut\/items can't be listed\./s);
+    assert.match(shown, /Couldn't read the automations: .*shut\/automations can't be listed\./s);
+    assert.doesNotMatch(shown, /Items appear here when/);
+    assert.equal((await S.listDirs([`${dir}/items`, `${dir}/memory`])).get(`${dir}/items`), null);
+  } finally { for (const unlock of locks) unlock(); }
+  await writeFile(`${dir}/items/1.json`, JSON.stringify({ n: 1, title: "Back again", status: "working" }));
+  await v.reload(cx); await idle();
+  const shown = textOf(draw());
+  assert.doesNotMatch(shown, /can't be listed/);
+  assert.match(shown, /Back again/);
+});

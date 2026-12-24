@@ -8,7 +8,7 @@ export const resetOps = () => { ops = 0; };
 const isElement = (x) => Boolean(x?.$tag);
 
 function element(tag, ...args) {
-  const el = { $tag: tag, $args: args, $kids: [], $calls: [], $on: {} };
+  const el = { $tag: tag, $args: args, $kids: [], $calls: [], $on: {}, $styles: {} };
   const proxy = new Proxy(el, {
     get(target, name) {
       if (typeof name === "symbol" || name in target || name === "then") return target[name];
@@ -20,8 +20,10 @@ function element(tag, ...args) {
         else if (name === "trigger" || name === "content") add(target, typeof a[0] === "function" ? a[0]() : a[0]);
         else if (name === "when") { if (a[0]) return must(a[1](proxy), "when"); }
         else if (name === "map") return must(a[0](proxy), "map");
-        else if (name === "hover" || name === "active") a[0](element("style"));
-        else if (name.startsWith("on_")) target.$on[name] = a.at(-1);
+        // What a state looks like is kept, so a test can read its colors.
+        else if (name === "hover" || name === "active" || name === "focus") { if (typeof a[0] === "function") a[0](target.$styles[name] = element("style")); }
+        // An action or a mouse button is also kept under its name: "on_action:tab", "on_mouse_down:right".
+        else if (name.startsWith("on_")) { target.$on[name] = a.at(-1); if (typeof a[0] === "string") target.$on[`${name}:${a[0]}`] = a.at(-1); }
         return proxy;
       };
     },
@@ -30,6 +32,8 @@ function element(tag, ...args) {
 }
 function add(el, child) {
   if (child === undefined || child === null || Number.isNaN(child)) throw new Error(`${el.$tag}: child is ${child}`);
+  // gpui takes one element here; a list goes to .children().
+  if (Array.isArray(child)) throw new Error(`${el.$tag}: child is an array`);
   el.$kids.push(child);
 }
 function must(result, from) {
@@ -60,6 +64,10 @@ export const image = (path) => element("image", path);
 export const Input = { new: (state) => element("input", state) };
 export const Textarea = { new: (state) => element("textarea", state) };
 export const HoverCard = { new: (id) => element("hovercard", id) };
+// Base components are named by their id, so byId finds them as it finds a div given one.
+const component = (tag) => ({ new: (id) => { const el = element(tag, id); el.$calls.push(["id", [id]]); return el; } });
+export const Button = component("button");
+export const Popover = component("popover");
 export const TextView = { markdown: (id, text) => element("markdown", id, text) };
 
 function state(kind, options = {}) {
@@ -88,6 +96,7 @@ export const ScrollHandle = { new: () => ({ scrolled: [], y: 0, view: 0, content
 export class View {}
 
 /** A view context. Timers run only when a test says so; spawned work starts at once. */
+const BOUND = [];
 export function createContext() {
   const cx = {
     notified: 0, stopped: 0, clipboard: null, spawned: [], failures: [], timers: [],
@@ -108,7 +117,10 @@ export function createContext() {
       for (const t of due) t.fn(cx);
     },
     stop_propagation() { cx.stopped++; },
+    focus_handle: () => ({ focused: false, focus() { this.focused = true; }, is_focused() { return this.focused; }, release: () => true }),
     write_to_clipboard(text) { cx.clipboard = text; },
+    bound: BOUND, // bindings are the app's, not one context's
+    bind_keys(bindings) { cx.bound.push(...bindings); return bindings.length; },
   };
   return cx;
 }

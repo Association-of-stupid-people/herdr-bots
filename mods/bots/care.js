@@ -166,7 +166,7 @@ async function owesNothing(b, c, workers) {
   if (st && st !== "idle" && st !== "done") return false; // working, starting, or asking in its terminal
   // Its items as they are now; one that can't be read may be this chat's, and open.
   const dir = `${b.home}/items`, listed = await listDirs([dir]);
-  if (!listed || (await readJsonDir(dir, listed)).length < listed.get(dir).filter((f) => !f.file.startsWith(".")).length) return false;
+  if (!listed?.get(dir) || (await readJsonDir(dir, listed)).length < listed.get(dir).filter((f) => !f.file.startsWith(".")).length) return false;
   const mine = (await listItems(b, new Set(), listed)).filter((i) => i.chat === c.id);
   if (mine.some((i) => !closed(i)) || workers.some((w) => workerLive(w) && mine.some((i) => i.n === w.item))) return false;
   const queue = ((await readTextFile(`${stateDir(b)}/mail-queue.jsonl`)) ?? "").split("\n").filter(Boolean);
