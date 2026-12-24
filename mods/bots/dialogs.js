@@ -20,13 +20,16 @@ import { faces } from "./side.js";
 import { pickerRows } from "./pictures.js";
 import { dayTime, upcoming } from "./time.js";
 
-export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp"];
+export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "confirm"];
 const close = () => closeOverlay(props()?.overlay);
+// Closed with nothing else taking over: the view that opened it takes the keyboard back. A dialog that
+// leads somewhere (a new bot's chat, a room, the next dialog) uses `close`.
+const dismiss = () => { close(); run("bots.back"); };
 // Another dialog in this one's place is opened by the copy that lasts (main.js): one that a dialog opens
 // itself never finishes reading its files once that dialog closes.
 const replaceWith = (command) => { close(); run(`bots.${command}`); };
 /** Hands a dialog's answer back to the copy that asked (main.js `ask`). */
-const answer = (value) => { setShared("bots.answer", { id: props()?.id, value, n: Date.now() }); close(); };
+const answer = (value) => { setShared("bots.answer", { id: props()?.id, value, n: Date.now() }); dismiss(); };
 /** A field's ring needs to know where the keyboard is: note it on the view. */
 function watch(v, state) {
   state.on("focus", (_e, cx) => { v.focused = state; cx.notify(); });
@@ -36,9 +39,9 @@ function watch(v, state) {
 const entry = (v, id, state, t, opts = {}) => textField(id, state, t, { ...opts, focused: v.focused === state });
 const words = (t, text, more) => div().w_full().min_w(0).text_size(TEXT.sm).text_color(tones(t).sub).child(text).when(Boolean(more), more);
 const problem = (t, text) => div().w_full().min_w(0).text_size(TEXT.sm).text_color(tones(t).danger).child(text);
-const cancel = (id, t, text = "Cancel") => button(id, text, t, () => close(), { kind: "ghost" });
+const cancel = (id, t, text = "Cancel") => button(id, text, t, () => dismiss(), { kind: "ghost" });
 /** Every dialog's frame: its own keyboard state, the close button, and Esc (the app's). */
-const frame = (v, id, t, spec) => dialogFrame(id, t, { state: v.dlg, onClose: () => close(), ...spec });
+const frame = (v, id, t, spec) => dialogFrame(id, t, { state: v.dlg, onClose: () => dismiss(), ...spec });
 
 // ---- snooze times (Orca: bot-item-snooze.ts) ----
 
@@ -71,7 +74,7 @@ export function initDialog(v, cx) {
   }
   initFields(v, cx, role, p);
   const first = v[FIRST[role]];
-  v.dlg = dialogState(cx, { focus: first });
+  v.dlg = dialogState(cx, { focus: role === "confirm" ? "frame" : first });
   for (const x of [v.fName, v.fAbout, v.pic?.hex, v.search, v.text, v.date, v.time, v.gName, v.gFilter, v.goal, v.iName, v.iReply]) if (x?.on) watch(v, x);
 }
 
@@ -154,8 +157,18 @@ function initFields(v, cx, role, p) {
   }
 }
 
+// Asks before something destructive. The app has one of its own, which says nothing when it is cancelled.
+function renderConfirm(v, t) {
+  const p = props() ?? {};
+  const yes = () => { close(); run(p.command.name, p.command.args ?? {}); run("bots.back"); };
+  // Enter confirms, as in the app's own, while the ring says so. On another button, Enter is that button's.
+  return frame(v, "confirm", t, { title: p.title, body: [words(t, p.detail)],
+    onKey: (e, cx) => { if (e.key === "enter" && !e.is_held) { cx.stop_propagation(); yes(); } },
+    actions: [cancel("confirm-no", t), button("confirm-ok", "Confirm", t, yes, { kind: "primary", show: v.dlg.self.is_focused() ? "focus" : undefined })] });
+}
+
 export function renderDialog(v, t) {
-  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport }[v.role](v, t);
+  const drawn = { confirm: renderConfirm, new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
 }
 
@@ -369,7 +382,7 @@ function renderGroup(v, t) {
     v.busy = true; v.note = null;
     cx.spawn(async (cx) => {
       try {
-        if (edit) { await G.setMembers(v.group, name, picked, v.all); close(); return; }
+        if (edit) { await G.setMembers(v.group, name, picked, v.all); dismiss(); return; }
         const g = await G.createGroup(name, picked);
         close(); openRoom(g.id, g.name);
         return;
@@ -446,7 +459,7 @@ function renderReview(v, t) {
     lead: h_flex().gap(SPACE.sm)
       .when(Boolean(v.row) && !v.row.undone, (el) => el.child(button("review-undo", "Undo tidy-up", t, undo, { loading: v.busy })))
       .child(button("review-history", "Open history", t, () => { close(); if (b) openPanel({ slug: b.slug, side: "memory", memory: "history" }, b.name); }, { kind: "ghost" })),
-    actions: [button("review-done", "Done", t, () => close(), { kind: "primary" })],
+    actions: [button("review-done", "Done", t, () => dismiss(), { kind: "primary" })],
   });
 }
 

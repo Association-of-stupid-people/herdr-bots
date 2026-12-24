@@ -2,7 +2,7 @@
 
 import { layout, panes, spaces, run, shared, setShared, openOverlay } from "herdr";
 import { find } from "./ui.js";
-import { menuHeight, windowSize, hangMenu } from "./kit.js";
+import { menuHeight, windowSize, hangMenu, stepOut } from "./kit.js";
 
 // A layout with a "bot-view" block (in the stack "work-stack") shows the bot over the
 // whole work area, in place of the tab bar and the terminals; elsewhere it is a tab.
@@ -39,10 +39,12 @@ export function openPanel(pick, name) {
 /** Shows a group's room, where the bot view is. */
 export const openRoom = (id, name) => openPanel({ room: id }, name);
 
-export const newBotDialog = (template, offer) => openOverlay({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", width: 520 });
+// The opener is noted first: the dialog says when it closes, and the keyboard goes back there (kit).
+const dialog = (spec) => { stepOut(); openOverlay(spec); };
+export const newBotDialog = (template, offer) => dialog({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", width: 520 });
 // A dialog with a list has a size of its own, less where the window is smaller.
 const within = (width, height) => { const s = windowSize(); return { width: Math.min(width, Math.floor(s.width) - 24), height: Math.min(height, Math.floor(s.height) - 24) }; };
-export const templatesDialog = () => openOverlay({ mod: "bots", props: { role: "templates" }, kind: "dialog", ...within(920, 620) });
+export const templatesDialog = () => dialog({ mod: "bots", props: { role: "templates" }, kind: "dialog", ...within(920, 620) });
 /**
  * A menu's [[label, command, danger?, hint?]] as the kit's items: a line with no command heads the menu
  * when it is first, and the choices under it when they are indented; "✓ " marks the choice.
@@ -69,14 +71,16 @@ export function menu(items, from) {
  * `shared("bots.answer")` = { id, value } (see main.js `ask`); nothing comes back when it is cancelled.
  * spec: { id, title, detail?, label?, value?, placeholder?, ok?, danger?, lines?, max?, required? }.
  */
-export const askDialog = (spec) => openOverlay({ mod: "bots", props: { role: "ask", ...spec }, kind: "dialog", width: 460 });
+export const askDialog = (spec) => dialog({ mod: "bots", props: { role: "ask", ...spec }, kind: "dialog", width: 460 });
 /** Picks when snoozed items come back: answers like `askDialog`, with value = the time in ms. */
-export const snoozeDialog = (id, title) => openOverlay({ mod: "bots", props: { role: "snooze", id, title }, kind: "dialog", width: 420 });
+export const snoozeDialog = (id, title) => dialog({ mod: "bots", props: { role: "snooze", id, title }, kind: "dialog", width: 420 });
 /** Makes a group, or changes one's members (`group`: its id). */
-export const groupDialog = (group) => openOverlay({ mod: "bots", props: { role: "group", group: group ?? null }, kind: "dialog", ...within(480, 560) });
+export const groupDialog = (group) => dialog({ mod: "bots", props: { role: "group", group: group ?? null }, kind: "dialog", ...within(480, 560) });
 /** What the last tidy-up did to a bot's memory, with Undo. */
-export const reviewDialog = (slug) => openOverlay({ mod: "bots", props: { role: "review", slug }, kind: "dialog", width: 520 });
+export const reviewDialog = (slug) => dialog({ mod: "bots", props: { role: "review", slug }, kind: "dialog", width: 520 });
 /** Hands the focused space to a bot. */
-export const handDialog = (space) => openOverlay({ mod: "bots", props: { role: "hand", space }, kind: "dialog", width: 460 });
+export const handDialog = (space) => dialog({ mod: "bots", props: { role: "hand", space }, kind: "dialog", width: 460 });
 /** Brings a bot over from another app: what to paste into it, then the folder it wrote. */
-export const importDialog = () => openOverlay({ mod: "bots", props: { role: "importapp" }, kind: "dialog", width: 520 });
+export const importDialog = () => dialog({ mod: "bots", props: { role: "importapp" }, kind: "dialog", width: 520 });
+/** Asks before something destructive: `command` = { name, args } runs on Confirm. */
+export const confirmDialog = (spec) => dialog({ mod: "bots", props: { role: "confirm", ...spec }, kind: "dialog", ...within(440, 132 + 20 * Math.ceil(spec.detail.length / 56)) });

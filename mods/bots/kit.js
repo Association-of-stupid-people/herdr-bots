@@ -81,13 +81,13 @@ const many = (x) => (Array.isArray(x) ? x : [x]);
 // The ring is for the keyboard. gpui-shell has no focus-visible, so the control the pointer pressed
 // is remembered and drawn without it, until Tab lands on it again. Such a control has the keyboard
 // unmarked: its first key only draws the ring.
-const TAB = "bots-kit::tab", BACK = "bots-kit::back", OPEN = "bots-kit::open";
+const TAB = "bots-kit::tab", BACK = "bots-kit::back", OPEN = "bots-kit::open", CLOSE = "bots-kit::close";
 let pressed = null, taken = null, veto = null, bound = false;
-/** Binds Tab inside a menu and a dialog, and Enter and Space on a menu's trigger, once. Never for the whole app. */
+/** Binds Tab and Escape inside a menu and a dialog, and Enter and Space on a menu's trigger, once. Never for the whole app. */
 function bindKeys(cx) {
   if (bound) return;
   bound = true;
-  cx.bind_keys([...["BotsMenu", "BotsDialog"].flatMap((context) => [{ keystroke: "tab", action: TAB, context }, { keystroke: "shift-tab", action: BACK, context }]),
+  cx.bind_keys([...["BotsMenu", "BotsDialog"].flatMap((context) => [{ keystroke: "tab", action: TAB, context }, { keystroke: "shift-tab", action: BACK, context }, { keystroke: "escape", action: CLOSE, context }]),
     ...["enter", "space"].map((keystroke) => ({ keystroke, action: OPEN, context: "BotsTrigger" }))]);
 }
 
@@ -216,12 +216,17 @@ let hung = null, actor = null;
  * own, which takes the keyboard when the control it was to go back to is no longer drawn.
  */
 export function hangState(cx, spare) {
-  const h = { menu: menuState(cx), back: cx.focus_handle(), open: false, owner: null, chain: null, drawn: false, seen: false, had: false, list: null,
+  const h = { menu: menuState(cx), back: cx.focus_handle(), open: false, owner: null, chain: null, drawn: false, seen: false, had: false, list: null, rows: [], order: null,
     later: (fn) => cx.timer.after(30, fn) };
   // gpui lets go of the keyboard the moment its element goes, so whether it was there is noted beforehand.
-  cx.timer.every(200, () => {
+  cx.timer.every(200, (cx) => {
     if (h.seen) h.had = h.back.is_focused();
-    else if (h.had) { h.had = false; spare?.focus(); }
+    else if (h.had) {
+      h.had = false;
+      // After a dialog, a row that went gives way to the one beside it.
+      const next = beside(h);
+      if (next) takeBack(h, next, cx); else spare?.focus();
+    }
   });
   return h;
 }
@@ -233,6 +238,7 @@ export function hangLet(h) { if (h) Object.assign(h, { had: false, open: false, 
 export function hangIn(h) {
   menuIn(h);
   if (!h) return;
+  h.rows = [];
   // A menu whose control went away is gone with it.
   if (h.open && h.drawn && !h.seen) h.open = false;
   h.seen = false;
@@ -240,11 +246,50 @@ export function hangIn(h) {
 function acting(view, id, cx, run) {
   hung = view;
   actor = id;
+  // What the person does now outdates the way back from a dialog. A dialog's own controls have no view.
+  if (view) { last = { h: view, id, at: Date.now() }; away = null; }
   if (view) view.chain = null;
   try { run(); } finally { actor = null; }
   if (view?.fresh) { view.fresh = false; cx.notify(); }
 }
 const shutHung = (h, cx) => { h.open = false; h.had = true; h.back.focus(); cx.notify(); };
+
+// ---- the way back from a dialog ----
+// A dialog is a copy of its own, and the host says nothing when it closes. So ours say so, and the view
+// that opened one gives the keyboard back to the control it came from. A click beside one says nothing.
+
+let last = null, away = null;
+/** Before a dialog is opened: note the control that asked. None that can be told: the last note stands. */
+export function stepOut() {
+  const from = actor && hung ? { h: hung, id: actor } : last && Date.now() - last.at < 2000 ? last : null;
+  if (from) away = { h: from.h, id: from.id, rows: from.h.rows.slice() };
+}
+/** A dialog closed: the view that hears it takes the keyboard back to where the dialog came from. */
+export function comeBack(cx) {
+  const a = away;
+  if (!a || a.h !== hung) return false;
+  away = null;
+  a.h.order = a.rows;
+  takeBack(a.h, a.id, cx);
+  return true;
+}
+/** The keyboard to the control `id` of this view, which a field or a dialog had taken it from. */
+export function handBack(h, id, cx) {
+  if (!h) return;
+  h.order = h.rows.slice();
+  takeBack(h, id, cx);
+}
+function takeBack(h, id, cx) {
+  Object.assign(h, { owner: id, open: false, fresh: false, chain: null, seen: false, had: false });
+  cx.notify(); // the control takes the handle when it is next drawn
+  h.later(() => { h.back.focus(); h.had = true; });
+}
+// The row after the one that went, else the nearest before it: of those still drawn.
+function beside(h) {
+  const at = h.order?.indexOf(h.owner) ?? -1;
+  if (at < 0) return null;
+  return [...h.order.slice(at + 1), ...h.order.slice(0, at).reverse()].find((id) => h.rows.includes(id)) ?? null;
+}
 /**
  * Opens a menu on the control whose action is running (or `from`, an id): items as `menuList`.
  * A pick may open the next menu in the same place. False when no control asked: the caller's popup then.
@@ -252,7 +297,7 @@ const shutHung = (h, cx) => { h.open = false; h.had = true; h.back.focus(); cx.n
 export function hangMenu(items, pick, { width, from } = {}) {
   const h = hung, owner = from ?? actor ?? h?.chain;
   if (!h || !owner) return false;
-  h.chain = null;
+  h.chain = null; h.order = null;
   if (h.toggled === owner) { h.toggled = null; return true; } // a second press on its control closes it
   const rows = menuItems(items), keys = pressed !== (actor ?? owner), checked = rows.findIndex((x) => x.checked);
   Object.assign(h, { owner, open: true, fresh: true, drawn: false, seen: false, had: false, list: { items: rows, pick, width } });
@@ -265,6 +310,7 @@ export function hangMenu(items, pick, { width, from } = {}) {
 /** A control as it is returned: with the view's menu under it while it is the one that opened it. */
 function hang(id, el, t, wide = false) {
   const h = hung;
+  if (wide) h?.rows.push(id);
   if (!h || h.owner !== id) return el;
   el.track_focus(h.back);
   h.seen = h.drawn = true;
@@ -275,6 +321,7 @@ function hang(id, el, t, wide = false) {
       shutHung(h, cx);
       // The next menu of a pick hangs here. Only for what the pick sets off: not a command much later.
       menuIn(h); h.chain = id; cx.timer.after(2000, () => { if (h.chain === id) h.chain = null; });
+      last = { h, id, at: Date.now() };
       pick(x, cx);
     } })
     .on_mouse_down_out((_e, cx) => { h.toggled = id; h.open = false; cx.timer.after(400, () => { h.toggled = null; }); cx.notify(); });
@@ -679,7 +726,7 @@ export function menuList(id, given, t, { menu, onPick, onClose, width, fill = fa
   const list = v_flex().id(id).px(SPACE.xs).min_h(0).max_h(high).overflow_y_scroll().track_scroll(menu.scroll)
     .when(!frameless, (x) => x.rounded(RADIUS.lg).border_1().border_color(t.border)).bg(t.popover).text_color(t.foreground).text_size(TEXT.sm)
     .when(fill, (x) => x.w_full()).when(!fill, (x) => x.w(width ?? (items.some((i) => i.hint) ? 300 : 216)))
-    .role("menu").track_focus(menu.focus).key_context("BotsMenu").on_action(TAB, tabbed).on_action(BACK, tabbed)
+    .role("menu").track_focus(menu.focus).key_context("BotsMenu").on_action(TAB, tabbed).on_action(BACK, tabbed).on_action(CLOSE, tabbed)
     .on_key_down((e, cx) => {
       const did = menuKey(items, menu.at, e.key);
       if (!did) return;
@@ -1072,12 +1119,13 @@ export const field = (t, label, ...controls) => v_flex().w_full().min_w(0).flex_
 /**
  * What a view keeps for its dialog: where the panes are scrolled, and the two ends Tab turns around at.
  * Make it in init(). The dialog takes the keyboard when it opens: on `focus` (a field's state) or on
- * nothing in particular; `focus: false` for a frame that is not an overlay.
+ * nothing in particular ("frame": on the frame itself, whose `onKey` then hears it); `focus: false` for
+ * a frame that is not an overlay.
  */
 export function dialogState(cx, { focus } = {}) {
   bindKeys(cx);
-  const state = { scroll: ScrollHandle.new(), aside: ScrollHandle.new(), start: cx.focus_handle(), end: cx.focus_handle(), fixed: fixedRegion() };
-  if (focus !== false) cx.timer.after(50, () => (focus ?? state.start).focus());
+  const state = { scroll: ScrollHandle.new(), aside: ScrollHandle.new(), start: cx.focus_handle(), end: cx.focus_handle(), self: cx.focus_handle(), fixed: fixedRegion() };
+  if (focus !== false) cx.timer.after(50, (cx) => { (focus === "frame" ? state.self : focus ?? state.start).focus(); if (focus === "frame") cx.notify(); });
   return state;
 }
 
@@ -1100,7 +1148,7 @@ function turn(state, forward, cx) {
  * aside's `children` is one control row, or a list of rows that sit together (`inView`) — not a `stack`. The foot wraps when it is narrow. `title` always
  * names the dialog for a screen reader.
  */
-export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top, body = [], aside, actions = [], lead, hint, onClose, fit, onTab }) {
+export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top, body = [], aside, actions = [], lead, hint, onClose, fit, onTab, onKey }) {
   if (!state) throw new Error(`dialogFrame "${id}" needs state: dialogState(cx), made in init()`);
   const p = palette(t);
   const pane = (name, scroll, children) => v_flex().id(`${id}-${name}`).min_w(0).min_h(0).px(SPACE.lg).track_scroll(scroll).children(inView(`${id}-${name}`, scroll, children, { gap: SPACE.md, pad: SPACE.sm }));
@@ -1141,8 +1189,10 @@ export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top
     .on_key_up((e, cx) => { if (e.key === "tab") turn(state, !e.modifiers?.shift, cx); });
   // Never taller than what the overlay gives: a short window takes it from the body.
   return v_flex().id(`${id}~${fixed.n}`).w_full().min_h(0).max_h_full().when(!fit, (x) => x.h_full()).bg(t.surface).text_color(t.foreground).text_size(TEXT.md).role("dialog").accessibility_label(title)
-    .key_context("BotsDialog").on_action(TAB, (_e, cx) => { onTab?.(cx); turn(state, true, cx); }).on_action(BACK, (_e, cx) => { onTab?.(cx); turn(state, false, cx); })
+    .key_context("BotsDialog").on_action(TAB, (_e, cx) => { onTab?.(cx); turn(state, true, cx); }).on_action(BACK, (_e, cx) => { onTab?.(cx); turn(state, false, cx); }).on_action(CLOSE, (_e, cx) => onClose?.(cx))
     .on_size_change((size) => { fixed.frame = tallness(size); })
+    // A press on blank room leaves the keyboard here, inside the context Escape is bound in.
+    .track_focus(state.self).when(Boolean(onKey), (x) => x.on_key_down(onKey))
     .child(fence("first", state.start))
     .child(headed)
     .when(Boolean(under), (x) => x.child(under))

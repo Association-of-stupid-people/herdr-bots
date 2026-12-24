@@ -1519,3 +1519,60 @@ test("a press on a control in a row is the control's: the row's own press is not
   bubble(row, row, "on_mouse_down:left", { position: { x: 3, y: 4 } }, cx);
   assert.equal(down, 1, "and a later press on the row itself, at the same place, is the row's");
 });
+
+// ---- the way back from a dialog ----
+
+const fromDialog = () => {
+  const cx = createContext(), spare = cx.focus_handle(), h = K.hangState(cx, spare);
+  const draw = (rows = ["a", "b", "c"]) => { K.hangIn(h); return K.stack(rows.map((id) => K.listRow(id, t, { title: id, onPress: () => K.stepOut(), onMenu: () => {} }))); };
+  const press = (id) => fire(byId(draw(), id), "on_click", { stop_propagation() {} }, cx);
+  const back = () => { K.menuIn(h); K.comeBack(cx); cx.tick(30); };
+  const holds = (el, id) => byId(el, id).$calls.some(([n, a]) => n === "track_focus" && a[0] === h.back);
+  return { cx, spare, h, draw, press, back, holds };
+};
+
+test("a dialog hands the keyboard back to the control that opened it, once", () => {
+  const { h, draw, press, back, holds } = fromDialog();
+  press("b");
+  back();
+  assert.ok(holds(draw(), "b"));
+  assert.ok(h.back.is_focused());
+  h.back.focused = false;
+  back();
+  assert.ok(!h.back.is_focused());
+});
+
+test("when the row a dialog came from is gone, the row beside it takes the keyboard", () => {
+  for (const [left, next] of [[["a", "c"], "c"], [["a"], "a"]]) {
+    const { cx, spare, h, draw, press, back, holds } = fromDialog();
+    press("b");
+    back();
+    draw(left); h.back.focused = false; // gone, and gpui has let go of the keyboard with it
+    cx.tick(200);
+    const after = draw(left);
+    cx.tick(30);
+    assert.ok(holds(after, next), next);
+    assert.ok(h.back.is_focused() && !spare.is_focused(), next);
+  }
+});
+
+test("a dialog's way back is its opener's view's, and a later action drops it", () => {
+  const { cx, h, draw, press, back } = fromDialog();
+  press("b");
+  K.menuIn(K.hangState(cx, cx.focus_handle()));
+  K.comeBack(cx); cx.tick(30);
+  assert.ok(!h.back.is_focused(), "another view's");
+  draw();
+  K.button("other", "Other", t, () => {});
+  press("a"); // a press that opens a dialog of its own: the way back is now this one's
+  back();
+  assert.ok(byId(draw(), "a").$calls.some(([n, at]) => n === "track_focus" && at[0] === h.back));
+});
+
+test("Escape inside a dialog and its menus is the kit's to close with", () => {
+  const cx = createContext();
+  let closed = 0;
+  const frame = K.dialogFrame("d", t, { state: K.dialogState(cx), title: "T", onClose: () => closed++ });
+  fire(frame, "on_action:bots-kit::close", {}, cx);
+  assert.equal(closed, 1);
+});

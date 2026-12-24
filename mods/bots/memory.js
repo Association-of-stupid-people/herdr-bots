@@ -140,6 +140,17 @@ async function removedByOwner(b, added) {
   });
 }
 
+// What isn't a fact line: headings and prose.
+const prose = (text) => String(text ?? "").split(/\r?\n/).filter((l) => l.trim() && !keyOf(l)).join("\n");
+/**
+ * Unsaved words and what the file holds now, in one: `base` is what the words started from. A memory whose
+ * other change is in its facts only takes those in; anything else is put under, for the person to sort out.
+ */
+export function keepBoth(file, base, mine, theirs) {
+  if (file === "MEMORY.md" && prose(theirs) === prose(base)) return apply(mine, change(base, theirs));
+  return `${mine.replace(/\n*$/, "")}\n\n<!-- The version on disk: -->\n\n${theirs}`;
+}
+
 /** The owner's own change to MEMORY.md (the editor, a fact added, edited or forgotten in the list): written, recorded, and it stands. */
 export async function ownerWrite(b, text, how = "You, in Settings") {
   const path = `${b.home}/MEMORY.md`;

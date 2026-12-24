@@ -352,3 +352,22 @@ test("a double press draws the name field and gives it the keyboard once it is d
   cx.tick(60);
   assert.equal(focused, at + 1);
 });
+
+test("Enter or Escape in the name field gives the keyboard back to the row; a press elsewhere does not", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  v.act = () => {};
+  const tracked = (el) => byId(el, "side-bot1").$calls.some(([n, a]) => n === "track_focus" && a[0] === v.hung.back);
+  for (const end of ["blur", "submit", "escape"]) {
+    v.hung.owner = null; v.hung.back.focused = false;
+    draw();
+    v.startRename("bot1", "Bot1", cx);
+    const field = byId(draw(), "side-rename-bot1");
+    if (end === "escape") fire(field, "on_key_down", { key: "escape" }, cx);
+    else v.renameInput.fire(end, {}, cx);
+    const after = draw();
+    cx.tick(30); cx.tick(60);
+    assert.equal(tracked(after), end !== "blur", end);
+    assert.equal(v.hung.back.is_focused(), end !== "blur", end);
+  }
+});

@@ -27,9 +27,9 @@ import { sawNow } from "./context.js";
 import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton, copyWorked, setupProblems, LEAD, EARLIER, FOOT_SHORT } from "./ui.js";
 import * as Env from "./env.js";
 import { trustFor } from "./trust.js";
-import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog } from "./nav.js";
+import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog, confirmDialog } from "./nav.js";
 import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
-import { hangIn, hangState, hangLet, menuIn, menuState } from "./kit.js";
+import { hangIn, hangState, hangLet, menuIn, menuState, comeBack, handBack } from "./kit.js";
 import * as G from "./groups.js";
 import { poll, partial } from "./stream.js";
 import { composerSays } from "./room.js";
@@ -756,7 +756,7 @@ export default class Bots extends View {
     this.sideFocus = cx.focus_handle(); this.hung = hangState(cx, this.sideFocus);
     this.query.on("submit", () => { const hit = this.results()[this.searchAt ?? 0]; if (hit) this.openEntry(hit); });
     this.renameInput = InputState.new({ placeholder: "Name", value: "" });
-    this.renameInput.on("submit", (_e, cx) => this.commitRename(cx));
+    this.renameInput.on("submit", (_e, cx) => { const key = this.renaming; this.commitRename(cx); this.backToRow(key, cx); });
     this.renameInput.on("blur", (_e, cx) => this.commitRename(cx));
     this.moreWorkers = {}; // slug -> its finished workers are all listed
   }
@@ -773,6 +773,7 @@ export default class Bots extends View {
         const [slug, chat] = arg.split("~");
         const b = this.bots.find((x) => x.slug === slug);
         const g = (this.groups ?? []).find((x) => x.id === arg);
+        if (c === "back") comeBack(cx);
         if (c === "new") newBotDialog();
         else if (c === "templates") templatesDialog();
         else if (verb === "newfrom") newBotDialog(arg);
@@ -796,7 +797,7 @@ export default class Bots extends View {
           const f = this.folderList().find((x) => x.id === arg);
           if (f) {
             this.confirmFor = F.folderKey(f.id);
-            openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title: `Delete ${f.name}?`, detail: "Its bots and groups go back to the list. Nothing else is deleted.", command: { name: "bots.deleteyes", args: {} } } });
+            confirmDialog({ title: `Delete ${f.name}?`, detail: "Its bots and groups go back to the list. Nothing else is deleted.", command: { name: "bots.deleteyes", args: {} } });
           }
         }
         else if (verb === "sort") setShared("bots.sort", arg);
@@ -823,12 +824,12 @@ export default class Bots extends View {
         else if ((verb === "gread" || verb === "gunread") && g) setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${g.id}`]: verb === "gread" ? Date.now() : 0 });
         else if (verb === "gdelete" && g) {
           this.confirmFor = `g:${g.id}`;
-          openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title: `Delete ${g.name}?`, detail: "Its bots are not deleted.", command: { name: "bots.deleteyes", args: {} } } });
+          confirmDialog({ title: `Delete ${g.name}?`, detail: "Its bots are not deleted.", command: { name: "bots.deleteyes", args: {} } });
         }
         else if (verb === "delete" && b) {
           this.confirmFor = b.slug;
-          openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title: `Delete ${b.name}?`,
-            detail: `Its folder is moved to ${S.removedDir().replace(home(), "~")}, with its soul and memory. Nothing is erased.`, command: { name: "bots.deleteyes", args: {} } } });
+          confirmDialog({ title: `Delete ${b.name}?`,
+            detail: `Its folder is moved to ${S.removedDir().replace(home(), "~")}, with its soul and memory. Nothing is erased.`, command: { name: "bots.deleteyes", args: {} } });
         } else if (c === "deleteyes" && this.confirmFor) {
           const key = this.confirmFor;
           this.confirmFor = null;
@@ -957,7 +958,13 @@ export default class Bots extends View {
     cx.notify();
   }
 
-  cancelRename(cx) { this.renaming = null; cx.notify(); }
+  cancelRename(cx) { const key = this.renaming; this.renaming = null; cx.notify(); this.backToRow(key, cx); }
+  // Ended by a key: the keyboard goes back to the row. A press elsewhere has put it where it wants it.
+  backToRow(key, cx) {
+    if (!key) return;
+    const id = key.startsWith("folder:") ? `side-folder-${key.slice(7)}` : key.startsWith("g:") ? `side-group-${key.slice(2)}` : `side-${key}`;
+    handBack(this.hung, id, cx);
+  }
 
   // ---- bot folders (folders.js): the list as drawn, and moving what is in it ----
 
@@ -1234,6 +1241,8 @@ export default class Bots extends View {
     this.lastChat = {}; // slug -> the chat last shown for it
     this.viewId = uuid(); this.drafted = new Set(); // what this view tells care.js it holds
     this.drafts = {}; this.waiting = {}; this.roomDrafts = {}; this.replyDrafts = {}; this.fileDrafts = {};
+    this.switched = {}; // "slug/key" -> { value, n }: a switch pressed and not yet written
+    this.saving = {}; // slug -> the last of its switch writes: they go one after another
     this.startingAt = {}; // terminal -> since when its agent hasn't reported
     this.agents = ["claude"]; // the agents installed here that a bot can run on
     this.models = {}; // agent -> [[key, label]], asked of the agent when first shown
@@ -1257,9 +1266,9 @@ export default class Bots extends View {
     this.typing(this.roomMsg, "roomMsg");
     this.memAdd = InputState.new({ placeholder: "Remember something new…", value: "" });
     this.typing(this.memAdd, "memAdd");
-    this.memAdd.on("submit", (_e, cx) => { const b = this.bot, text = this.memAdd.value().trim(); if (b && text) { this.memAdd.set_value(""); this.act(cx, () => M.addFact(b, text)); } });
+    this.memAdd.on("submit", (_e, cx) => { const b = this.bot, text = this.memAdd.value().trim(); if (b && text) { this.memAdd.set_value(""); this.factPage = Infinity; this.act(cx, () => M.addFact(b, text)); } });
     this.factInput = InputState.new({ placeholder: "", value: "" });
-    this.factInput.on("submit", (_e, cx) => { const b = this.bot, f = M.parseFacts(this.disk ?? "").find((x) => x.key === this.factEdit); const text = this.factInput.value(); this.factEdit = null; this.bodyFocus.focus(); if (b && f) this.act(cx, () => M.editFact(b, f, text)); });
+    this.factInput.on("submit", (_e, cx) => { const b = this.bot, f = M.parseFacts(this.onDisk ?? "").find((x) => x.key === this.factEdit); const text = this.factInput.value(); this.factEdit = null; this.bodyFocus.focus(); if (b && f) this.act(cx, () => M.editFact(b, f, text)); });
     this.toolIn = InputState.new({ placeholder: "https://… or npx …", value: "" });
     this.typing(this.toolIn, "toolIn");
     this.pic.hex = InputState.new({ placeholder: "#rrggbb", value: "" });
@@ -1296,6 +1305,7 @@ export default class Bots extends View {
         try {
         menuIn(this.hung);
         if (c === "pick") { this.quick(cx); continue; }
+        if (c === "back") { comeBack(cx); continue; }
         if (c === "closeview") { this.leave(cx); continue; }
         if (c === "new" && !this.leadsElsewhere()) newBotDialog();
         // What one dialog asks to have opened in its place.
@@ -1705,7 +1715,9 @@ export default class Bots extends View {
     this.panelFor = slug;
     Object.assign(this, this.panelBy[slug] ?? blankPanel(this.workersBy[slug] ?? []));
     this.memAdd.set_value(this.fields[slug]?.mem ?? ""); this.toolIn.set_value(this.fields[slug]?.tool ?? "");
-    this.factEdit = null; this.picking = false; this.hoverFact = null; this.historyLimit = null; this.staleAsk = false;
+    this.factEdit = null; this.picking = false; this.hoverFact = null; this.historyLimit = null; this.staleAsk = false; this.factPage = 0;
+    // Another bot's Soul is read first; one with words of its own unsaved opens where they are.
+    this.soulEdit = Boolean(this.fileDrafts[`${slug}/soul`] || (this.shownFile === `${slug}/soul` && this.editor.value() !== this.disk));
     const b = this.bot;
     if (b) this.settingsFields(b); else for (const input of [this.sName, this.sFocus, this.sTidyAt]) input.set_value("");
   }
@@ -1766,10 +1778,27 @@ export default class Bots extends View {
   }
 
   get bot() { return this.bots.find((b) => b.slug === this.sel) ?? null; }
+  /** The shown file as it is on disk: what changed under unsaved words, else what they started from. */
+  get onDisk() { return this.theirs ?? this.disk; }
   get dirty() { return (this.side === "soul" || this.side === "memory") && this.editor.value() !== this.disk; }
   get openItem() { const b = this.bot; return b && this.item != null ? (this.itemsBy[b.slug] ?? []).find((i) => i.n === this.item) ?? null : null; }
 
   // `only`, `listed`: as reloadOnce read them, when only some of one bot or another changed.
+  /** What a switch of this bot shows: the last value pressed, else what is saved. */
+  shows(b, key, saved) { return this.switched[`${b.slug}/${key}`]?.value ?? saved; }
+  flip(b, key, value, patch, cx) {
+    const at = `${b.slug}/${key}`, s = (this.switched[at] ??= { n: 0 });
+    s.value = value; s.n++;
+    // One write of a bot after another, each with what was pressed last by the time it runs.
+    const written = (this.saving[b.slug] ?? Promise.resolve()).catch(() => {}).then(() => S.saveMeta(b, (meta) => patch(this.switched[at].value, meta)));
+    this.saving[b.slug] = written;
+    this.act(cx, async () => {
+      try { await written; }
+      finally { if (!--s.n) delete this.switched[at]; }
+    });
+    cx.notify();
+  }
+
   async reloadPanel(cx, only = null, listed = null) {
     if (only && !only.has(this.sel)) return;
     if (!this.bot) {
@@ -1899,8 +1928,8 @@ export default class Bots extends View {
   askDeleteChat(b, id) {
     const title = S.chatsOf(b).find((c) => c.id === id)?.title;
     if (title == null) return;
-    openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title: `Delete ${clip(title, 40)}?`,
-      detail: "It leaves the bot for good: it is not kept with the closed chats, and can't be opened again here.", command: { name: `bots.chatdelyes-${b.slug}~${id}`, args: {} } } });
+    confirmDialog({ title: `Delete ${clip(title, 40)}?`,
+      detail: "It leaves the bot for good: it is not kept with the closed chats, and can't be opened again here.", command: { name: `bots.chatdelyes-${b.slug}~${id}`, args: {} } });
   }
   deleteChat(b, id, cx) {
     cx.spawn(async (cx) => {
@@ -2406,7 +2435,8 @@ export default class Bots extends View {
     cx.notify();
   }
 
-  save(cx) {
+  // `done` runs once it is written; a file that changed underneath is not written over unseen.
+  save(cx, done) {
     const b = this.bot, side = this.side;
     const file = FILES[side];
     if (!b || !file || this.shownFile !== `${b.slug}/${side}`) return; // the editor holds another bot's file until it is read
@@ -2414,11 +2444,18 @@ export default class Bots extends View {
     const text = typed.endsWith("\n") || !typed ? typed : `${typed}\n`;
     cx.spawn(async (cx) => {
       try {
+        const now = (await readTextFile(`${b.home}/${file}`)) ?? "";
+        if (this.shownFile === `${b.slug}/${side}` && now !== this.disk && now !== text) {
+          this.theirs = now; this.note = "Not saved: choose above first.";
+          cx.notify();
+          return;
+        }
         if (file === "MEMORY.md") await M.ownerWrite(b, text); // the owner's own removals stand
         else await S.put(`${b.home}/${file}`, text);
-        if (this.shownFile === `${b.slug}/${side}`) { this.disk = text; this.editor.set_value(text); }
+        if (this.shownFile === `${b.slug}/${side}`) { this.disk = text; this.theirs = null; this.editor.set_value(text); }
         else delete this.fileDrafts[`${b.slug}/${side}`];
         this.note = null;
+        done?.(cx);
       }
       catch (e) { this.failed("Couldn't save: ", e, cx); }
       cx.notify();
@@ -2453,7 +2490,7 @@ export default class Bots extends View {
   confirm(b, title, detail, command) {
     this.confirmFor = b.slug;
     // A height, so the dialog's detail text has room: it sizes itself to nothing otherwise.
-    openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 168, props: { title, detail, command: { name: `bots.${command}`, args: {} } } });
+    confirmDialog({ title, detail, command: { name: `bots.${command}`, args: {} } });
   }
 
   remove(b, cx) {

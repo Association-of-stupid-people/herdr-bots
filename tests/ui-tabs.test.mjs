@@ -90,12 +90,117 @@ test("unsaved words in Soul stay through the other tabs", async () => {
   assert.equal(await readFile(join(dir, "SOUL.md"), "utf8"), "# ann\n", "and are not written by themselves");
 });
 
-test("a click anywhere in the editor's box puts the keyboard in the text", async () => {
+test("a click under the editor's text puts the keyboard at its end", async () => {
   const { v, cx, soul } = await shown();
   read(v, "soul", "# ann\n");
   v.soulEdit = true;
   let focused = 0;
   v.editor.focus = () => focused++;
-  fire(byId(soul(), "file-box"), "on_click", {}, cx);
+  const carets = [];
+  v.editor.set_selected_range = (range) => carets.push(range);
+  fire(byId(soul(), "file-room"), "on_click", {}, cx);
   assert.equal(focused, 1);
+  assert.deepEqual(carets, [{ start: 6, end: 6 }], "and at the end of it");
+});
+
+const changedUnder = async (side, file, base, mine, theirs) => {
+  const s = await shown(), path = join(s.dir, file);
+  await writeFile(path, base);
+  s.v.side = side; await s.v.show(true);
+  s.v.editor.set_value(mine);
+  await writeFile(path, theirs);
+  return { ...s, path };
+};
+const click = (el, id, cx) => fire(byId(el, id), "on_click", { stop_propagation() {} }, cx);
+
+test("the fact list reads the file as it is, while words in the file tab are unsaved", async () => {
+  const { v, memory } = await changedUnder("memory", "MEMORY.md", "- likes rivers\n", "- likes rivers\nnot saved\n", "- likes herons\n");
+  await v.show(false);
+  v.memTab = "knows";
+  const said = texts(memory()).join(" ");
+  assert.ok(said.includes("likes herons") && !said.includes("likes rivers"), said);
+});
+
+test("Save over a file that changed underneath writes nothing until a choice is made", async () => {
+  const { v, cx, soul, path } = await changedUnder("soul", "SOUL.md", "one\n", "mine\n", "theirs\n");
+  v.soulEdit = true;
+  click(soul(), "soul-mode", cx); await idle(); // Done saves
+  assert.equal(await readFile(path, "utf8"), "theirs\n");
+  assert.equal(v.editor.value(), "mine\n");
+  assert.ok(v.soulEdit, "still editing: there is a choice to make");
+  const el = soul();
+  buttons(el, ["keep-both", "keep-mine", "use-theirs"]);
+  click(el, "keep-both", cx);
+  assert.match(v.editor.value(), /mine[\s\S]*theirs/);
+  click(soul(), "file-save", cx); await idle();
+  assert.match(await readFile(path, "utf8"), /mine[\s\S]*theirs/);
+});
+
+test("keeping both memories keeps what was added and forgotten meanwhile", async () => {
+  const { v, cx, memory, path } = await changedUnder("memory", "MEMORY.md", "- likes rivers\n- likes boats\n",
+    "- likes rivers\n- likes boats\n- likes tea\n", "- likes rivers\n- likes herons\n");
+  v.memTab = "file";
+  v.save(cx); await idle();
+  assert.equal(await readFile(path, "utf8"), "- likes rivers\n- likes herons\n");
+  click(memory(), "keep-both", cx);
+  click(memory(), "file-save", cx); await idle();
+  const facts = (await mod("bots/memory.js")).parseFacts(await readFile(path, "utf8")).map((f) => f.text);
+  assert.deepEqual([...facts].sort(), ["likes herons", "likes rivers", "likes tea"]);
+});
+
+test("a switch flips what was last pressed, shows it at once, and two presses are two", async () => {
+  const { v, b, cx, settings } = await shown();
+  const meta = async () => JSON.parse(await readFile(join(b.home, "bot.json"), "utf8"));
+  const on = (el, id) => byId(el, id).$calls.find(([n]) => n === "selected")[1][0];
+  const work = [];
+  v.act = (_cx, fn) => work.push(fn);
+  const stale = settings();
+  click(stale, "set-active", cx);
+  assert.equal(on(settings(), "set-active"), false, "before anything is written");
+  click(stale, "set-n-done", cx); click(stale, "set-n-failed", cx);
+  click(stale, "set-active", cx); // the same drawing again: a second flip, not the same value
+  assert.equal(on(settings(), "set-active"), true);
+  await Promise.all(work.map((fn) => fn()));
+  const saved = await meta();
+  assert.deepEqual([Boolean(saved.paused), saved.notify.done, saved.notify.failed], [false, false, false]);
+  assert.deepEqual(Object.keys(v.switched), [], "what is saved speaks for itself again");
+});
+
+test("a paused bot's switch is named for what it is, and says it is paused under it", async () => {
+  const { settings } = await shown({ paused: true });
+  const said = texts(settings());
+  assert.ok(said.includes("Active") && !said.includes("Paused"));
+  assert.ok(said.some((x) => x.startsWith("Paused.")));
+});
+
+test("many facts are drawn 60 at a time, and a new one is shown", async () => {
+  const { v, cx, memory } = await shown();
+  read(v, "memory", Array.from({ length: 150 }, (_, n) => `- fact number ${n}`).join("\n") + "\n");
+  v.act = () => {};
+  const facts = () => walk(memory()).filter((e) => e.$calls.some(([n, a]) => n === "id" && /^fact-\d+$/.test(a[0]))).map((e) => e.$calls.find(([n]) => n === "id")[1][0]);
+  assert.deepEqual([facts().length, facts()[0]], [60, "fact-0"]);
+  assert.ok(texts(memory()).includes("1–60 of 150"));
+  click(memory(), "fact-next", cx); click(memory(), "fact-next", cx);
+  assert.deepEqual([facts().length, facts()[0]], [30, "fact-120"]);
+  click(memory(), "fact-prev", cx);
+  assert.equal(facts()[0], "fact-60");
+  v.memAdd.set_value("one more");
+  click(memory(), "mem-add", cx);
+  assert.equal(facts()[0], "fact-120", "the end, where it lands");
+});
+
+test("the next bot's Soul opens to be read, unless words of its own are unsaved", async () => {
+  const { v } = await shown();
+  v.soulEdit = true;
+  v.panelFor = "ann"; v.sel = "bea"; v.showPanel();
+  assert.ok(!v.soulEdit);
+  v.fileDrafts["ann/soul"] = { text: "draft", disk: "" };
+  v.sel = "ann"; v.showPanel();
+  assert.ok(v.soulEdit);
+});
+
+test("a switch stays beside its name, so it doesn't move when the words under it change", async () => {
+  const { settings } = await shown();
+  const row = walk(settings()).find((e) => e.$kids?.some((k) => walk(k).some((x) => x.$calls.some(([n, a]) => n === "id" && a[0] === "set-active"))) && e.$calls.some(([n]) => n === "items_start"));
+  assert.ok(row, "the row of set-active is aligned to its top");
 });

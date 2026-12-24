@@ -122,6 +122,18 @@ Cost per redraw, kit / today's hand-made row, at 60 and 240 rows (script + build
 7.9 / 3.8. The extra is the states, ring, keys and names for a screen reader. Run to run this moves by about
 20%, and more on a busy machine: compare the two columns of one sitting, not sittings.
 
+## Dialogs: the keyboard goes back
+
+The host says nothing when an overlay closes and leaves the keyboard nowhere. So:
+
+- Open every dialog through `nav.js` (it notes the control that asked: `stepOut`). Ask before something destructive
+  with `confirmDialog`, not the app's `confirm` mod: that one is silent when cancelled.
+- In the dialog, `dismiss()` when nothing else takes over (Cancel, X, Esc, saved); plain `close()` when it leads
+  somewhere (a new bot's chat, a room, the next dialog). A view hearing `back` calls `comeBack(cx)`.
+- A row that is gone gives the keyboard to the row beside it. A field replaced by a key (rename) calls `handBack`.
+- Esc is bound in the dialog's and menu's key context, and the frame itself holds the keyboard, so Esc is heard
+  from blank room too. A click beside a dialog closes it without a word; nothing is moved then.
+
 ## Times (`time.js`)
 
 `ago` "5m" (list edges), `span` "2m 5s", `time` "5:46 PM", `past` "yesterday 5:46 PM", `upcoming` "Thu 9:00

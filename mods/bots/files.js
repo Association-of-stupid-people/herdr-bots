@@ -35,17 +35,21 @@ function editor(v, t, file) {
   return v_flex().flex_1().min_h(0).px(SPACE.md).pb(SPACE.sm).gap(SPACE.sm)
     .when(Boolean(v.theirs != null && v.dirty), (el) => el.child(card("file-changed", t, {
       tone: "attention", children: [div().w_full().min_w(0).text_size(TEXT.sm).child(`${file} changed on disk.`)],
-      actions: [button("keep-mine", "Keep mine", t, then(() => { v.disk = v.theirs; v.theirs = null; }), { size: "sm" }),
-        button("use-theirs", "Use theirs", t, then(() => { v.editor.set_value(v.theirs); v.disk = v.theirs; v.theirs = null; }), { size: "sm" })],
+      actions: [button("keep-both", "Keep both", t, then(() => { v.editor.set_value(M.keepBoth(file, v.disk, v.editor.value(), v.theirs)); v.disk = v.theirs; v.theirs = null; v.note = null; }), { size: "sm", kind: "primary" }),
+        button("keep-mine", "Keep mine", t, then(() => { v.disk = v.theirs; v.theirs = null; v.note = null; }), { size: "sm" }),
+        button("use-theirs", "Use theirs", t, then(() => { v.editor.set_value(v.theirs); v.disk = v.theirs; v.theirs = null; v.note = null; }), { size: "sm" })],
     })))
     .child(v_flex().id("file-box").flex_1().min_h(0).overflow_y_scrollbar().p(SPACE.sm).rounded(RADIUS.md)
       .border_1().border_color(v.writing === "editor" ? ink.accent : t.input).bg(t.surface)
-      // The text is only as high as its lines: a press on the room under them is still for it.
-      .on_click(() => v.editor.focus())
-      .child(Textarea.new(v.editor).w_full().text_size(TEXT.md)))
+      .child(Textarea.new(v.editor).w_full().text_size(TEXT.md))
+      // The text is only as high as its lines: a press on the room under them puts the keyboard at its end.
+      .child(div().id("file-room").w_full().flex_1().min_h(SPACE.xl).on_click(() => {
+        const end = v.editor.value().length;
+        v.editor.focus(); v.editor.set_selected_range({ start: end, end });
+      })))
     .child(h_flex().h(HEIGHT.lg).gap(SPACE.sm).flex_none().items_center()
       .child(cut(div()).flex_1().text_size(TEXT.sm).text_color(v.note ? ink.danger : ink.sub).child(v.note ?? (v.dirty ? "Not saved" : "")))
-      .when(v.dirty, (el) => el.child(button("file-revert", "Revert", t, then(() => v.editor.set_value(v.disk))))
+      .when(v.dirty, (el) => el.child(button("file-revert", "Revert", t, then(() => { const now = v.onDisk; v.editor.set_value(now); v.disk = now; v.theirs = null; v.note = null; })))
         .child(button("file-save", "Save", t, then((cx) => v.save(cx)), { kind: "primary" }))));
 }
 
@@ -73,7 +77,11 @@ export function soulTab(v, b, t) {
   const lines = text.trim() ? text.trim().split("\n").length : 0, count = text.trim() ? text.trim().split(/\s+/).length : 0;
   const head = line().px(SPACE.md).pb(SPACE.sm).flex_none()
     .child(div().flex_1().min_w(0).text_size(TEXT.sm).text_color(ink.sub).child(v.soulEdit ? HINT : `${lines} ${lines === 1 ? "line" : "lines"} · ${count} ${count === 1 ? "word" : "words"}`))
-    .child(button("soul-mode", v.soulEdit ? "Done" : "Edit", t, (cx) => { if (v.soulEdit && v.dirty) v.save(cx); v.soulEdit = !v.soulEdit; cx.notify(); }, { size: "sm" }));
+    .child(button("soul-mode", v.soulEdit ? "Done" : "Edit", t, (cx) => {
+      // Done saves first, and stays in the editor when there is a choice to make.
+      if (v.soulEdit && v.dirty) { v.save(cx, (cx) => { v.soulEdit = false; cx.notify(); }); return; }
+      v.soulEdit = !v.soulEdit; cx.notify();
+    }, { size: "sm" }));
   if (v.soulEdit) return v_flex().flex_1().min_h(0).child(head).child(editor(v, t, "SOUL.md"));
   return v_flex().flex_1().min_h(0).child(head)
     .child(v_flex().id("soul-read").flex_1().min_h(0).overflow_y_scrollbar().mx(SPACE.md).mb(SPACE.sm).p(SPACE.md).rounded(RADIUS.md).border_1().border_color(t.border).bg(t.surface)
@@ -90,7 +98,7 @@ const TABS = [["knows", "What it knows"], ["history", "History"], ["file", "Open
 export function memoryTab(v, b, t) {
   const tab = v.memTab ?? "knows", ink = tones(t);
   const read = fileRead(v, b, "memory");
-  const facts = read ? M.parseFacts(v.disk ?? "") : [];
+  const facts = read ? M.parseFacts(v.onDisk ?? "") : [];
   const tabs = v_flex().px(SPACE.md).pb(SPACE.sm).gap(SPACE.xs).flex_none()
     .child(segmented("mem-tab", TABS, tab, t, (key, cx) => { v.memTab = key; v.note = null; v.factEdit = null; cx.notify(); }, { fill: true, label: "Memory" }))
     .child(h_flex().id("mem-count").justify_end().tooltip("A session loads the first 200 lines.")
@@ -107,7 +115,7 @@ export function memoryTab(v, b, t) {
       trailing: v.memAdd.value().trim() ? button("mem-add", "Remember", t, (cx) => {
         const text = v.memAdd.value().trim();
         if (!text) return;
-        v.memAdd.focus(); v.memAdd.set_value(""); v.act(cx, () => M.addFact(b, text));
+        v.memAdd.focus(); v.memAdd.set_value(""); v.factPage = Infinity; v.act(cx, () => M.addFact(b, text));
       }, { size: "sm" }) : undefined,
     }))))
     .when(Boolean(v.note), (el) => el.child(failed()))
@@ -136,23 +144,35 @@ function historyRows(v, b, t) {
   return area("mem-history", v.histScroll, out);
 }
 
+const FACTS = 60;
 function factRows(v, b, t, facts) {
   const ink = tones(t), out = column(), seen = new Map();
+  const last = Math.max(0, Math.ceil(facts.length / FACTS) - 1), page = Math.min(v.factPage ?? 0, last), from = page * FACTS;
+  const turn = (to) => (cx) => {
+    v.factPage = to; v.factEdit = null; v.factScroll.scroll_to_item(0);
+    if (to === 0 || to === last) v.bodyFocus.focus(); // the button pressed goes grey
+    cx.notify();
+  };
   if (!facts.length) out.add("none", words("No facts saved yet.", ink.sub).py(SPACE.sm));
   facts.forEach((f, n) => {
     const editing = v.factEdit === f.key, nth = seen.get(f.key) ?? 0;
     seen.set(f.key, nth + 1);
+    if (n < from || n >= from + FACTS) return;
     const save = (cx) => { const text = v.factInput.value(); v.factEdit = null; v.bodyFocus.focus(); v.act(cx, () => M.editFact(b, f, text)); };
     out.add(`fact-${nth}-${f.key}`, line().id(`fact-${n}`).gap(SPACE.xs).items_start()
       .child(v_flex().flex_1().min_w(0).py(SPACE.hair).gap(SPACE.hair)
         .child(editing ? field(v, t, `fact-box-${n}`, "factInput", { size: "sm", label: "The fact" })
           : div().text_size(TEXT.sm).child(M.looksSecret(f.line) ? "(a line that looks like a secret; open the file to see it)" : f.text))
-        .child(h_flex().gap(SPACE.xs).text_size(TEXT.xs).text_color(ink.sub).child(f.date ?? "no date").when(Boolean(f.from), (x) => x.child(`· From ${f.from}`))))
+        .child(h_flex().gap(SPACE.xs).text_size(TEXT.xs).text_color(ink.sub).child(div().flex_none().child(f.date ?? "no date")).when(Boolean(f.from), (x) => x.child(cut(div()).flex_1().child(`· From ${f.from}`)))))
       .child(editing ? button(`fact-save-${n}`, "Save", t, save, { size: "sm" })
         : h_flex().flex_none()
           .child(iconButton(`fact-edit-${n}`, "pencil", "Edit", t, (cx) => { v.factEdit = f.key; v.factInput.set_value(f.text); v.factInput.focus(); cx.notify(); }))
           .child(iconButton(`fact-forget-${n}`, "trash", "Forget", t, (cx) => { v.bodyFocus.focus(); v.act(cx, () => M.forgetFact(b, f)); }))));
   });
+  if (last) out.add("pages", line().py(SPACE.xs)
+    .child(div().flex_1().min_w(0).text_size(TEXT.sm).text_color(ink.sub).child(`${from + 1}–${Math.min(from + FACTS, facts.length)} of ${facts.length}`))
+    .child(button("fact-prev", "Previous", t, turn(page - 1), { size: "sm", disabled: page === 0 }))
+    .child(button("fact-next", "Next", t, turn(page + 1), { size: "sm", disabled: page === last })));
   if (v.unreadable?.["topic files"]) out.add("topics-failed", words(v.unreadable["topic files"], ink.danger).pt(SPACE.sm));
   if ((v.topics ?? []).length) {
     out.add("topics", sectionHeader("mem-topics", "Topic files", t, { count: v.topics.length }), HEIGHT.md, SPACE.md);
@@ -188,12 +208,14 @@ export function settingsTab(v, b, t) {
   const labelled = (id, text, control) => out.add(id, line().child(div().flex_1().min_w(0).text_size(TEXT.md).child(text)).child(control), undefined, SPACE.xs);
   const choose = (id, text, options, value, pick) => labelled(id, text,
     div().w(190).flex_none().child(dropdown(id, options, value, t, pick, { menu: v.setMenus[id], fill: true, label: text })));
-  // On or off, with what that means under its name.
-  const flip = (id, text, on, set, about, title = text) => out.add(id, line().py(SPACE.hair)
+  // On or off, with what that means under its name. It flips what was last pressed, not what was last drawn.
+  const flip = (id, text, [now, set], about) => out.add(id, line().py(SPACE.hair).items_start()
     .child(v_flex().flex_1().min_w(0)
-      .child(div().text_size(TEXT.md).child(title))
+      .child(div().text_size(TEXT.md).child(text))
       .when(Boolean(about), (x) => x.child(div().text_size(TEXT.sm).text_color(ink.sub).child(about))))
-    .child(toggle(id, on, text, t, (next, cx) => set(next)(cx))), undefined, SPACE.xs);
+    .child(toggle(id, now(), text, t, (_next, cx) => set(!now(), cx))), undefined, SPACE.xs);
+  // A switch kept in the bot's file: `saved(bot)` reads it, `patch(on, meta)` writes it.
+  const kept = (key, saved, patch) => [() => v.shows(b, key, saved(v.bots.find((x) => x.slug === b.slug) ?? b)), (on, cx) => v.flip(b, key, on, patch, cx)];
 
   if (v.note) hint("note", v.note, ink.danger);
   if (v.said) hint("said", v.said);
@@ -226,21 +248,22 @@ export function settingsTab(v, b, t) {
   hint("perm-hint", `${perm[2]} The starting permission for its conversations and workers; anything beyond it asks in the chat.`, perm[0] === "full" ? ink.warn : ink.sub);
 
   part("notify", "Notifications");
-  const notify = (key) => (on) => meta({ notify: { ...(b.notify ?? {}), [key]: on } });
-  flip("set-n-needs", "Needs you", b.notify?.needs !== false, notify("needs"), "It asks you something, or an agent of its waits for your approval.");
-  flip("set-n-done", "Finished", b.notify?.done !== false, notify("done"), "It answers while you look elsewhere, or an automation has a result.");
-  flip("set-n-failed", "Couldn't finish", b.notify?.failed !== false, notify("failed"), "An automation run or worker fails.");
+  const notify = (key) => kept(key, (b) => b.notify?.[key] !== false, (on, meta) => ({ notify: { ...(meta.notify ?? {}), [key]: on } }));
+  flip("set-n-needs", "Needs you", notify("needs"), "It asks you something, or an agent of its waits for your approval.");
+  flip("set-n-done", "Finished", notify("done"), "It answers while you look elsewhere, or an automation has a result.");
+  flip("set-n-failed", "Couldn't finish", notify("failed"), "An automation run or worker fails.");
 
   part("auto", "Automations");
-  flip("set-active", "Active", !b.paused, (on) => meta({ paused: !on }),
-    b.paused ? "Nothing runs for you until you turn it back on: no schedules or memory upkeep, and its mail waits." : "Its schedules and memory upkeep run. Turn it off to pause all of that; you can still chat with it.",
-    b.paused ? "Paused" : "Active");
+  const active = kept("active", (b) => !b.paused, (on) => ({ paused: !on }));
+  flip("set-active", "Active", active,
+    active[0]() ? "Its schedules and memory upkeep run. Turn it off to pause all of that; you can still chat with it." : "Paused. Nothing runs for you until you turn it back on: no schedules or memory upkeep, and its mail waits.");
   if (W.LOOK_AROUND) {
     const patch = (more) => meta({ look: { ...(b.look ?? {}), ...more } });
     sub("look", "Look around");
-    flip("set-look", "Look around", look.on, (on) => patch({ on }), `A separate read-only run of ${b.name} that suggests next steps.`);
+    const around = (key, field) => kept(key, (b) => W.lookOf(b)[field], (on, meta) => ({ look: { ...(meta.look ?? {}), [field]: on } }));
+    flip("set-look", "Look around", around("look", "on"), `A separate read-only run of ${b.name} that suggests next steps.`);
     choose("set-look-every", "How often", W.LOOK_PRESETS.map(([key, text]) => [key, text]), look.every, (key, cx) => patch({ every: key })(cx));
-    flip("set-look-weekdays", "Weekdays only", look.weekdays, (on) => patch({ weekdays: on }));
+    flip("set-look-weekdays", "Weekdays only", around("weekdays", "weekdays"));
     labelled("look-for", "Look for", h_flex().w(220).flex_none().gap(SPACE.xs)
       .child(div().flex_1().min_w(0).child(field(v, t, "set-focus", "sFocus", { label: "Look for" })))
       .when(says.focus, (el) => el.child(button("focus-save", "Save", t, (cx) => { v.bodyFocus.focus(); patch({ focus: v.sFocus.value().trim() })(cx); }, { kind: "primary" }))));
@@ -268,7 +291,7 @@ export function settingsTab(v, b, t) {
   sub("tools", "Tools");
   hint("tools-hint", "MCP servers only this bot has, on top of your own. Their settings are kept in tools.json in its folder: put no password or key there.");
   for (const x of v.tools ?? []) out.add(`tool-${x.name}`, line().id(`tool-${x.name}`).h(HEIGHT.row)
-    .child(ic("plug", 14, ink.sub)).child(div().flex_none().text_size(TEXT.md).child(x.name))
+    .child(ic("plug", 14, ink.sub)).child(cut(div()).max_w(150).text_size(TEXT.md).child(x.name))
     .child(cut(div()).flex_1().text_size(TEXT.sm).text_color(ink.sub).child(x.what))
     .child(iconButton(`tool-del-${x.name}`, "trash", `Remove ${x.name}`, t, (cx) => { v.bodyFocus.focus(); v.act(cx, () => S.setTool(b, x.name, null)); })), HEIGHT.row);
   out.add("tool-new", line()
@@ -286,7 +309,7 @@ export function settingsTab(v, b, t) {
   }), HEIGHT.row2);
 
   part("chats", "Chats");
-  flip("set-asknew", "Ask before a new Home Chat", shared("bots.askNewChat") !== false, (on) => () => setShared("bots.askNewChat", on),
+  flip("set-asknew", "Ask before a new Home Chat", [() => shared("bots.askNewChat") !== false, (on) => setShared("bots.askNewChat", on)],
     "For all bots. The conversation it replaces stays in the list as a chat of its own.");
 
   part("folder", "Folder");

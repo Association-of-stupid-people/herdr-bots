@@ -156,3 +156,30 @@ test("a popup menu leaves no timer running behind it when it closes", async () =
   const { cx } = await dialog({ role: "menu", items: [["Rename", "rename-x"]] });
   assert.deepEqual(cx.timers.filter((x) => x.every), []);
 });
+
+test("a dialog closed by Cancel or its answer says so, one that leads elsewhere does not", async () => {
+  const asked = await dialog({ role: "ask", id: "x", title: "Name it", value: "a" });
+  press(asked.draw(), "ask-no", asked.cx);
+  assert.deepEqual(ran(), ["bots.back"]);
+  const again = await dialog({ role: "ask", id: "x", title: "Name it", value: "a" });
+  press(again.draw(), "ask-yes", again.cx);
+  assert.deepEqual(ran(), ["bots.back"]);
+});
+
+test("a confirmation is the mod's own: it runs on Confirm or Enter, and says when it closes", async () => {
+  const props = { role: "confirm", title: "Delete Ann?", detail: "Nothing is erased.", command: { name: "bots.deleteyes", args: {} } };
+  const one = await dialog(props);
+  const shown = texts(one.draw()).join(" ");
+  for (const words of ["Delete Ann?", "Nothing is erased.", "Cancel", "Confirm"]) assert.ok(shown.includes(words), words);
+  press(one.draw(), "confirm-no", one.cx);
+  assert.deepEqual(ran(), ["bots.back"]);
+  const two = await dialog(props);
+  press(two.draw(), "confirm-ok", two.cx);
+  assert.deepEqual(ran(), ["bots.deleteyes", "bots.back"]);
+  const three = await dialog(props);
+  // The keyboard is the frame's own, inside its key context: from anywhere else Escape would pass the dialog by.
+  const frame = walk(three.draw()).find((e) => e.$calls.some(([n, a]) => n === "key_context" && a[0] === "BotsDialog"));
+  assert.ok(frame.$calls.some(([n, a]) => n === "track_focus" && a[0] === three.view.dlg.self));
+  fire(frame, "on_key_down", { key: "enter" }, three.cx);
+  assert.deepEqual(ran(), ["bots.deleteyes", "bots.back"]);
+});
