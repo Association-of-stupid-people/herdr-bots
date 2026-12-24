@@ -166,9 +166,14 @@ function homeTab(v, b, t) {
     } catch (e) { broken(`“${title}”`, e); }
   }
   v.matches = matches;
+  // A folder that can't be listed is said so: what it held before may still be shown, and nothing is called empty.
+  const shut = (folder) => S.cantList(`${b.home}/${folder}`);
+  const cant = (folder, what) => div().id(`cant-list-${folder}`).px(8).py(6).flex_none().text_size(12).text_color(t.ansi1).child(`Couldn't read the ${what}: ${b.home}/${folder} can't be listed.`);
+  if (shut("items")) out.push(cant("items", "items"));
+  if (shut("workers") && !q) out.push(cant("workers", "workers"));
   if (!read) out.push(awaited(t, v.botErrors?.[b.slug]));
   if (read && q && !items.length) out.push(div().px(8).py(8).flex_none().text_size(12.5).text_color(t.dim).child("No matching items."));
-  if (read && !q && !items.length && !asking.length) out.push(h_flex().px(8).py(10).gap(8).items_center()
+  if (read && !q && !items.length && !asking.length && !shut("items")) out.push(h_flex().px(8).py(10).gap(8).items_center()
     .child(div().opacity(0.6).child(picture(lookOf(b), 22)))
     .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child(v.filterNeeds ? (all.length ? "Nothing needs you." : "No items match.") : `Items appear here when ${b.name} needs you or takes something on.`)));
 
@@ -211,6 +216,7 @@ function homeTab(v, b, t) {
       icon: a.at != null ? "alarm" : state === "paused" ? "pause" : "calendar-clock" });
   }
   rows.sort((x, y) => x.rank - y.rank || (x.at ?? 0) - (y.at ?? 0));
+  if (shut("automations")) out.push(cant("automations", "automations"));
   if (rows.length || v.adding) {
     const paused = rows.filter((r) => r.state === "paused").length, cap = v.more?.autos ?? 5;
     out.push(h_flex().h(30).px(8).mt(6).gap(6).flex_none().items_center()

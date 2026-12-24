@@ -48,6 +48,8 @@ function run(file) {
     while (waiting.length) results.push(await run(waiting.shift()));
   }));
   const sum = (word) => results.reduce((n, r) => n + Number(new RegExp(`^ℹ ${word} (\\d+)`, "m").exec(r.out)?.[1] ?? 0), 0);
+  // What a file that was killed left behind: it never got to clean up.
+  (await import("./support/temps.mjs")).sweep();
   const failed = results.filter((r) => !r.ok).map((r) => r.file);
   console.log(`\nAll files: ${files.length}, tests ${sum("tests")}, pass ${sum("pass")}, fail ${sum("fail")}, skipped ${sum("skipped")}`);
   if (failed.length) console.log(`Failed: ${failed.join(", ")}`);

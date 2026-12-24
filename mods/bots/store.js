@@ -135,6 +135,15 @@ export async function listBots() {
   return lastBots;
 }
 listBots.problems = [];
+/** One bot as listBots gives it, or null when its bot.json isn't there or can't be read. No program is started. */
+export async function readBot(slug) {
+  const dir = root(home());
+  try {
+    const meta = JSON.parse(await readTextFile(`${dir}/${slug}/bot.json`));
+    if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+    return { ...meta, slug, home: `${dir}/${slug}`, name: String(meta.name || slug) };
+  } catch { return null; }
+}
 
 /** Changes bot.json as it is on disk now. `patch`: the keys to set, or a function of the current ones that returns them. */
 export async function saveMeta(b, patch) {
@@ -155,7 +164,7 @@ export const chatsOf = (b) => [{ id: HOME, title: "Home Chat", session: b.sessio
 export const roomsOf = (b) => (Array.isArray(b.rooms) ? b.rooms : []).map((r) => ({ ...r, room: true }));
 /** Every conversation of the bot: its chats, then its group rooms. */
 export const allChats = (b) => [...chatsOf(b), ...roomsOf(b)];
-const chatOf = (b, chat) => allChats(b).find((c) => c.id === chat) ?? chatsOf(b)[0];
+export const chatOf = (b, chat) => allChats(b).find((c) => c.id === chat) ?? chatsOf(b)[0];
 async function saveSession(b, chat, session, more = {}) {
   const set = (list) => (list ?? []).map((c) => (c.id === chat ? { ...c, session } : c));
   if (chat === HOME) await saveMeta(b, { session, ...more });
@@ -405,6 +414,7 @@ export const isCommand = (text) => { const name = SLASH.exec(text)?.[1]; return 
  */
 export function send(b, message, chat = HOME, opts = {}) {
   return inLane(`${b.home}\n${chat}`, async () => {
+    await inRoom(b, chat); // first: a room chat its bot no longer has would go to its Home Chat below
     // A side chat that was removed: the Home Chat, its label and its session alike.
     if (chat !== HOME) {
       let meta = null;
@@ -445,15 +455,13 @@ async function deliver(b, message, chat, opts) {
   const command = Boolean(opts.owner) && isCommand(body);
   const running = term(b, chat);
   let context = rode?.[1] ?? "";
-  for (const fn of command ? [] : riders) {
-    try {
-      const more = await fn(b, chat, { ...opts, launching: !running });
-      if (more && !context.includes(more)) context += `${context ? "\n\n" : ""}${more}`;
-    } catch {}
-  }
+  // Each reads and marks its own files, so they run together; what they give is joined in their order.
+  const rides = await Promise.all((command ? [] : riders).map(async (fn) => { try { return await fn(b, chat, { ...opts, launching: !running }); } catch { return ""; } }));
+  for (const more of rides) if (more && !context.includes(more)) context += `${context ? "\n\n" : ""}${more}`;
   const carried = `${context ? `<herdr_context>\n${context}\n</herdr_context>\n` : ""}${body}`;
   const text = command ? body : `${stamp()}\n${carried}`;
   const driver = driverOf(b);
+  await inRoom(b, chat); // again, right before it goes: a member may have been taken out meanwhile
   if (driver !== "opencode" && running) return type(running, text);
   if (driver === "opencode" && running) throw new Error(`${b.name} is still working. Send this when it has finished.`);
   // Kept until a turn logs it: if the agent never gets that far, Try again sends this.
@@ -461,6 +469,17 @@ async function deliver(b, message, chat, opts) {
   await put(keptPath(b, chat), JSON.stringify({ at: Date.now(), message: carried, owner: Boolean(opts.owner) }) + "\n");
   const address = await (driver === "claude" ? launchClaude : driver === "opencode" ? runOpencode : launchScreen)(b, chat, text);
   for (let i = 0; address && i < 25 && !terminals().some((t) => t.address === address); i++) await exec("sleep", ["0.2"]);
+}
+
+// A room's message goes only to who is in the room now. The group's file is read for every send, so
+// nothing a window has kept, and no change it has missed, can reach a bot that was taken out.
+async function inRoom(b, chat) {
+  if (!String(chat).startsWith("g-")) return;
+  let group = null;
+  for (let i = 0; i < 2 && !group; i++) { // twice: it may be read while it is being written
+    try { group = JSON.parse((await readTextFile(`${home()}/.herdr/bot-groups/${String(chat).slice(2)}/group.json`)) ?? "null"); } catch {}
+  }
+  if (!group?.members?.includes(b.slug)) throw new Error(group ? `${b.name} is not in this group any more.` : `${b.name} wasn't sent it: the group couldn't be read.`);
 }
 
 const keptPath = (b, chat) => `${stateDir(b)}/launch-${String(chat).replace(/[^\w.-]/g, "_")}.json`;
@@ -854,26 +873,103 @@ export function limitOf(text) {
   return { reset: d.getTime(), window };
 }
 
+// A session file only grows, so a read starts at the line the one before it ended on, and no earlier
+// line is read again. Claude's file also holds whole API requests (hundreds of KB a turn): only the
+// turns are kept. A message sent while it works is no user line but a "queued_command" attachment.
+// Printed: "#first <bytes> <start>" of the line the read began on, the turns (the newest N; one on the
+// file's last line, which may still be growing, is marked "+"), and "#last <offset> <bytes> <start>"
+// of that last line, its offset counted from where the read began.
+const READ = `exec < "$3" || exit 2; tail -c "+$(($1 + 1))" | LC_ALL=C awk -v BINMODE=3 -v N="$2" '
+NR == 1 { print "#first " length($0) " " substr($0, 1, 200) }
+{ if (NR > 1) at += size + 1; size = length($0); start = substr($0, 1, 200)
+  if (held != "") ring[n++ % N] = held
+  held = !index($0, "\\"type\\":\\"api-request") && (index($0, "\\"type\\":\\"user\\"") || index($0, "\\"type\\":\\"assistant\\"") || index($0, "\\"type\\":\\"queued_command\\"")) ? $0 : "" }
+END { for (i = n > N ? n - N : 0; i < n; i++) print ring[i % N]
+  if (held != "") print "+" held
+  print "#last " at + 0 " " size + 0 " " start }'`;
+const tails = new Map(), TAILS = 6; // the chats read last: { off or done, lines, growing, items }
+const keepTail = (key, next) => {
+  tails.delete(key);
+  tails.set(key, next);
+  if (tails.size > TAILS) tails.delete(tails.keys().next().value);
+  return next;
+};
+// The same lines READ keeps.
+const turnLine = (l) => !l.includes('"type":"api-request') && (l.includes('"type":"user"') || l.includes('"type":"assistant"') || l.includes('"type":"queued_command"'));
+
+// A file the app can read itself (up to 1 MiB) needs no program, and only what was added to it is
+// looked at again. Null: it can't be read that way (too big, not there, not readable).
+const TEXT_MOST = 1 << 20; // the app refuses a longer one, at once
+async function textLines(path, last, parsing) {
+  let text;
+  try { text = await readTextFile(path); } catch { return null; } // the program says what is wrong, if anything is
+  if (text == null || text.length > TEXT_MOST) return null;
+  parsing?.(true);
+  const key = `${last}\n${path}`, had = tails.get(key);
+  const grown = had?.done != null && text.startsWith(had.done);
+  const end = text.lastIndexOf("\n") + 1;
+  const fresh = text.slice(grown ? had.done.length : 0, end).split("\n").filter(turnLine);
+  const lines = (grown ? had.lines.concat(fresh) : fresh).slice(-last);
+  const rest = text.slice(end), growing = turnLine(rest) ? rest : "";
+  return keepTail(key, { done: text.slice(0, end), lines, growing, items: grown && !fresh.length && had.growing === growing ? had.items : null });
+}
+
+async function sessionLines(path, last, strict, parsing) {
+  const key = `${last}\n${path}`;
+  for (;;) {
+    const had = tails.get(key);
+    parsing?.(false);
+    const r = await exec("sh", ["-c", READ, "sh", String(had?.off ?? 0), String(last), path]);
+    if (r.code !== 0) {
+      if (strict) throw new Error(r.stderr.trim() || `reading ${path} failed (${r.code})`);
+      return null;
+    }
+    parsing?.(true);
+    const fresh = [];
+    let first = null, end = null, growing = "";
+    for (const line of r.stdout.split("\n")) {
+      const mark = /^#(first|last) (.*)$/.exec(line);
+      if (mark?.[1] === "first") first = /^(\d+) (.*)$/.exec(mark[2]);
+      else if (mark) end = /^(\d+) (\d+) (.*)$/.exec(mark[2]);
+      else if (line[0] === "+") growing = line.slice(1);
+      else if (line) fresh.push(line);
+    }
+    // The line it began on is not the one it was: the file was rewritten, so all of it is read.
+    if (had?.off && !(first && Number(first[1]) >= had.size && first[2].startsWith(had.start))) { tails.delete(key); continue; }
+    const lines = had?.off ? had.lines.concat(fresh).slice(-last) : fresh;
+    const same = had && !fresh.length && had.growing === growing;
+    const next = { off: (had?.off ?? 0) + Number(end?.[1] ?? 0), size: Number(end?.[2] ?? 0), start: end?.[3] ?? "", lines, growing, items: same ? had.items : null };
+    return keepTail(key, next);
+  }
+}
+
 /** A Claude session's conversation (see `transcript`). `last`: only its final lines. */
-export async function claudeTranscript(session, last = 400, strict = false) {
+export async function claudeTranscript(session, last = 400, strict = false, parsing = null) {
   const path = await sessionFile(session);
   if (!path) return [];
-  // Claude's file also holds whole API requests (hundreds of KB a turn): keep only the turns.
-  // A message sent while it works is no user line but a "queued_command" attachment.
-  const r = await exec("sh", ["-c", `head -c 1 "$1" >/dev/null || exit 2; grep -v '"type":"api-request' "$1" | grep -E '"type":"(user|assistant|queued_command)"' | tail -n ${Number(last) || 400}`, "sh", path]);
-  if (strict && r.code !== 0) throw new Error(r.stderr.trim() || `reading ${path} failed (${r.code})`);
+  const most = Number(last) || 400, read = (await textLines(path, most, parsing)) ?? (await sessionLines(path, most, strict, parsing));
+  if (!read) return [];
+  read.items ??= itemsOf((read.growing ? [...read.lines, read.growing] : read.lines).slice(-most));
+  return [...read.items];
+}
+
+/** Where the session's file is, when it has been found: no program is started. */
+export const sessionPath = (session) => files.get(session) ?? null;
+
+function itemsOf(lines) {
   const items = [];
   const textOf = (content) => (typeof content === "string" ? content : (content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n"));
   // One delivery can be logged both ways: its lines name each other. The same words sent twice are two.
   const heard = new Set();
-  const owner = (ids, text, at, queued) => {
+  const owner = (ids, text, at, queued, prompt) => {
     const same = ids.filter(Boolean), twin = same.some((id) => heard.has(id));
     for (const id of same) heard.add(id);
     if (twin) return;
     const item = fromOwner(ids[0], text, at);
-    if (item) items.push(queued ? { ...item, queued } : item); // it arrived during a turn: it starts none
+    // `prompt`: which turn it began, for a reply still being written (stream.js).
+    if (item) items.push({ ...item, ...(queued ? { queued } : {}), ...(prompt ? { prompt } : {}) }); // queued: it arrived during a turn and starts none
   };
-  for (const line of r.stdout.split("\n")) {
+  for (const line of lines) {
     let d;
     try { d = JSON.parse(line); } catch { continue; }
     const m = d.message, a = d.attachment, at = Date.parse(d.timestamp) || 0;
@@ -881,7 +977,7 @@ export async function claudeTranscript(session, last = 400, strict = false) {
     if (a?.type === "queued_command" && a.commandMode === "prompt" && !a.isMeta) owner([d.uuid, a.source_uuid, a.delivery_id], textOf(a.prompt), at, true);
     if (!m) continue;
     if (d.type === "user") {
-      owner([d.uuid, d.source_uuid, d.delivery_id], textOf(m.content), at);
+      owner([d.uuid, d.source_uuid, d.delivery_id], textOf(m.content), at, false, d.promptId);
     } else if (d.type === "assistant") {
       (m.content ?? []).forEach((c, n) => {
         // A reply that is only NO_REPLY tells nobody; nor does what Claude Code says by itself when a stopped chat resumes.
@@ -930,12 +1026,15 @@ async function opencodeTranscript(b, session) {
  * A chat's conversation so far, oldest first:
  * { id, kind: "user" | "text" | "step" | "item" | "note" | "sched" | "mail" | "worker" | "error" | "screen", text, at }.
  */
-/** `strict` (the chat being looked at): a read that fails throws, where the others take it for nothing said. */
-export async function transcript(b, chat = HOME, { strict = false } = {}) {
+/**
+ * `strict` (the chat being looked at): a read that fails throws, where the others take it for nothing said.
+ * `parsing(on)`: told when the output is in hand and only script is left to run, and when it is not.
+ */
+export async function transcript(b, chat = HOME, { strict = false, parsing = null } = {}) {
   const session = chatOf(b, chat).session;
   const driver = driverOf(b);
   if (driver === "opencode") return opencodeTranscript(b, session);
-  if (driver === "claude") return claudeTranscript(session, 400, strict);
+  if (driver === "claude") return claudeTranscript(session, 400, strict, parsing);
   const t = term(b, chat); // any other agent: its chat is what its terminal shows
   return t ? [{ id: `screen-${t.address}`, kind: "screen", text: (await screenAt(t.address, 200)).trimEnd(), at: Date.now() }] : [];
 }
@@ -946,26 +1045,34 @@ const lastDirs = new Map();
 /**
  * The *.json files (dot files too) of several folders, in one process however many there are: on
  * Windows each one costs, so nothing is started per folder or per file. A Map of folder ->
- * [{ file, mtime }], or null when they couldn't be listed just now.
+ * [{ file, mtime }] (null for a folder that is there and can't be listed: `cantList` says so until
+ * it can), or null when they couldn't be listed just now.
  */
 export async function listDirs(dirs) {
+  // One `ls` over the folders that are there; only if it fails, one each to tell which of them it was.
   // GNU stat first (Linux and Git Bash): its `-f` prints file system facts before failing. BSD stat rejects -c silently.
-  const r = await exec("sh", ["-c", 'for d do for f in "$d"/*.json "$d"/.*.json; do [ -f "$f" ] && set -- "$@" "$f"; done; shift; done; [ $# = 0 ] || stat -c "%Y %n" "$@" 2>/dev/null || stat -f "%m %N" "$@" 2>/dev/null; true', "sh", ...dirs]);
+  const r = await exec("sh", ["-c", 'n=$#; for d do [ -d "$d" ] && set -- "$@" "$d"; done; shift $n; [ $# = 0 ] || ls "$@" >/dev/null 2>&1 || for d do ls "$d" >/dev/null 2>&1 || echo "!$d"; done; n=$#; for d do for f in "$d"/*.json "$d"/.*.json; do [ -f "$f" ] && set -- "$@" "$f"; done; done; shift $n; [ $# = 0 ] || stat -c "%Y %n" "$@" 2>/dev/null || stat -f "%m %N" "$@" 2>/dev/null; true', "sh", ...dirs]);
   if (r.code !== 0) return null;
   const out = new Map(dirs.map((d) => [d, []]));
   // Git's sh may write a folder another way than it was given (slashes, the drive letter's case).
-  const known = new Map(dirs.map((d) => [normal(d), out.get(d)]));
+  const known = new Map(dirs.map((d) => [normal(d), { dir: d, list: out.get(d) }]));
+  const shut = new Set();
   for (const line of r.stdout.split("\n")) {
+    if (line.startsWith("!")) { const it = known.get(normal(line.slice(1).trimEnd())); if (it) shut.add(it.dir); continue; }
     const m = /^(\d+) (.+)\/([^/]+)$/.exec(line.trimEnd());
-    const list = m && known.get(normal(m[2]));
+    const list = m && known.get(normal(m[2]))?.list;
     if (list && !list.some((x) => x.file === m[3])) list.push({ file: m[3], mtime: Number(m[1]) * 1000 });
   }
+  for (const d of dirs) if (shut.has(d)) { out.set(d, null); unlisted.add(normal(d)); } else unlisted.delete(normal(d));
   return out;
 }
+const unlisted = new Set();
+/** True while a folder is there and the last look could not list it: what is shown of it is what was read before. */
+export const cantList = (dir) => unlisted.has(normal(dir));
 // Every *.json file in a folder: [{ file, raw, data, mtime }], skipping ones that don't hold a JSON object.
 // `listed`: what listDirs already found, for several folders at once.
 export async function readJsonDir(dir, listed = null) {
-  const files = (listed?.get(dir) ? listed : await listDirs([dir]))?.get(dir);
+  const files = (listed?.has(dir) ? listed : await listDirs([dir]))?.get(dir);
   if (!files) return lastDirs.get(dir) ?? []; // it couldn't be read just now: as it was
   const read = await Promise.all(files.filter((f) => !f.file.startsWith(".")).sort((a, b) => (a.file < b.file ? -1 : 1)).map(async ({ file, mtime }) => {
     try {

@@ -30,6 +30,9 @@ import { trustFor } from "./trust.js";
 import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog } from "./nav.js";
 import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
 import * as G from "./groups.js";
+import { poll, partial } from "./stream.js";
+import { composerSays } from "./room.js";
+import { settingsSays } from "./files.js";
 import * as F from "./folders.js";
 import { DIALOGS, initDialog, renderDialog, snoozePresets, whenLabel } from "./dialogs.js";
 import { importPackage, chooseZip, clipboardImage } from "./create.js";
@@ -51,6 +54,20 @@ const NOTE_MS = 30000; // an error line goes away by itself
 const ANSWER_MS = 60000; // an idle agent has had this long to show a message it was sent
 const flat = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
 const slashed = (p) => String(p ?? "").replace(/\\/g, "/"); // Windows paths, to compare
+// A watched path as the other paths here are written: forward slashes, without the "\\?\" and
+// "\\?\UNC\" that Windows puts before what it gives.
+const watched = (p) => slashed(p).replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "").replace(/\/+$/, "");
+// What of a bot's folder is drawn, and what is known not to be: what Herdr writes itself or keeps for
+// the agent. Anything else reads everything again: a spare read is better than a missed change.
+const FOLLOW_GAP = 1000; // between two reads of the chat on screen while it is being written to
+const DRAWN_OF_A_BOT = new Set(["bot.json", "soul.md", "memory.md", "tools.json", "avatar.png", "items", "automations", "workers", "memory", ".claude/skills",
+  "requests", "outbox"]); // what it asked for leaves these when it is done, and the answer is kept elsewhere
+const NOT_DRAWN_OF_A_BOT = new Set(["claude.md", "agents.md", "bots.md", "projects.md", "items.md", "uploads", ".claude", ".claude/settings.json", ".claude/settings.local.json"]);
+// Two asks for a read, as one: null is everything, a Map is bot -> what of it changed.
+const together = (a, b) => (a === undefined ? b : a === null || b === null ? null
+  : new Map([...new Set([...a.keys(), ...b.keys()])].map((slug) => [slug, new Set([...(a.get(slug) ?? []), ...(b.get(slug) ?? [])])])));
+// Told to every part of the app, so only when it is another value.
+const share = (key, value) => { if (JSON.stringify(shared(key)) !== JSON.stringify(value)) setShared(key, value); };
 
 let templates = null;
 /** Orca's bot templates and their skills (templates.json), read once. */
@@ -108,7 +125,11 @@ export default class Bots extends View {
       try { S.registerAgents(await knownAgents()); } catch {}
       await this.reload(cx);
       this.watch(cx);
-      cx.timer.every(2000, (cx) => { if (this.watchAt && Date.now() >= this.watchAt) { this.watchAt = 0; this.watch(cx); cx.spawn((cx) => this.reload(cx)); } });
+      this.watchGroups(cx);
+      cx.timer.every(2000, (cx) => {
+        if (this.watchAt && Date.now() >= this.watchAt) { this.watchAt = 0; this.watch(cx); cx.spawn((cx) => this.reload(cx)); }
+        if (this.groupsAt && Date.now() >= this.groupsAt) { this.groupsAt = 0; this.watchGroups(cx); }
+      });
     });
     cx.timer.every(60000, (cx) => cx.spawn((cx) => this.reload(cx))); // in case a change went unseen
     // One copy keeps the bots going: the sidebar's where a layout has one, else the bot's own.
@@ -152,7 +173,12 @@ export default class Bots extends View {
   watch(cx) {
     cx.spawn(async (cx) => {
       try {
-        for (;;) { await watchFolder(this.root); this.watchWait = 0; await this.reload(cx); }
+        for (;;) {
+          const paths = await watchFolder(this.root);
+          this.watchWait = 0;
+          const only = await this.changedIn(paths);
+          if (!only || only.size) await this.reload(cx, only, true);
+        }
       } catch (e) {
         if (!this.watchWait) this.note = `Can't watch your bots folder for changes; trying again. ${e?.message ?? e}`;
         this.watchWait = Math.min(60000, (this.watchWait || 2500) * 2);
@@ -160,6 +186,79 @@ export default class Bots extends View {
         cx.notify();
       }
     });
+  }
+
+  // The groups' folder too: a room made, renamed, joined, left or removed in another window shows
+  // without waiting. (It is made first, so there is something to watch.)
+  watchGroups(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await exec("mkdir", ["-p", G.groupsRoot()]);
+        for (;;) {
+          const paths = await watchFolder(G.groupsRoot());
+          if (await this.groupsIn(paths)) await this.reloadGroups(cx);
+        }
+      } catch { this.groupsAt = Date.now() + 10000; } // init's timer picks it up; the read every minute is still there
+    });
+  }
+  // Whether the paths may have changed a group. What is said in a room and whose turn it is are read
+  // by the open room itself.
+  async groupsIn(paths) {
+    if (!paths?.length) return true;
+    const under = `${watched(G.groupsRoot()).toLowerCase()}/`;
+    for (const path of paths) {
+      const at = watched(path);
+      if (!at.toLowerCase().startsWith(under)) return true;
+      const [id, name] = at.slice(under.length).split("/");
+      if (name === undefined) { // a group's folder itself: one may have come or gone
+        let there = false;
+        try { there = (await readTextFile(`${G.groupsRoot()}/${id}/group.json`)) != null; } catch {}
+        if (there !== (this.groups ?? []).some((g) => g.id === id)) return true;
+      } else if (!["messages.jsonl", "turns.json"].includes(name.toLowerCase())) return true;
+    }
+    return false;
+  }
+  async reloadGroups(cx) {
+    let groups;
+    try { groups = await G.listGroups(); } catch (e) { this.note = `Couldn't read your groups: ${e?.message ?? e}`; cx.notify(); return; }
+    if (JSON.stringify(groups) === JSON.stringify(this.groups)) return;
+    this.groups = groups;
+    if (this.room) { try { await this.loadRoom(); } catch (e) { this.roomFailed(e); } }
+    if (this.role === "sidebar") this.fit(cx);
+    cx.notify();
+  }
+  // Who is in it, its name and who answers, as its file says now. False when there is no file.
+  async readGroup(g) {
+    let now;
+    try { now = JSON.parse((await readTextFile(`${G.groupsRoot()}/${g.id}/group.json`)) ?? "null"); } catch { return g; } // being written: as it was
+    if (!now || !Array.isArray(now.members)) return false;
+    Object.assign(g, { members: now.members, name: now.name, reply: now.reply ?? { kind: "mentions" } });
+    return now;
+  }
+
+  // Of the paths a watch gave, what is drawn: a Map of bot -> the files and folders of it that
+  // changed, or null when everything must be read again.
+  async changedIn(paths) {
+    if (!paths?.length) return null;
+    const under = `${watched(this.root).toLowerCase()}/`, out = new Map();
+    for (const path of paths) {
+      const at = watched(path);
+      if (!at.toLowerCase().startsWith(under)) return null;
+      const [slug, ...rest] = at.slice(under.length).split("/");
+      const name = rest[0]?.toLowerCase() === ".claude" ? rest.slice(0, 2).join("/") : rest[0];
+      const known = this.bots.some((b) => b.slug === slug);
+      if (!name) { // a bot's folder itself: one may have come or gone
+        let there = false;
+        try { there = (await readTextFile(`${this.root}/${slug}/bot.json`)) != null; } catch {}
+        if (!known || !there) return null;
+        continue;
+      }
+      if (NOT_DRAWN_OF_A_BOT.has(name.toLowerCase())) continue;
+      if (!known || !DRAWN_OF_A_BOT.has(name.toLowerCase())) return null;
+      if (!out.has(slug)) out.set(slug, new Set());
+      out.get(slug).add(name.toLowerCase());
+    }
+    return out;
   }
 
   upkeep(cx) {
@@ -350,29 +449,53 @@ export default class Bots extends View {
   leads() { return this.role === "sidebar" || (this.role === "panel" && shared("bots.sidebar") !== shared("layout")); }
 
   // One read at a time; whoever asks during it gets one more read after it.
-  reload(cx) {
+  // `only`: what changed on disk (changedIn); null reads everything. `quiet`: asked by the folder
+  // watch, so it draws only if what is shown changed.
+  reload(cx, only = null, quiet = only !== null) {
     let r = this.reloading;
-    if (r && Date.now() - r.at < HANG.reload) { r.again = true; return r.done; }
-    r = this.reloading = { at: Date.now(), again: false };
+    if (r && Date.now() - r.at < HANG.reload) { r.again = together(r.again, only); if (!quiet) r.loud = true; return r.done; }
+    r = this.reloading = { at: Date.now(), loud: !quiet };
     r.done = (async () => {
-      try { do { r.again = false; r.at = Date.now(); await this.reloadOnce(cx, r); } while (r.again && this.reloading === r); }
-      finally { if (this.reloading === r) this.reloading = null; }
+      try {
+        for (let what = only; what !== undefined && this.reloading === r; what = r.again) {
+          const loud = r.loud;
+          r.again = undefined; r.loud = false; r.at = Date.now();
+          await this.reloadOnce(cx, r, what, loud);
+        }
+      } finally { if (this.reloading === r) this.reloading = null; }
     })();
     return r.done;
   }
 
-  async reloadOnce(cx, r) {
-    let failed = null;
+  // What a read can change on screen, to tell whether it changed anything.
+  drawnData() {
+    const shut = this.bot ? ["items", "workers", "automations"].filter((f) => S.cantList(`${this.bot.home}/${f}`)) : [];
+    return JSON.stringify([shut, this.groups, this.folders, this.problems, this.listError, this.listed, this.room, this.roomItems?.length, this.roomItems?.at(-1)?.id, this.roomTurns, this.bots, this.itemsBy, this.workersBy, this.purpose, this.botErrors, this.suggBy, this.waitsBy, this.panelBy?.[this.sel],
+      this.sel, this.chat, this.disk, this.theirs, this.fileError, this.note]);
+  }
+
+  async reloadOnce(cx, r, only, loud) {
+    let failed = null, listed = null;
+    const was = this.drawnData();
     try {
-      const bots = await S.listBots();
-      if (this.reloading !== r) return; // it hung, and a newer read took over
-      this.bots = bots;
-      this.problems = S.listBots.problems ?? [];
-      this.listed = true;
-      this.listError = bots.length ? null : this.problems.find((p) => p.slug === "")?.error ?? null;
+      if (only && this.listed && !this.listError) {
+        // Only those bots: their bot.json and folders, and no look for new ones.
+        const now = new Map(await Promise.all([...only.keys()].map(async (slug) => [slug, await S.readBot(slug)])));
+        if (this.reloading !== r) return;
+        if ([...now.values()].every(Boolean)) { this.bots = this.bots.map((b) => now.get(b.slug) ?? b); } else only = null;
+      } else only = null;
+      if (!only) {
+        const [bots, groups] = await Promise.all([S.listBots(), G.listGroups().catch((e) => { failed = `Couldn't read your groups: ${e?.message ?? e}`; return this.groups; })]);
+        if (this.reloading !== r) return; // it hung, and a newer read took over
+        this.bots = bots; this.groups = groups;
+        this.problems = S.listBots.problems ?? [];
+        this.listed = true;
+        this.listError = bots.length ? null : this.problems.find((p) => p.slug === "")?.error ?? null;
+      }
+      const some = only ? this.bots.filter((b) => only.has(b.slug)) : this.bots;
       // Every bot's folders are listed at once: a process for each would add up on Windows.
-      const listed = await S.listDirs(this.bots.flatMap((b) => ["workers", "items", "automations"].map((f) => `${b.home}/${f}`)));
-      for (const b of this.bots) {
+      listed = await S.listDirs(some.flatMap((b) => ["workers", "items", "automations"].map((f) => `${b.home}/${f}`)));
+      for (const b of some) {
         try {
           this.workersBy[b.slug] = await W.listWorkers(b, listed);
           this.itemsBy[b.slug] = await S.listItems(b, new Set(this.workersBy[b.slug].filter(W.workerLive).map((w) => w.item).filter(Boolean)), listed);
@@ -386,9 +509,8 @@ export default class Bots extends View {
           try { this.waitsBy[b.slug] = (await R.listAutomations(b, listed)).filter((a) => a.enabled && a.at != null).sort((x, y) => x.at - y.at)[0] ?? null; } catch {}
         }
       }
-      try { this.groups = await G.listGroups(); } catch (e) { failed ??= `Couldn't read your groups: ${e?.message ?? e}`; }
-      if (this.role === "sidebar") {
-        try { this.folders = await F.readFolders(); setShared("bots.folderlist", this.folders); }
+      if (this.role === "sidebar" && !only) {
+        try { this.folders = await F.readFolders(); share("bots.folderlist", this.folders); }
         catch (e) { failed ??= e.message; } // the ones read before stay
       }
     } catch (e) {
@@ -398,10 +520,12 @@ export default class Bots extends View {
     }
     // What a read said goes once a read works.
     if (failed) this.note = this.readNote = failed;
-    else if (this.readNote && this.noteText === this.readNote) this.noteText = null;
+    else if (!only && this.readNote && this.noteText === this.readNote) this.noteText = null;
     if (this.role === "sidebar") this.fit(cx);
-    else await this.reloadPanel(cx);
-    cx.notify();
+    else await this.reloadPanel(cx, only, listed);
+    // A change on disk that shows nowhere draws nothing. (The read every minute still draws: what is
+    // said of times moves on.)
+    if (loud || this.drawnData() !== was) cx.notify();
   }
 
   // The owner's projects: the folders of the spaces open on this computer.
@@ -428,7 +552,7 @@ export default class Bots extends View {
     const awake = !(this.settleUntil > Date.now());
     const projects = this.projects();
     try { await S.writeRoster(this.bots); await W.writeProjects(this.bots, projects); } catch {}
-    for (const g of this.groups ?? []) { if (lost()) return; try { await G.tick(g, this.bots); } catch {} }
+    for (const g of this.groups ?? []) { if (lost()) return; try { if (await this.readGroup(g)) await G.tick(g, this.bots); } catch {} }
     // One look at every folder the steps below empty: an empty one costs no process of its own.
     const listed = await S.listDirs(this.bots.flatMap((b) => ["requests", "automations", "outbox", "workers", "items"].map((f) => `${b.home}/${f}`)));
     for (const b of this.bots) {
@@ -443,6 +567,7 @@ export default class Bots extends View {
           if (r.outcome === "failed") this.couldNot(b, r.text);
           else if (b.notify?.done !== false && !(viewOpen() && shared("bots.shown") === b.slug)) notify({ title: `${b.name}: ${r.name} finished`, body: clip(r.text, 140), level: "success", action: open });
           setShared("bots.last", { ...(shared("bots.last") ?? {}), [b.slug]: { text: clip(`${r.name} ${r.outcome === "failed" ? "couldn't finish" : "finished"}: ${r.text}`, 60), at: Date.now() } });
+          setShared("bots.ran", { slug: b.slug, at: Date.now() }); // its result is kept where no folder watch looks
         }
       } catch {}
       try { if (holds("outbox")) await Mail.deliverOutbox(b, this.bots); } catch {}
@@ -865,13 +990,13 @@ export default class Bots extends View {
     let now;
     try { now = await F.readFolders(); } catch (e) { this.note = e.message; return; }
     if (this.folderEdits || JSON.stringify(now) === JSON.stringify(this.folderList())) return;
-    this.folders = now; setShared("bots.folderlist", now); this.fit(cx); cx.notify();
+    this.folders = now; share("bots.folderlist", now); this.fit(cx); cx.notify();
   }
   // A deleted bot or group leaves its folder, so one made later under the same name doesn't turn up there.
   async unfile(key) {
     try {
       if (!(await F.readFolders()).some((f) => f.keys.includes(key))) return;
-      this.folders = await F.changeFolders((list) => F.fileInto(list, key, null)); setShared("bots.folderlist", this.folders);
+      this.folders = await F.changeFolders((list) => F.fileInto(list, key, null)); share("bots.folderlist", this.folders);
     } catch (e) { this.note = e.message; }
   }
   freeName(base, but) {
@@ -1069,7 +1194,7 @@ export default class Bots extends View {
     this.itemQuery.on("change", (_e, cx) => { this.itemAt = 0; cx.notify(); });
     this.itemQuery.on("submit", (_e, cx) => { const n = this.matches[this.itemAt]; if (n != null) this.openTheItem(n, cx); });
     this.sTidyAt = InputState.new({ placeholder: "HH:MM", value: "" });
-    this.sTidyAt.on("change", (_e, cx) => cx.notify());
+    this.typing(this.sTidyAt, "settings");
     this.sTidyAt.on("submit", (_e, cx) => this.saveTidyAt(cx));
     this.skipped = {}; this.memTab = "knows"; this.pic = {}; this.room = null; this.roomItems = []; this.roomTurns = [];
     Object.assign(this, blankPanel()); // the shown bot's, from panelBy
@@ -1094,33 +1219,33 @@ export default class Bots extends View {
     this.models = {}; // agent -> [[key, label]], asked of the agent when first shown
     this.editor = TextareaState.new({ placeholder: "", value: "" });
     this.editor.set_auto_grow(14, 60);
-    this.editor.on("change", (_e, cx) => cx.notify());
+    this.typing(this.editor, "editor");
     this.msg = TextareaState.new({ placeholder: "Ask anything; drop or paste files and images", value: "" });
     this.msg.on("paste_other", (_e, cx) => this.pasteImage(cx));
     this.msg.set_auto_grow(1, 10);
     this.msg.on("submit", (e, cx) => { if (!e?.shift) this.sendMsg(cx); });
-    this.msg.on("change", (_e, cx) => cx.notify());
+    this.typing(this.msg, "msg");
     this.reply = TextareaState.new({ placeholder: "Reply, or add a comment…", value: "" });
     this.reply.set_auto_grow(1, 12);
     this.reply.on("submit", (e, cx) => { if (!e?.shift) this.answer(this.reply.value().trim(), cx); });
-    this.reply.on("change", (_e, cx) => cx.notify());
+    this.typing(this.reply, "reply");
     this.roomMsg = TextareaState.new({ placeholder: "Message the group, @ to mention a bot", value: "" });
     this.roomMsg.set_auto_grow(1, 8);
     this.roomMsg.on("submit", (e, cx) => { if (!e?.shift) this.postRoom(cx); });
-    this.roomMsg.on("change", (_e, cx) => cx.notify());
+    this.typing(this.roomMsg, "roomMsg");
     this.memAdd = InputState.new({ placeholder: "Remember something new…", value: "" });
-    this.memAdd.on("change", (_e, cx) => cx.notify());
+    this.typing(this.memAdd, "memAdd");
     this.memAdd.on("submit", (_e, cx) => { const b = this.bot, text = this.memAdd.value().trim(); if (b && text) { this.memAdd.set_value(""); this.act(cx, () => M.addFact(b, text)); } });
     this.factInput = InputState.new({ placeholder: "", value: "" });
     this.factInput.on("submit", (_e, cx) => { const b = this.bot, f = M.parseFacts(this.disk ?? "").find((x) => x.key === this.factEdit); const text = this.factInput.value(); this.factEdit = null; if (b && f) this.act(cx, () => M.editFact(b, f, text)); });
     this.toolIn = InputState.new({ placeholder: "https://… or npx …", value: "" });
-    this.toolIn.on("change", (_e, cx) => cx.notify());
+    this.typing(this.toolIn, "toolIn");
     this.pic.hex = InputState.new({ placeholder: "#rrggbb", value: "" });
     this.pic.hex.on("change", (_e, cx) => cx.notify());
     this.sName = InputState.new({ placeholder: "Name", value: "" });
-    this.sName.on("change", (_e, cx) => cx.notify());
+    this.typing(this.sName, "settings");
     this.sFocus = InputState.new({ placeholder: "What to look for (optional)", value: "" });
-    this.sFocus.on("change", (_e, cx) => cx.notify());
+    this.typing(this.sFocus, "settings");
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
@@ -1135,6 +1260,8 @@ export default class Bots extends View {
     this.swapped = 1; // 1 once the right panel's content has come in
     cx.timer.every(100, (cx) => this.quick(cx));
     cx.timer.every(1500, (cx) => this.slow(cx));
+    this.streamed = {}; // "slug/chat" -> the version of its reply being written that was drawn last
+    cx.timer.every(200, (cx) => this.streamShown(cx));
     // Keys ("bots.new") and the answers of the confirm dialogs this copy opened.
     cx.spawn(async (cx) => {
       for (;;) {
@@ -1201,6 +1328,9 @@ export default class Bots extends View {
       this.wasOpen = open;
     }
     this.takeAnswer(cx);
+    const ran = shared("bots.ran");
+    if (ran && ran.at !== this.ranAt) { this.ranAt = ran.at; this.reload(cx, new Map([[ran.slug, new Set()]])); }
+    this.followFile(cx);
     const pick = shared("bots.pick");
     if (!pick || pick.n === this.pickN) return;
     const fresh = Date.now() - pick.n < 15000;
@@ -1280,6 +1410,95 @@ export default class Bots extends View {
     return [...(t ? [t] : []), ...S.termsOf(b).filter((x) => x.labels?.worker || x.labels?.run)];
   }
 
+  // New lines are picked up as they are written: while the shown chat works, the folder of its
+  // session file is watched, which starts no program until something is written there. (The read
+  // every 1.5 s stays: a watch may miss.)
+  // Only the chat on screen, and only while it works: the first write after a quiet second is read at
+  // once, then at most one read a second while writes go on (the last of them when its second is up), and
+  // one as the turn ends.
+  followFile(cx) {
+    const b = this.room ? null : this.bot;
+    const shown = b && (!this.inView || viewOpen()) && S.driverOf(b) === "claude";
+    const path = shown ? slashed(S.sessionPath(S.chatOf(b, this.chat).session) ?? "") : "";
+    const on = path && ["working", "starting", "blocked"].includes(S.statusOf(b, this.chat));
+    let w = this.followed;
+    if (w && (w.path !== path || !on)) {
+      if (w.path === path && this.reads()) return; // the read for its end waits for the one going on
+      w.stopped = true; w.wait?.cancel?.(); this.followed = null;
+      if (w.path === path) this.loadChat(cx);
+      w = null;
+    }
+    if (!on) return;
+    if (!w) {
+      w = this.followed = { path, more: false };
+      // (`sh` may name the file its own way: only the project folder's and the file's names are taken from it.)
+      const [project, name] = path.split("/").slice(-2);
+      cx.spawn(async (cx) => {
+        try {
+          while (!w.stopped) {
+            const changed = await (w.wait = watchFolder(`${home()}/.claude/projects/${project}`));
+            if (!changed?.length) return;
+            if (!changed.some((p) => slashed(p).endsWith(`/${name}`) || slashed(p).endsWith(`/${project}`))) continue;
+            w.more = true;
+            if (!w.stopped) this.readWritten(cx, w);
+          }
+        } catch {} // the read every 1.5 s is still there
+      });
+    }
+    this.readWritten(cx, w);
+  }
+  readWritten(cx, w) {
+    if (!w.more || this.reads() || Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) return;
+    w.more = false;
+    this.loadChat(cx, true);
+  }
+
+  // Replies while they are written (stream.js), for what is shown: the chat, or each bot at work in the room.
+  streamShown(cx) {
+    if (this.inView && !viewOpen()) return;
+    if (this.room) {
+      const g = this.group;
+      if (!g) return;
+      const chat = G.roomChat(g);
+      for (const slug of g.members) {
+        const b = this.bots.find((x) => x.slug === slug);
+        if (!b) continue;
+        const { said, since } = this.roomSaid(slug);
+        this.stream(cx, b, chat, said, this.roomAt, { since });
+      }
+    } else if (this.bot) this.stream(cx, this.bot, this.chat, this.items, this.at, null);
+  }
+  // Read while the chat works, and after that until nothing is left of it to draw.
+  stream(cx, b, chat, items, at, room) {
+    if (S.driverOf(b) !== "claude") return;
+    // A room's turn is not over until the room has posted its reply.
+    const busy = ["working", "starting", "blocked"].includes(S.statusOf(b, chat)) || room?.since != null;
+    if (!busy && !partial(b, chat).length) return;
+    const key = `${b.slug}/${chat}`, turn = this.take(`stream-${key}`, HANG.read);
+    if (!turn) return;
+    cx.spawn(async (cx) => {
+      try {
+        const version = await poll(b, chat, items, { busy, room });
+        if (version === this.streamed[key]) return;
+        this.streamed[key] = version;
+        if (partial(b, chat, items, room).length) this.newBelow(at); // a reader at the end goes with it
+        cx.notify();
+      } catch {} // no preview: the reply arrives whole
+      finally { turn.done(); }
+    });
+  }
+  // For a preview in the room (stream.js): what this bot has posted there lately, and when the oldest of
+  // its turns still open began.
+  roomSaid(slug) {
+    const open = this.roomTurns.filter((x) => x.bot === slug).map((x) => x.at);
+    const said = [];
+    for (let n = this.roomItems.length - 1; n >= 0 && said.length < 20; n--) {
+      const m = this.roomItems[n];
+      if (m.author?.bot === slug) said.push({ text: m.text, at: m.at, ...(m.line ? { line: true } : {}) });
+    }
+    return { said, since: open.length ? Math.min(...open) : null };
+  }
+
   // Every second and a half: what the shown bot's agents ask in their terminals, and its conversation.
   slow(cx) {
     const again = this.greetAgain;
@@ -1339,8 +1558,9 @@ export default class Bots extends View {
     if (this.loadedKey === key) this.unreadFrom = null;
     else if (this.unreadFrom?.key !== key) this.unreadFrom = { key, since: Date.now() };
     else if (this.readError?.key !== key && Date.now() - this.unreadFrom.since > HANG.load) { this.readError = { key, text: "Reading the conversation is taking long. Herdr keeps trying." }; cx.notify(); }
-    const loading = Date.now() - (this.loading || 0) < HANG.load;
-    if (!loading && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)) this.loadChat(cx);
+    // (One just made for a write does for this one: only the time it has worked is drawn.)
+    if (this.followed && st === this.lastSt && !this.pending.length && Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) cx.notify();
+    else if (!this.reads() && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)) this.loadChat(cx);
   }
 
   // A sent message must not stay a faint bubble for ever: when its agent ended, or sits idle
@@ -1495,9 +1715,16 @@ export default class Bots extends View {
     const turn = this.take(`room-${g.id}`, HANG.room);
     if (!turn) return;
     cx.spawn(async (cx) => {
-      try { await G.tick(g, this.bots); await this.loadRoom(); }
+      try { await G.tick(g, this.bots); await this.loadRoom(true); }
       catch (e) { this.roomFailed(e); }
-      finally { turn.done(); cx.notify(); }
+      finally {
+        turn.done();
+        // Drawn when something of it changed, and while a bot is at work: how long it has been moves on.
+        const states = g.members.map((s) => { const b = this.bots.find((x) => x.slug === s); return b ? S.statusOf(b, G.roomChat(g)) : null; });
+        const now = JSON.stringify([this.room, g.id, g.members, g.name, g.reply, this.roomItems.length, this.roomItems[0]?.id, this.roomItems.at(-1)?.id, this.roomTurns, this.roomError?.text, this.note, this.roomAt.loadedKey, states]);
+        if (now !== this.roomDrawn || this.roomTurns.length || states.some((s) => s === "working" || s === "starting")) cx.notify();
+        this.roomDrawn = now;
+      }
     });
   }
 
@@ -1505,7 +1732,9 @@ export default class Bots extends View {
   get dirty() { return (this.side === "soul" || this.side === "memory") && this.editor.value() !== this.disk; }
   get openItem() { const b = this.bot; return b && this.item != null ? (this.itemsBy[b.slug] ?? []).find((i) => i.n === this.item) ?? null : null; }
 
-  async reloadPanel(cx) {
+  // `only`, `listed`: as reloadOnce read them, when only some of one bot or another changed.
+  async reloadPanel(cx, only = null, listed = null) {
+    if (only && !only.has(this.sel)) return;
     if (!this.bot) {
       this.stash();
       this.sel = (this.bots.find((b) => b.slug === shared("bots.shown")) ?? this.bots[0])?.slug ?? null;
@@ -1516,24 +1745,31 @@ export default class Bots extends View {
       if (!S.chatsOf(b).some((c) => c.id === this.chat)) { this.stash(); this.chat = S.HOME; this.unstash(); }
       this.showPanel();
       const seq = (this.panelSeq = (this.panelSeq ?? 0) + 1);
-      const [got] = await Promise.all([this.readPanel(b), this.show(false)]);
+      const [got] = await Promise.all([this.readPanel(b, only?.get(b.slug), listed), this.show(false)]);
       if (seq > (this.panelSeqBy[b.slug] ?? 0)) { // a newer read of it may have finished first
         this.panelSeqBy[b.slug] = seq; this.panelBy[b.slug] = got;
         if (this.sel === b.slug) Object.assign(this, got); // else it is only kept
       }
     }
+    // A change to a bot's files says nothing new of a room, or of the conversation already shown.
+    if (only && b && this.loadedKey === this.chatKey(b)) return;
     if (this.room) { try { await this.loadRoom(); } catch (e) { this.roomFailed(e); } }
-    if (Date.now() - (this.loading || 0) >= HANG.load) this.loadChat(cx);
+    if (!this.reads()) this.loadChat(cx);
   }
 
   // Everything the right panel shows of a bot, read side by side and given at once.
-  async readPanel(b) {
+  async readPanel(b, changed = null, listed = null) {
     const had = this.panelBy[b.slug] ?? blankPanel();
     const unreadable = {}; // part -> why: said where "none yet" would be
     const or = (read, otherwise, part) => read.catch((e) => { if (part) unreadable[part] = `Couldn't read the ${part}: ${e?.message ?? e}`; return otherwise; });
+    // What takes a program of its own is read again only when its folder changed.
+    const unless = (folder, part, kept, otherwise, read) => {
+      if (!changed || changed.has(folder) || !this.panelBy[b.slug] || had.unreadable?.[part]) return or(read(), otherwise, part);
+      return Promise.resolve(kept);
+    };
     const [autos, runs, results, history, topics, offers, tools, skills, workers, sugg, tidy] = await Promise.all([
-      or(R.listAutomations(b), []), or(R.runHistory(b), []), or(R.results(b), []), or(M.history(b), null, "history"), or(M.topicFiles(b), [], "topic files"),
-      or(W.offers(b), []), or(S.listTools(b), []), or(S.listSkills(b), null, "skills"), or(W.listWorkers(b), []),
+      or(R.listAutomations(b, listed), []), or(R.runHistory(b), []), or(R.results(b), []), or(M.history(b), null, "history"), unless("memory", "topic files", had.topics, [], () => M.topicFiles(b)),
+      or(W.offers(b), []), or(S.listTools(b), []), unless(".claude/skills", "skills", had.skills, null, () => S.listSkills(b)), or(W.listWorkers(b, listed), []),
       or(W.suggestions(b), had.sugg), or(W.tidyState(b), had.tidy)]);
     return { autos, runs, results, history, topics, offers, tools, skills, workers, sugg, tidy, unreadable };
   }
@@ -1647,16 +1883,22 @@ export default class Bots extends View {
     cx.notify();
   }
 
-  loadChat(cx) {
+  // `quiet`: asked because the session file was written to; it draws only if what is shown changed (the
+  // read every 1.5 s still draws while the agent works).
+  loadChat(cx, quiet = false) {
     const b = this.bot;
     if (!b) return;
     const chat = this.chat;
     const key = this.chatKey(b, chat);
     const seq = (this.loadSeq = (this.loadSeq ?? 0) + 1); // only the newest read is applied
-    this.loading = Date.now();
+    this.loading = this.readAt = Date.now();
+    this.parsing = false;
+    // Drawn again when the read changed something, and while the agent works: how long it has moves on.
+    const drawn = () => [this.items, this.loadedKey, this.readError, this.note, this.pending.length, this.lastSt];
+    const was = drawn();
     cx.spawn(async (cx) => {
       try {
-        const items = await S.transcript(b, chat, { strict: true });
+        const items = await S.transcript(b, chat, { strict: true, parsing: (on) => { if (seq === this.loadSeq) this.parsing = on; } });
         const now = this.bot;
         if (seq !== this.loadSeq || !now || this.chatKey(now) !== key) return;
         // Its session changed under us (a first message, a new chat the bot asked for): another conversation.
@@ -1687,9 +1929,18 @@ export default class Bots extends View {
       } catch (e) {
         if (seq === this.loadSeq) { this.note = this.readChat = `Couldn't read the conversation: ${e?.message ?? e}`; this.readError = { key, text: this.readChat }; }
       }
-      finally { if (seq === this.loadSeq) this.loading = 0; cx.notify(); }
+      finally {
+        if (seq === this.loadSeq) this.loading = 0;
+        const moving = !quiet && (this.pending.length || ["working", "starting", "blocked"].includes(this.lastSt));
+        if (moving || drawn().some((x, n) => x !== was[n])) cx.notify();
+      }
     });
   }
+
+  // Whether a read of the conversation is still going. What is done with its output is one stretch of
+  // script, which no timer can come into: a timer that finds it begun and not ended knows the host
+  // interrupted it (no `finally` runs then), and the read is made again at once.
+  reads() { return !this.parsing && Date.now() - (this.loading || 0) < HANG.load; }
 
   // Every send goes through here, so "Try again" knows one is still on its way.
   async sendTo(b, text, chat = S.HOME, opts) {
@@ -2028,10 +2279,22 @@ export default class Bots extends View {
     cx.spawn(async (cx) => { await this.reload(cx); this.roomMsg.focus(); cx.notify(); });
     cx.notify();
   }
-  async loadRoom() {
+  // `ifNew`: the messages, which take a program to read, only when the group's file counts one more
+  // than was read, and every quarter minute in case one was still being added.
+  async loadRoom(ifNew = false) {
     const id = this.room;
     this.group = (this.groups ?? []).find((g) => g.id === id) ?? null;
     if (!this.group) { this.room = null; return; }
+    if (ifNew && this.roomAt.loadedKey === `room:${id}` && Date.now() - (this.roomAt.readAt ?? 0) < 15000) {
+      // Its file is read here anyway: who is in it and its name are taken from it, watched or not.
+      const file = await this.readGroup(this.group);
+      if (!file) { this.groups = this.groups.filter((g) => g.id !== id); this.group = null; this.room = null; return; }
+      if (file.seq != null && file.seq === this.roomAt.seq) {
+        const turns = await G.turns(this.group);
+        if (this.room === id) { this.roomTurns = turns; this.roomAt.turns = turns; }
+        return;
+      }
+    }
     const had = this.roomItems[this.roomItems.length - 1]?.id;
     const read = await G.messages(this.group, 400, true), turns = await G.turns(this.group);
     if (this.room !== id) return; // another room is shown by now
@@ -2039,6 +2302,7 @@ export default class Bots extends View {
     look(this.roomAt);
     const items = first || this.roomAt.following ? read : keepOlder(this.roomItems, read, (m) => ({ id: `gap-${m.id}`, line: true, author: {}, text: GAP }), this.roomAt.shown);
     this.roomItems = items; this.roomTurns = turns;
+    this.roomAt.seq = read.at(-1)?.seq ?? 0; this.roomAt.readAt = Date.now();
     this.roomAt.loadedKey = `room:${id}`; this.roomError = null;
     Object.assign(this.roomAt, { items, turns });
     if (first || items[items.length - 1]?.id !== had) {
@@ -2057,7 +2321,11 @@ export default class Bots extends View {
     if (to.error) { this.note = to.error; cx.notify(); return; }
     this.roomMsg.set_value(""); this.note = null; this.toEnd(this.roomAt);
     cx.spawn(async (cx) => {
-      try { await G.post(g, text, this.bots); } catch (e) {
+      try {
+        // To who is in it now, whatever this window had read.
+        if (!(await this.readGroup(g))) throw new Error("This group was removed.");
+        await G.post(g, text, this.bots);
+      } catch (e) {
         if (this.room === g.id) this.roomMsg.set_value(text); else this.roomDrafts[g.id] = text;
         this.failed("Couldn't post: ", e, cx);
       }
@@ -2188,10 +2456,25 @@ export default class Bots extends View {
     this.act(cx, () => S.setItemStatus(b, stale, "canceled", `No activity for ${S.staleDays(b)} days.`), `stale-${b.slug}`);
   }
 
+  // What is drawn from the text of a box. Typing redraws the view only when that changes (the box
+  // itself repaints as it is typed in).
+  typedSays(part) {
+    const some = (input) => Boolean(input.value().trim());
+    if (part === "editor") return this.dirty;
+    if (part === "roomMsg") return this.room && this.group ? JSON.stringify(composerSays(this)) : "";
+    if (part === "settings") return this.bot ? JSON.stringify(settingsSays(this, this.bot)) : "";
+    return some(this[part]);
+  }
+  typing(input, part) {
+    (this.typedParts ??= new Set()).add(part);
+    input.on("change", (_e, cx) => { if (this.typedDrawn?.[part] !== this.typedSays(part)) cx.notify(); });
+  }
+
   render() {
     const t = theme();
     if (this.role === "sidebar") return renderSidebar(this, t);
     if (DIALOGS.includes(this.role)) return renderDialog(this, t);
+    this.typedDrawn = Object.fromEntries([...(this.typedParts ?? [])].map((part) => [part, this.typedSays(part)]));
     const list = shared("bots.sidebar") !== shared("layout");
     // Shown before its pick has been taken, the view draws nothing of the bot it showed last.
     const pick = shared("bots.pick");

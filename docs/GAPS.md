@@ -45,9 +45,13 @@ memory upkeep time, closing quiet chats, rechecking a bare wait, and the guard o
 
 ## A reply while it is written
 
-`mods/bots/stream.js` collects it (Claude Code only; other agents' replies arrive whole). No view draws
-it yet: the view needs to call `poll` and draw `partial`, as the file's first lines say. A reply that
-repeats words already said in the same turn gets no preview, and neither does one whose hook runs late.
+A chat, and a group room, show it as it grows (`mods/bots/stream.js`; Claude Code only, other agents'
+replies arrive whole). It grows by finished lines, looked for every 200 ms. A reply that repeats words
+already said in the same turn gets no preview, and neither does one whose hook runs late. A preview
+stands where the message it answers is, above anything sent after it. In a room it is the newest
+message of each asking, and stays until the room posts it. A reply cut off before Claude saved it goes
+when a later one is answered, after five idle seconds, or in a room once its turn is settled; in a room
+it can stay above the next reply until then.
 
 ## Different on purpose
 
@@ -59,8 +63,8 @@ repeats words already said in the same turn gets no preview, and neither does on
   items; past that the oldest ones above the reader, or the ones between them and the newest read,
   give way, and a line says where.
 - A reader up is drawn about 240 rows around their place, so a draw stays quick; **Show newer** and
-  **Latest ↓** reach the rest. One very long turn shows only its first 240 steps and notes on the way;
-  its answer is always shown.
+  **Latest ↓** reach the rest. One very long turn shows 240 of its steps and notes on the way at a
+  time, the next or the earlier ones by a press; its answer is always shown.
 - **Look around is switched off** (since 0.2.0), until its read-only guard has had another security check.
 - **Memory upkeep is off until turned on** (Orca: on). Each run uses the owner's plan.
 - **The hover card opens from a bot's picture**, not its whole row, and an item row shows a plain

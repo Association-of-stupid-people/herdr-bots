@@ -20,12 +20,19 @@
 // or removed, or by a sweep once the chat has been quiet ten minutes. No process is left behind to do it.
 //
 // For the view:
-//   const v = await poll(b, chat, items, { busy })  on a timer under five seconds while a chat is shown.
-//       items: what S.transcript gave last; busy: the chat is working. v: another number when partial()
-//       may answer differently; each reader keeps the last it saw and draws again when it differs.
-//       Nothing is given up on until polls have found the chat not working for five seconds.
-//   partial(b, chat, items)  [{ id, text, done }], oldest first: what to draw after `items`. Give it the
+//   const v = await poll(b, chat, items, { busy, room })  on a timer under five seconds while a chat is
+//       shown. items: what S.transcript gave last; busy: the chat is working. v: another number when
+//       partial() may answer differently; each reader keeps the last it saw and draws again when it
+//       differs. Nothing is given up on until polls have found the chat not working for five seconds
+//       (a finished message: thirty).
+//   partial(b, chat, items, room)  [{ id, text, done, at, asked, before }], oldest first. Give it the
 //       very items being drawn, in the same frame: then a reply is never on screen twice.
+// A reply belongs to one asking (the prompt it answers). It is drawn where that asking is: before the
+// item `before`, else after `items` (and, when `asked` is false, its question may still be on its way
+// into them). It lasts until the copy that was saved is drawn, or a later asking has been answered.
+// In a room, `items` are what this bot has posted there ({ text, at }, `line` on a status line of its) and `room` is { since }: when
+// the oldest of its turns still open began, or null. busy must then count an open turn too: the room
+// posts some seconds after the reply is done, and it must not go in between.
 // Removing is done already: store.js calls clear() for New chat, Close and Remove.
 
 import { home, readTextFile, writeTextFile } from "herdr";
@@ -33,8 +40,11 @@ import { exec, find, IS_WINDOWS } from "./win.js";
 import { quiet } from "./bot.js";
 
 const SINCE = [2, 1, 152]; // the first Claude Code with MessageDisplay; an older one warns about it at every start
-const GONE_AFTER = 5000; // idle this long and still not in the conversation: it was never saved
+const GONE_AFTER = 5000; // idle this long and still not in the conversation: a message cut short was never saved
+const DONE_GONE_AFTER = 30000; // a finished one is saved: the read or the post that brings it may just be slow
 const AWAY = 5000; // no look for this long: the chat was not being shown
+const SAVED = 40; // a message being written is saved at the end: only the last this many are weighed
+const SLACK = 5000; // how far apart may be when a batch was read and when a post or a turn was noted
 const TRIES = 20; // numbers a batch tries past the free one, taken by hooks running at the same time
 const MOST = 2000; // batches of one turn that are kept
 
@@ -283,7 +293,7 @@ function take(state, prompt, line, now) {
   state.left = true;
   if (state.gone.has(d.message_id)) return;
   let m = state.messages.get(d.message_id);
-  if (!m) state.messages.set(d.message_id, (m = { id: d.message_id, prompt, session: String(d.transcript_path), parts: [], done: false, grew: now }));
+  if (!m) state.messages.set(d.message_id, (m = { id: d.message_id, prompt, session: String(d.transcript_path), parts: [], done: false, first: now, grew: now }));
   if (m.parts[d.index] === undefined) { m.parts[d.index] = d.delta; m.grew = now; }
   if (d.final) m.done = true;
   keep(state.messages, 50);
@@ -335,22 +345,82 @@ async function lookUp(state) {
 function held(state, m, words, items) {
   if (words === "Noresponserequested.") return true;
   const older = state.prompts.get(m.prompt)?.older;
-  return items.filter((i) => (i.kind === "text" || i.kind === "limit") && !older?.has(i.id.replace(/-\d+$/, "")))
-    .map((i) => squash(i.text)).join("").includes(words); // one message may be saved as several blocks
+  // (Asked from every draw of a chat, so it reads no more of a long one than it has to.)
+  const tail = [];
+  for (let n = items.length - 1; n >= 0 && tail.length < SAVED; n--) {
+    const i = items[n];
+    if ((i.kind === "text" || i.kind === "limit") && !older?.has(i.id.replace(/-\d+$/, ""))) tail.push(squash(i.text));
+  }
+  return tail.reverse().join("").includes(words); // one message may be saved as several blocks
 }
 
-/** What is written and not in `items`: [{ id, text, done }]. */
-export function partial(b, chat, items = []) {
-  const state = chats.get(keyOf(b, chat)), shown = [];
-  for (const m of (!state?.late && state?.messages.values()) || []) { // nothing until a late look has sorted them
-    const text = textOf(m), words = squash(text);
-    if (words && !held(state, m, words, items)) shown.push({ id: m.id, text, done: m.done });
+// ---- one asking, one place ----
+
+// The items that begin a turn. A message that reached a turn already running (`queued`) begins none.
+const ASKS = new Set(["user", "sched", "mail", "worker"]);
+const says = (i) => i.kind === "text" || i.kind === "limit";
+// Where m's asking is in a chat: `asked` whether its question has been read, `next` the first asking
+// after it (-1: none). A question not among the items is older than what was asked after the reply began
+// to show.
+function placeOf(m, items) {
+  let mine = items.length - 1;
+  while (mine >= 0 && items[mine].prompt !== m.prompt) mine--;
+  let next = -1;
+  for (let n = mine + 1; next < 0 && n < items.length; n++) {
+    const i = items[n];
+    if (ASKS.has(i.kind) && !i.queued && i.prompt !== m.prompt && (mine >= 0 || i.at > m.first)) next = n;
   }
-  return shown;
+  return { asked: mine >= 0, next };
+}
+// Every message with something to show, and `over`: "held" when `items` show it, "gone" when a later
+// asking has taken its place, else "". A message cut short may have been saved, or not; it is given up
+// only once what would show the saved copy has been read: a later asking in a chat, the end of its own
+// turn in a room.
+function weigh(state, items, room) {
+  const all = [];
+  for (const m of state.messages.values()) {
+    const text = textOf(m), words = squash(text);
+    if (words) all.push({ m, text, words, over: "", asked: false, before: null });
+  }
+  // Said in a room: by when it was posted as well as by its words (bots repeat themselves). A long
+  // reply is posted cut to its end.
+  const posted = room ? items.filter((p) => !p.line).map((p) => ({ at: p.at, words: squash(p.text) })) : [];
+  const isPost = (x) => posted.some((p) => p.at >= x.m.first - SLACK && p.words && (x.m.done ? p.words.includes(x.words) || x.words.endsWith(p.words) : p.words === x.words));
+  let upTo = -1; // in a room, what was said before a posted reply is over with it
+  if (room) all.forEach((x, n) => { if (isPost(x)) upTo = n; });
+  all.forEach((x, n) => {
+    const { m } = x, later = all.slice(n + 1).some((y) => y.m.prompt !== m.prompt); // a later one is being written
+    if (room) {
+      // Its turn is over when no open one can be its own, and then: the bot is writing again, or at work
+      // again after the room said something in place of a reply ("Stopped"). Until the post, it stays.
+      if (room.since == null || m.grew < room.since - SLACK) m.ended ||= Date.now(); else m.ended = 0;
+      // (A moment is given: the post is written just after its turn comes off the list.)
+      const after = later || (room.since != null && items.some((p) => p.line && p.at >= m.grew));
+      const over = m.ended > 0 && Date.now() - m.ended >= SLACK && after;
+      // Before a posted one there is nothing more to come: posts are made in the order asked.
+      x.over = n < upTo ? "gone" : n === upTo ? "held" : !m.done && over ? "gone" : "";
+      return;
+    }
+    const { asked, next } = placeOf(m, items);
+    x.asked = asked;
+    x.before = next < 0 ? null : items[next].id;
+    x.over = held(state, m, x.words, items) ? "held" : next >= 0 && ((later && !m.done) || items.slice(next + 1).some(says)) ? "gone" : "";
+  });
+  return all;
+}
+
+/** What is written and not in `items`, oldest first: [{ id, text, done, at, asked, before }]. */
+export function partial(b, chat, items = [], room = null) {
+  const state = chats.get(keyOf(b, chat));
+  if (!state || state.late || !state.messages.size) return []; // nothing until a late look has sorted them
+  const open = weigh(state, items, room).filter((x) => !x.over);
+  // In a room only the newest of each asking: what a bot says on the way is not what gets posted.
+  const shown = room ? open.filter((x, n) => !open.slice(n + 1).some((y) => y.m.prompt === x.m.prompt)) : open;
+  return shown.map((x) => ({ id: x.m.id, text: x.text, done: x.m.done, at: x.m.first, asked: x.asked, before: x.before }));
 }
 
 /** Reads what has been written since. A number, another one once partial() may answer differently. */
-export async function poll(b, chat, items = [], { busy = false } = {}) {
+export async function poll(b, chat, items = [], { busy = false, room = null } = {}) {
   const key = keyOf(b, chat), { dir } = filesOf(b, chat), now = Date.now();
   const state = chats.get(key) ?? fresh();
   chats.set(key, state);
@@ -373,9 +443,12 @@ export async function poll(b, chat, items = [], { busy = false } = {}) {
   if (busy) state.idle = 0; else state.idle ||= now;
   const rested = state.idle > 0 && now - state.idle >= GONE_AFTER;
   // Let go of what is over: saved for good, or idle so long that it never will be.
+  const over = new Map(weigh(state, items, room).map((x) => [x.m.id, x.over]));
   for (const m of [...state.messages.values()]) {
-    const words = squash(textOf(m));
-    if ((words && (m.done || rested) && held(state, m, words, items)) || (rested && now - m.grew >= GONE_AFTER)) drop(state, m.id);
+    const how = over.get(m.id);
+    const limit = m.done ? DONE_GONE_AFTER : GONE_AFTER;
+    const never = rested && now - state.idle >= limit && now - m.grew >= limit;
+    if (how === "gone" || (how === "held" && (m.done || rested)) || never) drop(state, m.id);
   }
   // A turn cut short has no Stop: once there is nothing left to show from its files, they are emptied.
   if (rested && state.left && !state.messages.size) {
