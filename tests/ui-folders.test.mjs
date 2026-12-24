@@ -95,7 +95,7 @@ test("a bot is moved in and out by menu and by drag", async () => {
   const at = v.rows().findIndex((r) => r.key === "bot2");
   const y = v.rows().slice(0, at).reduce((n, r) => n + v.rowHeight(r), 0);
   v.dragDown("bot2", { position: { y: y + 23 } });
-  v.dragMove({ position: { y: 30 } }, cx); // the middle of the folder, on top
+  v.dragMove({ position: { y: 30 }, pressed_button: "left" }, cx); // the middle of the folder, on top
   assert.equal(v.drag.drop.into, f.id);
   v.dragUp(cx);
   await idle();

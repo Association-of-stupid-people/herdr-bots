@@ -259,7 +259,7 @@ function cases(v, t) {
     ["message name", 12, "semibold", K.message("v-mn", t, { name: LONGVI })],
     ["message meta", 11, "normal", K.message("v-mm", t, { name: " ", meta: VI })],
     ["message own", 13, "normal", K.message("v-mo", t, { own: true, children: [div().min_w(0).child("Ồ Ẵ Ự Ễ gỹ ngưỡng")] }), 56],
-    ["dialog title", 15, "semibold", frame({ id: "t", title: LONGVI }), 60],
+    ["dialog title", 15, "semibold", frame({ id: "t", title: "Ồ Ẵ Ự Ễ gỹ ngưỡng" }), 60],
     ["dialog detail", 12, "normal", frame({ id: "d", detail: VI }), 90],
     ["dialog hint", 12, "normal", frame({ id: "h", hint: VI, lead: div() }), 110],
     ["empty title", 15, "semibold", K.emptyState(t, { title: VI }), 84, "first"],

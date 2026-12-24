@@ -71,7 +71,7 @@ test("signed out of Claude Code matters only when something needs it", async () 
 
 test("back over the list with no button held ends the drag", async () => {
   const { v, cx } = await shown("sidebar");
-  const press = () => { const key = v.entries()[0].key; v.dragDown(key, { position: { y: 0 } }); v.dragMove({ position: { y: 100 } }, cx); };
+  const press = () => { const key = v.entries()[0].key; v.dragDown(key, { position: { y: 0 } }); v.dragMove({ position: { y: 100 }, pressed_button: "left" }, cx); };
   press();
   v.dragHover(false, cx); v.dragHover(true, cx);
   v.dragMove({ position: { y: 120 } }, cx);

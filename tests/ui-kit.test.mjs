@@ -17,6 +17,8 @@ const DARK = { accent: "#96b2d7", accent_foreground: "#17191d", ansi1: "#dc8c95"
 const t = LIGHT;
 const calls = (el, name) => el.$calls.filter(([n]) => n === name).map(([, a]) => a);
 const called = (el, name) => calls(el, name).length > 0;
+// A control wears its ring when its focus style declares something: the style itself is always there.
+const marked = (el) => (el.$styles.focus?.$calls.length ?? 0) > 0;
 
 // ---- tokens ----
 
@@ -251,12 +253,12 @@ test("one formatter writes every kind of time", () => {
   assert.deepEqual([NOW, NOW - 86400000, at(9, 29, 8, 0)].map((ms) => T.past(ms, NOW)), ["5:46 PM", "yesterday 5:46 PM", "Oct 29"]);
   assert.deepEqual([at(10, 24, 18, 0), at(10, 26, 9, 0), at(11, 1, 9, 0)].map((ms) => T.upcoming(ms, NOW)),
     ["6:00 PM", "Thu 9:00 AM", "Dec 1, 9:00 AM"]);
+  // Just under six days away is a weekday; six days or more is a date.
+  assert.deepEqual([T.upcoming(NOW + 6 * 86400000 - 60000, NOW), T.upcoming(NOW + 6 * 86400000, NOW)].map((s) => s.split(" ")[0]), ["Mon", "Nov"]);
 });
 
 test("the names the views already use still write the same", async () => {
   assert.deepEqual([U.ago, U.span, U.clock, U.dayTime, U.hhmm, U.two], [T.ago, T.span, T.clock, T.dayTime, T.time, T.two]);
-  const { whenLabel } = await mod("bots/dialogs.js");
-  for (let h = -30; h <= 24 * 20; h += 7) assert.equal(T.upcoming(NOW + h * 3600000, NOW), whenLabel(NOW + h * 3600000, NOW), `${h} h`);
 });
 
 // ---- what review 2c asked for ----
@@ -339,15 +341,15 @@ test("F6: a menu opens upward when told to, or when pressed near the window's fo
 
 test("F7: the ring is for the keyboard: a pressed control goes without until Tab lands on it", () => {
   const cx = createContext(), draw = () => byId(K.button("ring-a", "A", t, () => {}), "ring-a");
-  assert.ok(called(draw(), "focus"));
+  assert.ok(marked(draw()));
   fire(draw(), "on_mouse_down:left", {}, cx);
-  assert.ok(cx.notified > 0 && !called(draw(), "focus"));
+  assert.ok(cx.notified > 0 && !marked(draw()));
   // Tab itself is left to whoever moves the focus: the control only listens for it arriving.
   assert.ok(!called(draw(), "key_context"));
   fire(draw(), "on_key_up", { key: "a", modifiers: {} }, cx);
-  assert.ok(!called(draw(), "focus"));
+  assert.ok(!marked(draw()));
   fire(draw(), "on_key_up", { key: "tab", modifiers: {} }, cx);
-  assert.ok(called(draw(), "focus"));
+  assert.ok(marked(draw()));
 });
 
 test("F7: a filled button's ring stands outside it, 3:1 or more against what is around", () => {
@@ -564,9 +566,9 @@ test("a press into a field gives the keyboard its ring back on the control press
   const cx = createContext(), draw = () => byId(K.button("ring-b", "B", t, () => {}), "ring-b");
   for (const box of [K.textField("f", { value: () => "" }, t), K.composer("c", {}, t)]) {
     fire(draw(), "on_mouse_down:left", {}, cx);
-    assert.ok(!called(draw(), "focus"));
+    assert.ok(!marked(draw()));
     fire(walk(box).find((e) => e.$on["on_mouse_down:left"]), "on_mouse_down:left", {}, cx);
-    assert.ok(called(draw(), "focus"));
+    assert.ok(marked(draw()));
   }
 });
 
@@ -641,7 +643,6 @@ const key = (el, cx, name = "enter") => {
 };
 // The pointer went down on it and left: it has the keyboard and, by the kit's rule, no ring.
 const leave = (el, cx) => fire(el, "on_mouse_down:left", {}, cx);
-const marked = (el) => called(el, "focus");
 
 const runners = {
   button: (run) => () => byId(K.button("k", "Delete", t, run, { kind: "danger" }), "k"),
@@ -1097,7 +1098,7 @@ for (const id of ["d-close", "tool", "search", "lead", "act"]) {
     let ran = 0;
     const b = (name) => K.button(name, name, t, () => ran++);
     const frame = K.dialogFrame("d", t, { state, title: "T", tools: [b("tool")], top: b("search"), body: [div()], lead: b("lead"), actions: [b("act")], onClose: () => ran++ });
-    const size = (heights) => { for (const [part, h] of Object.entries(heights)) fire(byId(frame, part), "on_size_change", { width: 400, height: h }, cx); };
+    const size = (heights) => { for (const [part, h] of Object.entries(heights)) fire(walk(frame).find((e) => String(calls(e, "id")[0]?.[0]).split("~")[0] === part), "on_size_change", { width: 400, height: h }, cx); };
     const el = byId(frame, id);
     win.height = 600;
     tabTo(frame, el, cx);
@@ -1215,4 +1216,306 @@ test("marked: a menu is never taller than the window, and is drawn again when th
   assert.deepEqual(menu.scroll.scrolled, [25], "the lit item stays on screen in the shorter list");
   win.height = 600;
   assert.deepEqual(calls(K.menuList("m", many, t, { menu }), "max_h"), [[K.MENU_MAX]]);
+});
+
+// gpui reports a size for an element id it hasn't measured, and after that only when the size changes.
+// A view that takes a new handle (a chat's own scroll, a dialog opened again) keeps its ids, unless the
+// kit changes them with the handle.
+test("marked: a new scroll handle or dialog state under the same ids doesn't kill its keys", () => {
+  const measured = new Map();
+  const report = (tree, heights) => {
+    for (const el of walk(tree)) {
+      const id = calls(el, "id")[0]?.[0];
+      if (!el.$on.on_size_change) continue;
+      const h = heights(String(id).split("~")[0]);
+      if (measured.get(id) === h) continue;
+      measured.set(id, h);
+      fire(el, "on_size_change", { width: 600, height: h }, createContext());
+    }
+  };
+  const heights = (id) => ({ d: 300, "d-head": 40, "d-foot": 40, "list-at-0": 30, "list-at-1": 32 }[id] ?? 32);
+  win.height = 600;
+  let ran = 0;
+  for (const round of [1, 2]) {
+    const cx = createContext(), scroll = K.dialogState(createContext()).scroll;
+    Object.assign(scroll, { view: 200, content: 200 });
+    const el = K.button("k", "Delete", t, () => ran++);
+    const box = v_flex().children(K.inView("list", scroll, [div(), el]));
+    report(box, heights);
+    tabTo(box, el, cx);
+    key(el, cx);
+    assert.equal(ran, round, `list, handle ${round}`);
+  }
+  ran = 0;
+  for (const round of [1, 2]) {
+    const cx = createContext(), state = K.dialogState(createContext());
+    Object.assign(state.scroll, { view: 200, content: 200 });
+    const body = K.button("in", "Delete", t, () => ran++), foot = K.button("ok", "Save", t, () => ran++);
+    const frame = K.dialogFrame("d", t, { state, title: "T", body: [body], actions: [foot] });
+    report(frame, heights);
+    for (const el of [body, foot]) {
+      tabTo(frame, el, cx);
+      key(el, cx);
+    }
+    assert.equal(ran, 2 * round, `dialog, state ${round}`);
+  }
+});
+
+// ---- what the dialogs, the sidebar and Home need ----
+
+test("a long dialog title wraps: nothing of a question is cut off", () => {
+  const long = "What is “Ship the release notes to every customer on the list” waiting on?";
+  const el = K.dialogFrame("d", t, { state: K.dialogState(createContext()), title: long });
+  const holder = walk(el).find((e) => e.$kids.includes(long));
+  assert.ok(!called(holder, "text_ellipsis") && !called(holder, "whitespace_nowrap"));
+});
+
+test("a dialog can act on Tab before the focus moves on", () => {
+  const cx = createContext(), seen = [];
+  const el = K.dialogFrame("d", t, { state: K.dialogState(createContext()), title: "T", onTab: () => seen.push("tab") });
+  const before = win.next + win.prev;
+  fire(el, "on_action:bots-kit::tab", {}, cx);
+  assert.deepEqual(seen, ["tab"]);
+  assert.ok(win.next + win.prev > before, "and the focus still moves");
+});
+
+test("a chosen button says so, to the eye and to a screen reader", () => {
+  const on = byId(K.button("k", "Tie", t, () => {}, { selected: true, say: "Outfit Tie, on" }), "k");
+  assert.deepEqual([calls(on, "selected"), calls(on, "accessibility_label")], [[[true]], [["Outfit Tie, on"]]]);
+  assert.ok(walk(on).some((e) => calls(e, "bg").some(([c]) => c === t.selected)));
+  assert.ok(!called(byId(K.button("k", "Tie", t, () => {}), "k"), "selected"));
+});
+
+test("a colour swatch is a control with a name, a ring and the keyboard", () => {
+  const cx = createContext();
+  let picked = 0;
+  const draw = (on) => byId(K.swatch("s", "#b3dbf4", "Sky", t, on, () => picked++), "s");
+  assert.equal(draw(true).$tag, "button");
+  assert.deepEqual(calls(draw(true), "accessibility_label"), [["Sky, chosen"]]);
+  assert.deepEqual(calls(draw(false), "accessibility_label"), [["Sky"]]);
+  assert.ok(called(draw(false), "tooltip") && called(draw(false), "focus"));
+  key(draw(false), cx);
+  assert.equal(picked, 1);
+});
+
+test("a menu inside a popup draws no card of its own", () => {
+  const menu = K.menuState(createContext());
+  const el = K.menuList("m", ITEMS, t, { menu, frameless: true });
+  assert.ok(!called(el, "border_1") && !called(el, "rounded"));
+  assert.ok(called(K.menuList("m", ITEMS, t, { menu }), "border_1"));
+});
+
+// A list whose rows come and go (the sidebar) names them: a row keeps its element, its focus and its height.
+test("marked: rows put above a named row don't let a key run on it where it can't be seen", () => {
+  const measured = new Map();
+  const report = (tree) => {
+    for (const el of walk(tree)) {
+      const id = String(calls(el, "id")[0]?.[0]);
+      if (!el.$on.on_size_change || measured.has(id)) continue;
+      measured.set(id, 40);
+      fire(el, "on_size_change", { width: 600, height: 40 }, createContext());
+    }
+  };
+  win.height = 600;
+  const cx = createContext(), scroll = K.dialogState(createContext()).scroll;
+  let ran = 0;
+  const control = K.button("mine", "Delete", t, () => ran++);
+  const draw = (names) => v_flex().children(K.inView("people", scroll, names.map((n) => (n === "b" ? control : div())), { gap: 0, keys: names }));
+  Object.assign(scroll, { view: 100, content: 100 });
+  let box = draw(["a", "b"]);
+  const id = (b) => calls(walk(b).find((e) => e.$kids.includes(control)), "id")[0][0];
+  report(box);
+  const before = id(box);
+  tabTo(box, control, cx);
+  key(control, cx);
+  assert.equal(ran, 1);
+  box = draw(["x", "y", "a", "b"]);
+  assert.equal(id(box), before, "the row is the same element, so it keeps the keyboard");
+  report(box);
+  Object.assign(scroll, { content: 160 });
+  key(control, cx);
+  assert.equal(ran, 1, "below the view now: brought into sight, not run");
+  assert.equal(scroll.scrolled.at(-1), 3);
+});
+
+test("an icon button can draw a face, a row can be told of a press, and keep a mark at its end", () => {
+  const face = div().child("face");
+  const icon = K.iconButton("f", "x", "Scout", t, () => {}, { face });
+  assert.ok(walk(icon).includes(face) && !walk(icon).some((e) => e.$tag === "svg"));
+  const downs = [];
+  const mark = div(), row = K.listRow("r", t, { title: "Scout", onPress: () => {}, onDown: (e) => downs.push(e), trailing: mark, passive: true });
+  fire(row, "on_mouse_down:left", { position: { x: 1, y: 2 } }, createContext());
+  assert.equal(downs.length, 1);
+  assert.ok(!mark.$on.on_click, "the mark is part of the row's press");
+  assert.ok(byId(K.listRow("r", t, { title: "Scout", onPress: () => {}, trailing: div() }), "r-trailing").$on.on_click);
+});
+
+// Every list and screen redraws these: what is the same from row to row is made once, and a row asks for no
+// element or style it doesn't need.
+test("the styles of a control's states are made once per theme, not per control", () => {
+  const style = (el, state) => calls(el, state)[0][0];
+  for (const state of ["hover", "active", "focus"]) {
+    assert.equal(style(K.iconButton("a", "x", "A", t, () => {}), state), style(K.iconButton("b", "x", "B", t, () => {}), state), `button ${state}`);
+    const row = (id) => K.listRow(id, t, { title: id, onPress: () => {} });
+    assert.equal(style(row("c"), state), style(row("d"), state), `row ${state}`);
+  }
+  const chosen = K.segmented("s", [["a", "A"], ["b", "B"]], "a", t, () => {});
+  const hover = (el, id) => calls(byId(el, id), "hover")[0][0];
+  assert.notEqual(hover(chosen, "s-0"), hover(chosen, "s-1"), "the chosen one keeps its own hover");
+});
+
+test("a row that opens at once draws no pressed wash, and a part of the press needs no wrapper", () => {
+  const row = K.listRow("lean", t, { title: "T", onPress: () => {}, press: false });
+  assert.ok(!called(row, "active") && called(row, "hover") && called(row, "focus"));
+  assert.ok(!called(K.iconButton("i", "x", "I", t, () => {}, { press: false }), "active"));
+  const mark = div(), kept = K.listRow("r", t, { title: "T", onPress: () => {}, trailing: mark, passive: true });
+  assert.ok(kept.$kids.includes(mark) && !byId(kept, "r-trailing"));
+  const inset = K.listRow("r", t, { title: "T", onPress: () => {}, inset: [5, 0], indent: 14 });
+  assert.deepEqual([calls(inset, "pl")[0][0], calls(inset, "pr")[0][0]], [19, 0]);
+});
+
+test("rows of a known height aren't measured, and their keys still run only when in sight", () => {
+  win.height = 600;
+  const cx = createContext(), scroll = K.dialogState(createContext()).scroll;
+  let ran = 0;
+  const control = K.button("mine", "Delete", t, () => ran++);
+  Object.assign(scroll, { view: 60, content: 89 });
+  const box = v_flex().children(K.inView("known", scroll, [div(), control], { gap: (i) => (i ? 9 : 0), tall: (i) => (i ? 49 : 40) }));
+  assert.ok(box.$kids.every((w) => !w.$on.on_size_change));
+  assert.deepEqual(box.$kids.map((w) => calls(w, "pt")[0][0]), [0, 9]);
+  tabTo(box, control, cx);
+  key(control, cx);
+  assert.equal(ran, 0, "below the view: scrolled to first");
+  assert.equal(scroll.scrolled.at(-1), 1);
+  Object.assign(scroll, { view: 89 });
+  tabTo(box, control, cx);
+  key(control, cx);
+  assert.equal(ran, 1);
+});
+
+test("a row's own keys run like its press: only while it is marked", () => {
+  const cx = createContext();
+  let opened = 0;
+  const row = K.listRow("tree", t, { title: "Scout", onPress: () => {}, keys: { right: () => opened++ } });
+  key(row, cx, "right");
+  assert.equal(opened, 1);
+  fire(row, "on_mouse_down:left", {}, cx);
+  key(row, cx, "right");
+  assert.equal(opened, 1, "pressed with the pointer: no ring, so the key only draws it");
+  key(row, cx, "right");
+  assert.equal(opened, 2);
+  key(row, cx, "left");
+  assert.equal(opened, 2);
+});
+
+test("a button can show a mark before its words and one after them", () => {
+  const lead = div(), trail = div();
+  const el = byId(K.button("s", "Needs you", t, () => {}, { lead, trail }), "s");
+  const words = walk(el).find((e) => e.$kids.includes(lead));
+  assert.ok(words && words.$kids.includes(trail));
+  assert.ok(words.$kids.indexOf(lead) < words.$kids.indexOf(trail));
+  assert.deepEqual(calls(el, "accessibility_label"), [["Needs you"]]);
+});
+
+// ---- a control's menu, drawn by the view ----
+
+const hung = () => {
+  const cx = createContext(), spare = cx.focus_handle(), h = K.hangState(cx, spare), did = [];
+  const draw = (rows = ["r"]) => { K.hangIn(h); return K.stack(rows.map((id) => K.listRow(id, t, { title: id, onPress: () => {}, onMenu: () => K.hangMenu([{ key: "a", label: "Alpha" }], (x) => did.push(x.key)) }))); };
+  const open = () => { fire(byId(draw(), "r"), "on_key_down", { key: "menu", modifiers: {} }, cx); cx.tick(30); return byId(draw(), "bots-menu"); };
+  return { cx, spare, h, draw, open, did };
+};
+
+test("a row's menu hangs from it, takes the keyboard, and gives it back", () => {
+  const { cx, h, draw, open } = hung();
+  const list = open();
+  assert.equal(byId(draw(), "r-menu").$tag, "popup");
+  assert.ok(h.menu.focus.is_focused(), "the list has the keyboard");
+  fire(list, "on_key_down", { key: "escape" }, cx);
+  assert.equal(byId(draw(), "bots-menu"), undefined);
+  assert.ok(h.back.is_focused());
+  assert.ok(byId(draw(), "r").$calls.some(([n, a]) => n === "track_focus" && a[0] === h.back), "the row is what it goes to");
+});
+
+test("a control that went away with its menu's pick hands the keyboard to the view", () => {
+  const { cx, spare, h, draw, open, did } = hung();
+  const list = open();
+  fire(walk(list).find((e) => e.$calls.some(([n]) => n === "on_click")), "on_click", { stop_propagation() {} }, cx);
+  assert.deepEqual(did, ["a"]);
+  draw([]); // the row is gone, and gpui has let go of the keyboard with it
+  h.back.focused = false;
+  cx.tick(200);
+  assert.ok(spare.is_focused());
+  spare.focused = false;
+  cx.tick(200);
+  assert.ok(!spare.is_focused(), "once");
+});
+
+test("a control that goes after the keyboard has moved on takes nothing with it", () => {
+  const { cx, spare, h, draw, open } = hung();
+  fire(open(), "on_key_down", { key: "escape" }, cx);
+  draw();
+  h.back.focused = false; // Tab went on
+  cx.tick(200);
+  draw([]);
+  cx.tick(200);
+  assert.ok(!spare.is_focused());
+});
+
+test("with no control to hang from, the caller opens its popup", () => {
+  const { draw } = hung();
+  draw();
+  assert.equal(K.hangMenu([{ key: "a", label: "A" }], () => {}), false);
+});
+
+test("a menu belongs to the view its control was drawn in, not to the one drawn last", () => {
+  const cx = createContext(), a = K.hangState(cx, cx.focus_handle()), b = K.hangState(cx, cx.focus_handle());
+  const open = () => K.hangMenu([{ key: "a", label: "Alpha" }], () => {});
+  K.hangIn(a);
+  const row = K.listRow("mine", t, { title: "Mine", onPress: () => {}, onMenu: open });
+  const more = K.button("more", "More", t, open);
+  const ways = { "right press": () => fire(row, "on_mouse_down:right", {}, cx),
+    "menu key": () => { fire(row, "on_key_up", { key: "tab", modifiers: {} }, cx); fire(row, "on_key_down", { key: "menu", modifiers: {} }, cx); },
+    click: () => fire(more, "on_click", { stop_propagation() {} }, cx) };
+  for (const [way, run] of Object.entries(ways)) {
+    a.open = b.open = false;
+    K.hangIn(b); // another view has drawn since
+    run();
+    assert.deepEqual([a.open, b.open], [true, false], way);
+  }
+});
+
+test("every control takes a click from every focus state: a press changes nothing in what it is made of", () => {
+  const shape = (el) => walk(el).map((e) => `${e.$tag}:${e.$calls.map(([n]) => n).filter((n) => n !== "border_color").join()}`);
+  const menu = K.menuState(createContext());
+  const all = {
+    button: ["p1", () => K.button("p1", "Go", t, () => {})],
+    filled: ["p2", () => K.button("p2", "Go", t, () => {}, { kind: "primary" })],
+    icon: ["p3", () => K.iconButton("p3", "x", "Close", t, () => {})],
+    swatch: ["p4", () => K.swatch("p4", "#f00", "Red", t, false, () => {})],
+    toggle: ["p5", () => K.toggle("p5", false, "On", t, () => {})],
+    checkbox: ["p6", () => K.checkbox("p6", false, "Pick", t, () => {})],
+    segmented: ["p7", () => K.segmented("p7", [["a", "A"], ["b", "B"]], "a", t, () => {})],
+    row: ["p8", () => K.listRow("p8", t, { title: "Row", onPress: () => {} })],
+    dropdown: ["p9", () => K.dropdown("p9", [["a", "A"]], "a", t, () => {}, { menu })],
+    "step row": ["p10", () => K.stepRow("p10", t, { text: "Ran", onPress: () => {} })],
+    header: ["p11", () => K.sectionHeader("p11", "Items", t, { open: true, onToggle: () => {} })],
+  };
+  for (const [name, [id, draw]] of Object.entries(all)) {
+    const cx = createContext(), before = draw();
+    fire(byId(before, id), "on_mouse_down:left", { position: { x: name.length, y: id.length * 7 } }, cx);
+    assert.deepEqual(shape(draw()), shape(before), name);
+  }
+});
+
+test("a press on a control in a row is the control's: the row's own press is not told", () => {
+  const cx = createContext();
+  let down = 0;
+  const inner = K.iconButton("in-row", "x", "Close", t, () => {});
+  const row = K.listRow("holds", t, { title: "Row", trailing: inner, onPress: () => {}, onDown: () => down++ });
+  bubble(row, byId(row, "in-row"), "on_mouse_down:left", { position: { x: 3, y: 4 } }, cx);
+  assert.equal(down, 0);
+  cx.tick(0);
+  bubble(row, row, "on_mouse_down:left", { position: { x: 3, y: 4 } }, cx);
+  assert.equal(down, 1, "and a later press on the row itself, at the same place, is the row's");
 });

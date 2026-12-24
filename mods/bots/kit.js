@@ -11,7 +11,7 @@
 // as if it were on; only the gallery (tests/gallery) passes it.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, Input, Textarea, Button, Popover, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Input, Textarea, Button, Popover, Popup, ScrollHandle } from "gpui-base";
 import { settings } from "herdr";
 import { ORANGE, CLEAR, ic, spinner } from "./ui.js";
 import { over, contrast, readable, deeper, mix } from "./color.js";
@@ -93,6 +93,9 @@ function bindKeys(cx) {
 
 /** A press into a field ends the pointer's hold on the control pressed before, so Tab back shows its ring. */
 const forget = (_e, cx) => { if (pressed != null) { pressed = null; cx.notify(); } };
+// The focus style of a control the pointer holds. Declared, not left out: gpui drops the click of an
+// element whose focus style comes or goes between the press and the release.
+const unringed = (s) => s;
 
 // ---- in sight ----
 // Asked when a key arrives, from what the last layout reported: nothing is remembered about whether a
@@ -115,7 +118,8 @@ function claim(region, i) {
 // writes, which are `zoom` window px each. Everything here is compared in the latter.
 const scripted = (px) => px / (settings().zoom || 1);
 const tallness = (size) => scripted(size.height);
-const windowSize = () => { const { width, height } = window.viewport_size(); return { width: scripted(width), height: scripted(height) }; };
+/** The window in the pixels a script writes. */
+export const windowSize = () => { const { width, height } = window.viewport_size(); return { width: scripted(width), height: scripted(height) }; };
 
 /** Whether `top`..`top + tall` of a scrolling area's `total` high content is on screen. */
 function within(scroll, top, tall, total) {
@@ -126,23 +130,30 @@ function within(scroll, top, tall, total) {
   return top >= from - 1 && top + tall <= from + view + 1;
 }
 
+// gpui reports a size for an element it hasn't measured yet, or one that changed. A region made anew
+// (another scroll handle, another dialog state) knows no sizes, so it puts its number into the ids of
+// what it measures: they are new elements, and report.
+let regions = 0;
+
 // A scrolling area's parts, by the handle it tracks: how high each is, and how many there are.
 const areas = new WeakMap();
 function areaOf(scroll) {
   let area = areas.get(scroll);
   if (area) return area;
   area = {
-    tall: [], count: 0,
-    sees(i) {
+    n: ++regions, tall: new Map(), keys: [],
+    sees(key) {
+      const i = area.keys.indexOf(key);
       let top = 0, total = 0;
-      for (let n = 0; n < area.count; n++) {
-        if (area.tall[n] === undefined) return false;
-        if (n < i) top += area.tall[n];
-        total += area.tall[n];
+      for (let n = 0; n < area.keys.length; n++) {
+        const tall = area.tall.get(area.keys[n]);
+        if (tall === undefined) return false;
+        if (n < i) top += tall;
+        total += tall;
       }
-      return i < area.count && within(scroll, top, area.tall[i], total);
+      return i >= 0 && within(scroll, top, area.tall.get(key), total);
     },
-    show(i, cx) { scroll.scroll_to_item(i); cx.notify(); },
+    show(key, cx) { const i = area.keys.indexOf(key); if (i >= 0) scroll.scroll_to_item(i); cx.notify(); },
   };
   areas.set(scroll, area);
   return area;
@@ -151,7 +162,7 @@ function areaOf(scroll) {
 /** A dialog's parts that don't scroll: on screen while head, top row and foot fit in it, and it in the window. */
 function fixedRegion() {
   const region = {
-    frame: undefined, tall: {}, drawn: [],
+    n: ++regions, frame: undefined, tall: {}, drawn: [],
     sees() {
       if (region.frame === undefined || region.frame > windowSize().height + 1) return false;
       if (region.drawn.some((name) => region.tall[name] === undefined)) return false;
@@ -163,9 +174,11 @@ function fixedRegion() {
 }
 
 /** `el` holds controls that are `i` of `region`: it notes which arrive in it. Tab also scrolls there. */
-const holds = (el, region, i, size) => el.on_size_change(size)
-  .on_mouse_down("left", () => claim(region, i))
-  .on_key_up((e, cx) => { if (e.key !== "tab") return; claim(region, i); region.show(i, cx); });
+const holds = (el, region, i, size) => {
+  if (size) el.on_size_change(size);
+  return el.on_mouse_down("left", () => claim(region, i))
+    .on_key_up((e, cx) => { if (e.key !== "tab") return; claim(region, i); region.show(i, cx); });
+};
 
 /**
  * Asked by a key that would run something: true when the control is marked and on screen. When it isn't
@@ -183,21 +196,103 @@ function marked(id, cx) {
 }
 
 /** A click handler. Enter and Space click too: one that came before the control was marked is dropped. */
-const tap = (id, run) => (e, cx) => {
-  if (veto === id) { veto = null; cx.stop_propagation?.(); return; }
-  run(e, cx);
+const tap = (id, run) => {
+  const view = hung;
+  return (e, cx) => {
+    if (veto === id) { veto = null; cx.stop_propagation?.(); return; }
+    acting(view, id, cx, () => run(e, cx));
+  };
 };
+
+// ---- a control's menu ----
+// The host's popup leaves the keyboard nowhere when it closes. A view draws its own instead: it hangs
+// from the control whose action asked for it, and the keyboard goes back to that control.
+
+// `hung`: the menu of the view being drawn or heard from. Every view of the window shares this module,
+// so a control keeps its own view's and puts it back when it acts. `actor`: the control that acts.
+let hung = null, actor = null;
+/**
+ * What a view keeps for the menu its controls open. Make it in init(). `spare`: a handle of the view's
+ * own, which takes the keyboard when the control it was to go back to is no longer drawn.
+ */
+export function hangState(cx, spare) {
+  const h = { menu: menuState(cx), back: cx.focus_handle(), open: false, owner: null, chain: null, drawn: false, seen: false, had: false, list: null,
+    later: (fn) => cx.timer.after(30, fn) };
+  // gpui lets go of the keyboard the moment its element goes, so whether it was there is noted beforehand.
+  cx.timer.every(200, () => {
+    if (h.seen) h.had = h.back.is_focused();
+    else if (h.had) { h.had = false; spare?.focus(); }
+  });
+  return h;
+}
+/** A view that opens a menu with no control acting (a command it hears) says so first. */
+export const menuIn = (h) => { hung = h ?? null; };
+/** The view moved the keyboard itself (a name field): nothing goes back to the control whose menu it was. */
+export function hangLet(h) { if (h) Object.assign(h, { had: false, open: false, owner: null, chain: null }); }
+/** First thing in the view's render(): the controls drawn after it are this view's. */
+export function hangIn(h) {
+  menuIn(h);
+  if (!h) return;
+  // A menu whose control went away is gone with it.
+  if (h.open && h.drawn && !h.seen) h.open = false;
+  h.seen = false;
+}
+function acting(view, id, cx, run) {
+  hung = view;
+  actor = id;
+  if (view) view.chain = null;
+  try { run(); } finally { actor = null; }
+  if (view?.fresh) { view.fresh = false; cx.notify(); }
+}
+const shutHung = (h, cx) => { h.open = false; h.had = true; h.back.focus(); cx.notify(); };
+/**
+ * Opens a menu on the control whose action is running (or `from`, an id): items as `menuList`.
+ * A pick may open the next menu in the same place. False when no control asked: the caller's popup then.
+ */
+export function hangMenu(items, pick, { width, from } = {}) {
+  const h = hung, owner = from ?? actor ?? h?.chain;
+  if (!h || !owner) return false;
+  h.chain = null;
+  if (h.toggled === owner) { h.toggled = null; return true; } // a second press on its control closes it
+  const rows = menuItems(items), keys = pressed !== (actor ?? owner), checked = rows.findIndex((x) => x.checked);
+  Object.assign(h, { owner, open: true, fresh: true, drawn: false, seen: false, had: false, list: { items: rows, pick, width } });
+  h.menu.at = checked >= 0 ? checked : keys ? rows.findIndex(pickable) : -1;
+  h.menu.keys = true;
+  h.menu.all = undefined;
+  h.later(() => h.menu.focus.focus()); // the list takes the keyboard once it is drawn
+  return true;
+}
+/** A control as it is returned: with the view's menu under it while it is the one that opened it. */
+function hang(id, el, t, wide = false) {
+  const h = hung;
+  if (!h || h.owner !== id) return el;
+  el.track_focus(h.back);
+  h.seen = h.drawn = true;
+  if (!h.open) return el;
+  const { items, pick, width } = h.list;
+  const list = menuList("bots-menu", items, t, { menu: h.menu, width, maxHeight: 2000, onClose: (cx) => shutHung(h, cx),
+    onPick: (x, cx) => {
+      shutHung(h, cx);
+      // The next menu of a pick hangs here. Only for what the pick sets off: not a command much later.
+      menuIn(h); h.chain = id; cx.timer.after(2000, () => { if (h.chain === id) h.chain = null; });
+      pick(x, cx);
+    } })
+    .on_mouse_down_out((_e, cx) => { h.toggled = id; h.open = false; cx.timer.after(400, () => { h.toggled = null; }); cx.notify(); });
+  return Popup.new(`${id}-menu`, el).anchor("top_left").flex_none().when(wide, (x) => x.w_full()).content(list);
+}
 
 const menuChord = (e) => e.key === "menu" || (e.key === "f10" && Boolean(e.modifiers?.shift));
 
 /** `own(e)`: what a key of the control's own would do, or nothing when the key isn't its own. */
 function ringed(el, id, focus, press, own) {
   el.on_mouse_down("left", (e, cx) => {
-    arrive(id, cx); veto = null; press?.(e);
+    arrive(id, cx); veto = null;
     // A press reaches the control and then whatever holds it (a row): the control under the pointer has it.
     const at = e?.position;
     if (at && taken && taken.id !== id && taken.x === at.x && taken.y === at.y) return;
     taken = at && { id, x: at.x, y: at.y };
+    if (at) cx.timer.after(0, () => { taken = null; }); // for this press only: what is here at the next one is its own
+    press?.(e);
     if (pressed !== id) { pressed = id; cx.notify(); }
   });
   // gpui hands a key to this before it turns Enter or Space into a click.
@@ -216,14 +311,15 @@ function ringed(el, id, focus, press, own) {
     arrive(id, cx);
     if (pressed === id) { pressed = null; cx.notify(); }
   });
-  return focus && pressed !== id ? el.focus(focus) : el;
+  return focus ? el.focus(pressed !== id ? focus : unringed) : el;
 }
 
 /** A disabled or busy control takes no press; a disabled one is also dimmed. */
 function react(el, look, { id, disabled, busy, show, press, own }) {
   if (disabled || busy) return el.disabled(true).cursor_default().when(Boolean(disabled), (x) => x.opacity(DIM));
   if (show) look[show]?.(el);
-  el.cursor_pointer().hover(look.hover).active(look.active);
+  el.cursor_pointer().hover(look.hover);
+  if (look.active) el.active(look.active);
   return ringed(el, id, look.focus, press, own);
 }
 
@@ -236,24 +332,59 @@ function react(el, look, { id, disabled, busy, show, press, own }) {
  * child carries its own), and the area adds none: with a `gap` or vertical padding of its own its height
  * doesn't add up, and no key runs in it. The area shrinks with the window (`flex_1().min_h(0)`).
  * `id` names the area: a wrapper that listens needs one, or gpui drops its control's focus on a redraw.
+ * A list whose rows come, go or move gives `keys`, one name per row: a row then keeps its element, and
+ * with it its focus and its measured height, wherever it lands. Without them rows are known by place.
+ * `gap` may be a function of the row's place. `tall(i)` gives the height of a row that is styled to it
+ * (its gap included), which then isn't measured; undefined: measured.
  */
-export function inView(id, scroll, children, { gap = SPACE.hair, pad = 0 } = {}) {
+export function inView(id, scroll, children, { gap = SPACE.hair, pad = 0, keys, tall } = {}) {
   const area = areaOf(scroll);
   const rows = children.flatMap((child) => many(child).map((row, n) => [row, n > 0]));
-  area.count = rows.length;
-  return rows.map(([row, joined], i) => holds(v_flex().id(`${id}-at-${i}`).w_full().min_w(0).flex_none()
-    .pt(i === 0 ? pad : joined ? SPACE.hair : gap).pb(i === rows.length - 1 ? pad : 0), area, i, (size) => { area.tall[i] = tallness(size); })
-    .child(row));
+  area.keys = rows.map((_row, i) => keys?.[i] ?? i);
+  return rows.map(([row, joined], i) => {
+    const key = area.keys[i], known = tall?.(i);
+    if (known !== undefined) area.tall.set(key, known);
+    // A column stretches what it holds: the wrapper needs no width of its own.
+    const wrapper = v_flex().id(`${id}-at-${key}~${area.n}`).flex_none()
+      .pt(i === 0 ? pad : joined ? SPACE.hair : typeof gap === "function" ? gap(i) : gap).pb(i === rows.length - 1 ? pad : 0);
+    return holds(wrapper, area, key, known === undefined ? (size) => { area.tall.set(key, tallness(size)); } : null).child(row);
+  });
 }
 
-/** The look of a quiet control or row: nothing at rest, a wash under the pointer, the accent ring with the keyboard. */
-function quiet(t, on) {
-  const p = palette(t);
+/**
+ * The rows of a scrolling part, one control row each, so that no key runs what is out of sight. `add`:
+ * a row, its height when it is styled to one (else it is measured) and the space over it.
+ */
+export function column() {
+  const names = [], rows = [], tall = [], gaps = [];
   return {
-    hover: (s) => s.bg(on ? p.onMarked : t.hover),
-    active: (s) => s.bg(p.press),
-    focus: (s) => s.border_color(p.accent),
+    add(name, el, height, gap = 1) { names.push(name); rows.push(el); tall.push(height); gaps.push(gap); },
+    draw: (id, scroll) => inView(id, scroll, rows, { keys: names, gap: (i) => gaps[i], tall: (i) => (tall[i] === undefined ? undefined : tall[i] + (i ? gaps[i] : 0)) }),
   };
+}
+
+// A list redraws many controls of the same look: its styles are made once for a theme object, not per
+// control (the interpreter pays dearly for each closure and object). Nobody writes into a look.
+const looks = new WeakMap();
+function once(t, key, make) {
+  let kept = looks.get(t);
+  if (!kept) looks.set(t, (kept = {}));
+  return (kept[key] ??= make());
+}
+
+/**
+ * The look of a quiet control or row: nothing at rest, a wash under the pointer, the accent ring with the
+ * keyboard, and a deeper wash while pressed (`press: false`: not for what opens at once).
+ */
+function quiet(t, on, press = true) {
+  return once(t, `quiet${on ? 1 : 0}${press ? 1 : 0}`, () => {
+    const p = palette(t);
+    return {
+      hover: (s) => s.bg(on ? p.onMarked : t.hover),
+      active: press ? (s) => s.bg(p.press) : null,
+      focus: (s) => s.border_color(p.accent),
+    };
+  });
 }
 
 // A filled control can't wear its ring on its own edge: accent on red or on black is not seen. The
@@ -262,7 +393,8 @@ const ringAround = (el, radius) => el.flex().flex_none().p(1).m(-3).border_2().b
 
 // ---- buttons ----
 
-function lookFor(kind, t) {
+const lookFor = (kind, t) => once(t, kind, () => makeLook(kind, t));
+function makeLook(kind, t) {
   const p = palette(t), ink = t.foreground, ring = (s) => s.border_color(p.accent);
   const wash = (base) => ({ hover: (s) => s.bg(base ? over(t.hover, base) : t.hover), active: (s) => s.bg(base ? over(p.press, base) : p.press), focus: ring });
   const solid = { filled: true, hover: (s) => s.opacity(0.9), active: (s) => s.opacity(0.8), focus: ring };
@@ -281,23 +413,29 @@ const spinnerOver = (color) => h_flex().absolute().top(0).left(0).size_full().it
 
 /**
  * A button with words. opts: { kind: "primary" | "secondary" | "ghost" | "danger" | "destroy" |
- * "attention", size: "sm" | "md", icon, round, disabled, loading, tip }. While loading it keeps its
+ * "attention", size: "sm" | "md", icon, round, disabled, loading, tip, selected (one of several that is
+ * on), say (for a screen reader, when the label alone doesn't tell the state), lead and trail (elements
+ * before and after the words: a status mark, a chevron) }. While loading it keeps its
  * width. Its press stays its own. Without an `action` it has no handler: a popover's trigger.
  */
 export function button(id, label, t, action, opts = {}) {
-  const { kind = "secondary", size = "md", icon, round = false, disabled = false, loading = false, tip } = opts;
-  const look = lookFor(kind, t), radius = round ? RADIUS.full : RADIUS.md;
+  const { kind = "secondary", size = "md", icon, lead, trail, round = false, disabled = false, loading = false, tip, selected, say } = opts;
+  const chosen = selected ? { bg: t.selected, line: palette(t).accent } : null;
+  const look = { ...lookFor(kind, t), ...chosen }, radius = round ? RADIUS.full : RADIUS.md;
   const words = h_flex().min_w(0).gap(SPACE.xs).items_center()
+    .when(Boolean(lead), (x) => x.child(lead))
     .when(Boolean(icon), (x) => x.child(ic(icon, ICON.sm, look.ink)))
     .child(cut(div()).child(label))
+    .when(Boolean(trail), (x) => x.child(trail))
     .when(loading, (x) => x.opacity(0));
   const face = (el) => el.relative().flex().items_center().justify_center().min_w(0).h(HEIGHT[size]).px(size === "sm" ? SPACE.sm : SPACE.md)
     .rounded(radius).border_1().border_color(look.line).bg(look.bg).child(words).when(loading, (x) => x.child(spinnerOver(look.ink)));
-  const el = Button.new(id).flex_none().max_w(280).text_color(look.ink).text_size(TEXT.sm).font_medium().accessibility_label(label)
+  const el = Button.new(id).flex_none().max_w(280).text_color(look.ink).text_size(TEXT.sm).font_medium().accessibility_label(say ?? label)
     .when(Boolean(tip), (x) => x.tooltip(tip));
+  if (selected) el.selected(true);
   if (look.filled) ringAround(el, radius).child(face(div())); else face(el);
   if (action && !disabled && !loading) el.on_click(tap(id, (e, cx) => { cx.stop_propagation(); action(cx, e); }));
-  return react(el, look, { id, disabled, busy: loading, show: opts.show });
+  return hang(id, react(el, look, { id, disabled, busy: loading, show: opts.show }), t);
 }
 
 /** A floating or inline round button: "Latest ↓". `attention`: something there asks for the person. */
@@ -306,18 +444,28 @@ export const pill = (id, label, t, action, { icon, attention = false, show } = {
 
 /**
  * A square button holding one icon. `label` says what it does: its tooltip, and what a screen
- * reader says. opts: { size, kind (as `button`; default "ghost"), round, selected, color, disabled, loading }.
+ * reader says. opts: { size, kind (as `button`; default "ghost"), round, selected, color, disabled, loading,
+ * face (an element drawn in place of the icon: a picture, a mark), press (false: no pressed wash) }.
  */
 export function iconButton(id, icon, label, t, action, opts = {}) {
-  const { kind = "ghost", size = "sm", round = false, selected = false, disabled = false, loading = false, color } = opts;
-  const look = lookFor(kind, t), ink = color ?? (selected ? palette(t).accent : look.ink), radius = round ? RADIUS.full : RADIUS.sm;
+  const { kind = "ghost", size = "sm", round = false, selected = false, disabled = false, loading = false, color, face: drawn, press = true } = opts;
+  const made = lookFor(kind, t), look = press ? made : once(t, `${kind}-still`, () => ({ ...made, active: null })), ink = color ?? (selected ? palette(t).accent : look.ink), radius = round ? RADIUS.full : RADIUS.sm;
   const face = (el) => el.flex().items_center().justify_center().size(HEIGHT[size]).rounded(radius).border_1().border_color(look.line)
-    .bg(selected ? t.selected : look.bg).child(loading ? spinner(ICON.md, ink) : ic(icon, ICON.md, ink));
+    .bg(selected ? t.selected : look.bg).child(drawn ?? (loading ? spinner(ICON.md, ink) : ic(icon, ICON.md, ink)));
   const el = Button.new(id).flex_none().tooltip(label).accessibility_label(label);
   if (look.filled) ringAround(el, radius).child(face(div())); else face(el);
   if (selected) el.selected(true);
   if (action && !disabled && !loading) el.on_click(tap(id, (e, cx) => { cx.stop_propagation(); action(cx, e); }));
-  return react(el, look, { id, disabled, busy: loading, show: opts.show });
+  return hang(id, react(el, look, { id, disabled, busy: loading, show: opts.show }), t);
+}
+
+/** A round patch of colour to pick: `name` is its tooltip and what a screen reader says. opts: { show }. */
+export function swatch(id, color, name, t, on, pick, opts = {}) {
+  const el = ringAround(Button.new(id), RADIUS.full).tooltip(name).accessibility_label(on ? `${name}, chosen` : name)
+    .child(div().size(22).rounded(RADIUS.full).bg(color).border(2).border_color(on ? palette(t).accent : t.border));
+  if (on) el.selected(true);
+  el.on_click(tap(id, (e, cx) => { cx.stop_propagation(); pick(cx, e); }));
+  return react(el, lookFor("primary", t), { id, show: opts.show });
 }
 
 // ---- fields ----
@@ -409,8 +557,9 @@ export function segmented(id, options, value, t, pick, opts = {}) {
     .when(fill, (x) => x.w_full()).when(!fill, (x) => x.flex_none())
     .when(Boolean(label), (x) => x.accessibility_label(label))
     .children(options.map(([key, text, badge], n) => {
-      const on = (value ?? "") === key, look = quiet(t, on), sid = `${id}-${n}`;
-      if (on) look.hover = (s) => s.bg(t.background);
+      const on = (value ?? "") === key, sid = `${id}-${n}`;
+      // The chosen one doesn't wash under the pointer.
+      const look = on ? { ...quiet(t, on), hover: once(t, "chosen", () => (s) => s.bg(t.background)) } : quiet(t, on);
       // Not a Button: one takes the keyboard when pressed, and Enter would then pick it without a mark.
       const seg = h_flex().id(sid).items_center().justify_center().gap(SPACE.xs).h_full().min_w(0).px(SPACE.sm)
         .rounded(RADIUS.sm).border_1().border_color(on ? t.border : CLEAR).bg(on ? t.background : CLEAR).text_color(on ? t.foreground : p.sub).text_size(TEXT.sm).font_medium()
@@ -439,12 +588,13 @@ export const count = (n, t, loud = false) => h_flex().h(16).min_w(16).px(SPACE.x
  * What a menu keeps between renders. Make it in init() or an event handler, never in render.
  * `open` for one that drops from a button, `at` the highlighted item.
  */
-export function menuState(cx) {
+export function menuState(cx, { resizes = true } = {}) {
   bindKeys(cx);
   const menu = { open: false, at: -1, keys: false, up: false, focus: cx.focus_handle(), scroll: ScrollHandle.new() };
   // gpui redraws a window that changed size without running the view again, so a list on screen keeps
-  // the height it was built with. `drawn` is the window it was built for.
-  cx.timer.every(200, (cx) => {
+  // the height it was built with. `drawn` is the window it was built for. Not in a popup (`resizes:
+  // false`): it is sized for its list, and a timer still running when it closes is left stranded.
+  if (resizes) cx.timer.every(200, (cx) => {
     if (menu.drawn === undefined || menu.drawn === windowKey()) return;
     menu.drawn = undefined;
     if (menu.at >= 0) menu.scroll.scroll_to_item(menu.at); // the lit item stays on screen in the new height
@@ -487,6 +637,8 @@ export function menuItems(items) {
   return rest.length ? [...rest, { separator: true }, ...harm] : harm;
 }
 
+// A menu's scrolling list has no vertical padding: gpui counts it twice in what the list says it holds, and
+// then no item is in sight. The first and last rows are wrapped in that room instead.
 const MENU_ROW = 28, MENU_HINT_ROW = 44, MENU_HEADER = 24, MENU_RULE = 9;
 const menuRowHeight = (x) => (x.separator ? MENU_RULE : x.header ? MENU_HEADER : x.hint ? MENU_HINT_ROW : MENU_ROW);
 /** The height a menu of these items takes, for an overlay sized before it is drawn. */
@@ -516,7 +668,7 @@ function follow(menu, items) {
  * The pointer leaving puts the light out. `danger` items are drawn last (`menuItems`). A view that hides
  * a bare list after a pick sets `menu.at = -1` before it shows it again.
  */
-export function menuList(id, given, t, { menu, onPick, onClose, width, fill = false, maxHeight = MENU_MAX }) {
+export function menuList(id, given, t, { menu, onPick, onClose, width, fill = false, maxHeight = MENU_MAX, frameless = false }) {
   const items = menuItems(given);
   const p = palette(t), marks = items.some((x) => x.icon || x.checked !== undefined);
   // Tab is taken by focus traversal before a key handler sees it, so a menu binds its own.
@@ -524,8 +676,8 @@ export function menuList(id, given, t, { menu, onPick, onClose, width, fill = fa
   follow(menu, items);
   menu.drawn = windowKey();
   const high = Math.min(maxHeight, windowSize().height - SPACE.lg);
-  const list = v_flex().id(id).p(SPACE.xs).min_h(0).max_h(high).overflow_y_scroll().track_scroll(menu.scroll)
-    .rounded(RADIUS.lg).border_1().border_color(t.border).bg(t.popover).text_color(t.foreground).text_size(TEXT.sm)
+  const list = v_flex().id(id).px(SPACE.xs).min_h(0).max_h(high).overflow_y_scroll().track_scroll(menu.scroll)
+    .when(!frameless, (x) => x.rounded(RADIUS.lg).border_1().border_color(t.border)).bg(t.popover).text_color(t.foreground).text_size(TEXT.sm)
     .when(fill, (x) => x.w_full()).when(!fill, (x) => x.w(width ?? (items.some((i) => i.hint) ? 300 : 216)))
     .role("menu").track_focus(menu.focus).key_context("BotsMenu").on_action(TAB, tabbed).on_action(BACK, tabbed)
     .on_key_down((e, cx) => {
@@ -538,7 +690,7 @@ export function menuList(id, given, t, { menu, onPick, onClose, width, fill = fa
       else { menu.keys = true; if (did.at >= 0) menu.scroll.scroll_to_item(did.at); }
       cx.notify();
     });
-  return list.children(items.map((x, n) => {
+  const rows = items.map((x, n) => {
     if (x.separator) return div().flex_none().h(1).my(SPACE.xs).mx(SPACE.sm).bg(t.border);
     if (x.header) return h_flex().h(MENU_HEADER).px(SPACE.sm).flex_none().items_center().text_size(TEXT.xs).font_semibold().text_color(p.sub).child(cut(div()).child(x.header));
     const ink = x.disabled ? p.icon : x.danger ? p.danger : t.foreground;
@@ -560,7 +712,10 @@ export function menuList(id, given, t, { menu, onPick, onClose, width, fill = fa
         cx.notify();
       })
       .on_click((_e, cx) => { cx.stop_propagation(); onPick(x, cx); });
-  }));
+  });
+  const last = rows.length - 1;
+  return list.children(rows.map((row, n) => (n > 0 && n < last ? row
+    : div().flex_none().pt(n === 0 ? SPACE.xs : 0).pb(n === last ? SPACE.xs : 0).child(row))));
 }
 
 /**
@@ -624,26 +779,30 @@ export function dropdown(id, options, value, t, pick, opts) {
  * the title's line, so it takes no width from the sub), accessory (beside the title), trailing, reserve
  * (px kept at the end, so times stay in one column), hug (marks right after the words, the time at the
  * end), indent (px), selected, strong, muted, subColor, disabled, dense, onPress(cx, event),
- * onMenu(cx), tip, say }. `title` may be an element; then `say` names the row for a screen reader.
+ * onMenu(cx), onDown(event) (the pointer went down: a drag may start), passive (`trailing` is a mark, part
+ * of the row's press; it stops its own click), tip, say, press (false: no pressed wash, for a row that
+ * opens at once), inset ([left, right] in place of the usual room at its ends), keys ({ right: fn(cx) }:
+ * keys of the row's own, by gpui's name, run while the row is marked) }. `title` may be an element; then `say` names the row for a screen reader.
  * `leading` and `trailing` are elements; a press on a kit control in either stays its own, and the
  * whole of `trailing` does not press the row. A row with a menu opens it on right click, on the menu
  * key and on Shift+F10.
  */
 export function listRow(id, t, opts) {
-  const { leading, title, sub, meta, accessory, trailing, reserve, hug = false, indent = 0, selected = false, strong = false, muted = false, subColor, disabled = false, dense = false, onPress, onMenu, tip, say } = opts;
+  const { leading, title, sub, meta, accessory, trailing, reserve, hug = false, indent = 0, selected = false, strong = false, muted = false, subColor, disabled = false, dense = false, onPress, onMenu, onDown, passive = false, tip, say, press = true, inset, keys } = opts;
   const p = palette(t), two = sub != null && !dense, pressable = Boolean(onPress || onMenu);
   const row = (pressable ? Button.new(id).flex().justify_start() : h_flex().id(id))
     .items_center().gap(SPACE.sm).w_full().h(two ? HEIGHT.row2 : dense ? HEIGHT.sm : HEIGHT.row).flex_none()
     .rounded(RADIUS.sm).text_color(muted ? p.sub : t.foreground);
   // The pressable row has a ring's room around it; the plain one keeps the same inset.
-  if (pressable) row.pl(SPACE.sm + indent).pr(SPACE.sm).border_1().border_color(CLEAR).bg(selected ? t.selected : CLEAR)
+  const [left, right] = inset ?? [SPACE.sm, SPACE.sm];
+  if (pressable) row.pl(left + indent).pr(right).border_1().border_color(CLEAR).bg(selected ? t.selected : CLEAR)
     .accessibility_label(say ?? (two ? `${title}, ${sub}` : String(title)));
   else {
-    row.pl(SPACE.sm + 1 + indent).pr(SPACE.sm + 1);
+    row.pl(left + 1 + indent).pr(right + 1);
     if (selected) row.bg(t.selected);
     if (say) row.accessibility_label(say);
   }
-  if (tip) row.tooltip(tip);
+  if (tip && !(hung?.open && hung.owner === id)) row.tooltip(tip);
   if (leading) row.children(many(leading));
   const name = cut(div()).text_size(dense ? TEXT.sm : TEXT.md).child(title);
   if (!hug) name.flex_1();
@@ -660,19 +819,24 @@ export function listRow(id, t, opts) {
   else row.child(v_flex().flex_1().min_w(0).gap(pressable ? SPACE.xs + SPACE.hair : 0)
     .child(marks.length ? h_flex().w_full().min_w(0).gap(SPACE.sm).items_center().children([name, ...marks]) : name)
     .child(cut(div()).text_size(TEXT.sm).text_color(subColor ?? p.sub).child(sub)));
-  if (trailing || reserve) {
+  // A part of the row's press that holds no room of its own needs nothing around it.
+  if (passive && !reserve) { if (trailing) row.children(many(trailing)); }
+  else if (trailing || reserve) {
     const end = h_flex().id(`${id}-trailing`).flex_none().items_center().gap(SPACE.hair).children(trailing ? many(trailing) : []);
     if (reserve) end.min_w(reserve).justify_end();
-    if (pressable) end.on_click((_e, cx) => cx.stop_propagation());
+    if (pressable && !passive) end.on_click((_e, cx) => cx.stop_propagation());
     row.child(end);
   }
   if (!pressable) return disabled ? row.opacity(DIM) : row;
   if (selected) row.selected(true);
   if (onPress && !disabled) row.on_click(tap(id, (e, cx) => onPress(cx, e)));
-  const own = onMenu && ((e) => (menuChord(e) ? onMenu : undefined));
-  react(row, quiet(t, selected), { id, disabled, show: opts.show, own });
-  if (onMenu && !disabled) row.on_mouse_down("right", (_e, cx) => onMenu(cx));
-  return row;
+  // A list draws many rows: what a menu needs is made when it is asked for, not per row per redraw.
+  const view = hung;
+  const own = (onMenu || keys) && ((e) => (menuChord(e) ? onMenu && ((cx) => acting(view, id, cx, () => onMenu(cx))) : keys?.[e.key]));
+  react(row, quiet(t, selected, press), { id, disabled, show: opts.show, own, press: onDown });
+  // A right press is the pointer too: no item starts lit, and no ring comes back with the keyboard.
+  if (onMenu && !disabled) row.on_mouse_down("right", (_e, cx) => { pressed = id; acting(view, id, cx, () => onMenu(cx)); });
+  return hang(id, row, t, true);
 }
 
 /** Stacked rows, parted by a hair, where nothing scrolls under them. In a dialog's body hand the list itself. */
@@ -930,19 +1094,20 @@ function turn(state, forward, cx) {
  * that is the head instead: a colored band with a face), tools (at the head's end), top (a row that
  * stays under the head: a search), body: [], aside: { width, children } (a second pane beside the
  * body, each scrolling), actions: [], lead (at the foot's start), hint, onClose(cx), fit (the overlay is
- * sized by its content, so the body takes its own height up to `fit` px), state (`dialogState(cx)`) }.
+ * sized by its content, so the body takes its own height up to `fit` px), onTab(cx) (Tab was pressed; the
+ * focus moves after), state (`dialogState(cx)`) }.
  * In a short window the body gives up height and the head and foot stay. Each of `body` and of the
  * aside's `children` is one control row, or a list of rows that sit together (`inView`) — not a `stack`. The foot wraps when it is narrow. `title` always
  * names the dialog for a screen reader.
  */
-export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top, body = [], aside, actions = [], lead, hint, onClose, fit }) {
+export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top, body = [], aside, actions = [], lead, hint, onClose, fit, onTab }) {
   if (!state) throw new Error(`dialogFrame "${id}" needs state: dialogState(cx), made in init()`);
   const p = palette(t);
   const pane = (name, scroll, children) => v_flex().id(`${id}-${name}`).min_w(0).min_h(0).px(SPACE.lg).track_scroll(scroll).children(inView(`${id}-${name}`, scroll, children, { gap: SPACE.md, pad: SPACE.sm }));
   // The parts that don't scroll, noted as they are drawn.
   const fixed = state.fixed;
   fixed.drawn = [];
-  const still = (name, el) => { fixed.drawn.push(name); return holds(el.id(`${id}-${name}`), fixed, 0, (size) => { fixed.tall[name] = tallness(size); }); };
+  const still = (name, el) => { fixed.drawn.push(name); return holds(el.id(`${id}-${name}~${fixed.n}`), fixed, 0, (size) => { fixed.tall[name] = tallness(size); }); };
   // Under a max_h only the plain variant scrolls; a pane that fills its overlay gets the scrollbar.
   const scrolls = (el) => (fit ? el.overflow_y_scroll() : el.overflow_y_scrollbar());
   // Takes what is left: its own height up to `fit`, or all of it.
@@ -958,7 +1123,7 @@ export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top
     ? v_flex().relative().w_full().flex_none().child(hero).when(Boolean(onClose), (x) => x.child(div().absolute().top(SPACE.sm).right(SPACE.sm).child(close("secondary"))))
     : h_flex().w_full().flex_none().items_start().gap(SPACE.sm).pl(SPACE.lg).pr(SPACE.sm).pt(SPACE.md).pb(SPACE.xs)
       .child(v_flex().flex_1().min_w(0).gap(SPACE.xs)
-        .child(cut(div()).text_size(TEXT.lg).font_semibold().child(title))
+        .child(div().min_w(0).text_size(TEXT.lg).font_semibold().child(title))
         .when(Boolean(detail), (x) => x.child(div().min_w(0).text_size(TEXT.sm).text_color(p.sub).child(detail))))
       .when(tools.length > 0, (x) => x.child(h_flex().flex_none().gap(SPACE.sm).children(tools)))
       .when(Boolean(onClose), (x) => x.child(close("ghost")));
@@ -975,8 +1140,8 @@ export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top
   const fence = (name, handle) => div().id(`${id}-${name}`).h(0).w(0).flex_none().track_focus(handle).tab_index(0)
     .on_key_up((e, cx) => { if (e.key === "tab") turn(state, !e.modifiers?.shift, cx); });
   // Never taller than what the overlay gives: a short window takes it from the body.
-  return v_flex().id(id).w_full().min_h(0).max_h_full().when(!fit, (x) => x.h_full()).bg(t.surface).text_color(t.foreground).text_size(TEXT.md).role("dialog").accessibility_label(title)
-    .key_context("BotsDialog").on_action(TAB, (_e, cx) => turn(state, true, cx)).on_action(BACK, (_e, cx) => turn(state, false, cx))
+  return v_flex().id(`${id}~${fixed.n}`).w_full().min_h(0).max_h_full().when(!fit, (x) => x.h_full()).bg(t.surface).text_color(t.foreground).text_size(TEXT.md).role("dialog").accessibility_label(title)
+    .key_context("BotsDialog").on_action(TAB, (_e, cx) => { onTab?.(cx); turn(state, true, cx); }).on_action(BACK, (_e, cx) => { onTab?.(cx); turn(state, false, cx); })
     .on_size_change((size) => { fixed.frame = tallness(size); })
     .child(fence("first", state.start))
     .child(headed)

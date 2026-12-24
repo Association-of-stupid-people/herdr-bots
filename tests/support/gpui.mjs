@@ -68,6 +68,8 @@ export const HoverCard = { new: (id) => element("hovercard", id) };
 const component = (tag) => ({ new: (id) => { const el = element(tag, id); el.$calls.push(["id", [id]]); return el; } });
 export const Button = component("button");
 export const Popover = component("popover");
+// A Popup is made of its id and the element it hangs from; its content is a slot.
+export const Popup = { new: (id, trigger) => { const el = element("popup", id); el.$calls.push(["id", [id]]); el.$kids.push(trigger); return el; } };
 export const TextView = { markdown: (id, text) => element("markdown", id, text) };
 
 function state(kind, options = {}) {
@@ -88,6 +90,8 @@ function state(kind, options = {}) {
 export const InputState = { new: (options) => state("input", options) };
 export const TextareaState = { new: (options) => state("textarea", options) };
 // Where the area is (`y`, `view`, `content`, all zero before the first frame) is what a test says it is.
+// The host's window global: a plain screen. A test that needs another size sets its own.
+globalThis.window ??= { viewport_size: () => ({ width: 1280, height: 800 }), focus_next() {}, focus_prev() {} };
 export const ScrollHandle = { new: () => ({ scrolled: [], y: 0, view: 0, content: 0, released: false,
   offset() { return { x: 0, y: this.y }; }, viewport_size() { return { width: 600, height: this.view }; }, content_size() { return { width: 600, height: this.content }; },
   release() { this.released = true; return true; },

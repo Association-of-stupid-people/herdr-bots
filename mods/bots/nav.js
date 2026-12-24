@@ -2,6 +2,7 @@
 
 import { layout, panes, spaces, run, shared, setShared, openOverlay } from "herdr";
 import { find } from "./ui.js";
+import { menuHeight, windowSize, hangMenu } from "./kit.js";
 
 // A layout with a "bot-view" block (in the stack "work-stack") shows the bot over the
 // whole work area, in place of the tab bar and the terminals; elsewhere it is a tab.
@@ -39,27 +40,43 @@ export function openPanel(pick, name) {
 export const openRoom = (id, name) => openPanel({ room: id }, name);
 
 export const newBotDialog = (template, offer) => openOverlay({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", width: 520 });
-export const templatesDialog = () => openOverlay({ mod: "bots", props: { role: "templates" }, kind: "dialog", width: 920, height: 620 });
+// A dialog with a list has a size of its own, less where the window is smaller.
+const within = (width, height) => { const s = windowSize(); return { width: Math.min(width, Math.floor(s.width) - 24), height: Math.min(height, Math.floor(s.height) - 24) }; };
+export const templatesDialog = () => openOverlay({ mod: "bots", props: { role: "templates" }, kind: "dialog", ...within(920, 620) });
+/**
+ * A menu's [[label, command, danger?, hint?]] as the kit's items: a line with no command heads the menu
+ * when it is first, and the choices under it when they are indented; "✓ " marks the choice.
+ */
+export const menuRows = (items) => (items ?? []).map(([text, command, danger, hint], n, all) => {
+  if (!command && (n === 0 || /^(✓ | {3})/.test(all[n + 1]?.[0] ?? ""))) return { header: text };
+  const mark = /^(✓ | {3})/.exec(text);
+  return { key: command ?? "", label: mark ? text.slice(mark[0].length) : text, hint, danger: Boolean(danger), disabled: !command, ...(mark ? { checked: mark[1] === "✓ " } : {}) };
+});
+
 /**
  * A popup menu at the pointer: items = [[label, command, danger?, hint?]]. A null command draws the
  * item greyed out; the command comes back as "bots.<command>".
  */
-export const menu = (items) => openOverlay({ mod: "bots", props: { role: "menu", items }, kind: "popup", width: items.some((i) => i[3]) ? 336 : 216,
-  height: 12 + items.reduce((sum, i) => sum + (i[3] ? 46 : 30), 0) });
+export function menu(items, from) {
+  const rows = menuRows(items), long = Math.max(0, ...rows.map((x) => (x.label ?? x.header).length));
+  const width = rows.some((x) => x.hint) ? 336 : Math.min(336, Math.max(216, long * 7 + 56));
+  if (hangMenu(rows, (x) => run(`bots.${x.key}`), { width, from })) return;
+  openOverlay({ mod: "bots", props: { role: "menu", items }, kind: "popup", width, height: menuHeight(rows, 2000) });
+}
 
 /**
  * Asks for a line or a few lines of text. The answer comes back to the copy that asked, through
  * `shared("bots.answer")` = { id, value } (see main.js `ask`); nothing comes back when it is cancelled.
  * spec: { id, title, detail?, label?, value?, placeholder?, ok?, danger?, lines?, max?, required? }.
  */
-export const askDialog = (spec) => openOverlay({ mod: "bots", props: { role: "ask", ...spec }, kind: "dialog", width: 460, height: spec.lines ? 300 : spec.detail ? 232 : 196 });
+export const askDialog = (spec) => openOverlay({ mod: "bots", props: { role: "ask", ...spec }, kind: "dialog", width: 460 });
 /** Picks when snoozed items come back: answers like `askDialog`, with value = the time in ms. */
-export const snoozeDialog = (id, title) => openOverlay({ mod: "bots", props: { role: "snooze", id, title }, kind: "dialog", width: 420, height: 452 });
+export const snoozeDialog = (id, title) => openOverlay({ mod: "bots", props: { role: "snooze", id, title }, kind: "dialog", width: 420 });
 /** Makes a group, or changes one's members (`group`: its id). */
-export const groupDialog = (group) => openOverlay({ mod: "bots", props: { role: "group", group: group ?? null }, kind: "dialog", width: 480, height: 560 });
+export const groupDialog = (group) => openOverlay({ mod: "bots", props: { role: "group", group: group ?? null }, kind: "dialog", ...within(480, 560) });
 /** What the last tidy-up did to a bot's memory, with Undo. */
-export const reviewDialog = (slug) => openOverlay({ mod: "bots", props: { role: "review", slug }, kind: "dialog", width: 520, height: 480 });
+export const reviewDialog = (slug) => openOverlay({ mod: "bots", props: { role: "review", slug }, kind: "dialog", width: 520 });
 /** Hands the focused space to a bot. */
-export const handDialog = (space) => openOverlay({ mod: "bots", props: { role: "hand", space }, kind: "dialog", width: 460, height: 440 });
+export const handDialog = (space) => openOverlay({ mod: "bots", props: { role: "hand", space }, kind: "dialog", width: 460 });
 /** Brings a bot over from another app: what to paste into it, then the folder it wrote. */
-export const importDialog = () => openOverlay({ mod: "bots", props: { role: "importapp" }, kind: "dialog", width: 520, height: 600 });
+export const importDialog = () => openOverlay({ mod: "bots", props: { role: "importapp" }, kind: "dialog", width: 520 });

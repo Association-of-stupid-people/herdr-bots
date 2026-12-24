@@ -27,7 +27,7 @@ colour until it reads (text 4.5:1, rings and marks 3:1); don't write `t.dim` or 
 | On or off; pick things in a list | `toggle` (applied at once); `checkbox`; `set(on, cx, event)` has Shift for ranges |
 | 2 to 4 short choices | `segmented` (a radio group: one Tab stop, arrows move; Enter does nothing) |
 | 5 or more, long or grouped choices | `dropdown` (with `{header}` items); `popMenu` when the label isn't one choice (`keepOpen` to pick several) |
-| Actions on a thing | `menuList` in a popup; `menuHeight(items)` sizes it, `menu.focus.focus()` once shown. `danger` items are drawn last, behind a rule |
+| Actions on a thing | `menu(items)` (nav.js): it hangs from the control that asked (`hangMenu`). `danger` items are drawn last, behind a rule |
 | A field; writing a message | `textField` (pass `focused`) under `field(t, caption, …)`; `composer` |
 | One thing in a list; a group of rows | `listRow` (`meta`, `accessory`, `trailing`, `reserve`, `onMenu`); `sectionHeader`, `stack` (where nothing scrolls) |
 | Chat: a turn's header, a tool call, an item change | `stepRow` (`leading` face, `after` chips; `say` when `text` is an element) |
@@ -55,9 +55,13 @@ from the last layout; what can't be worked out does not run. The components keep
 - A control out of sight is scrolled to and nothing runs. `dialogFrame` does this for its body and second pane;
   its head, top row and foot run while they fit the window.
 - A view's own scrolling list: `track_scroll(scroll)` on an area that shrinks (`flex_1().min_h(0)`), its children
-  through `inView(id, scroll, rows, {gap, pad})`. **The area adds no gap or vertical padding** (or no key runs in
+  through `inView(id, scroll, rows, {gap, pad})` (`column()` collects the rows with their names and heights). **The area adds no gap or vertical padding** (or no key runs in
   it). **One control row per child**, rows that sit together as a nested list, never a `stack`. A child higher
-  than the area never runs by key: split it (a long message's actions are a child of their own).
+  than the area never runs by key: split it (a long message's actions are a child of their own). A list whose
+  rows come, go or move gives `keys`, one name per row: the row keeps its element, its focus and its height. A list that redraws often
+  gives `tall(i)` for rows styled to a fixed height (not measured) and `press: false` on rows that open at
+  once. Every extra control in a row is a Tab stop and about half a row's cost: prefer the row's own `keys`
+  (the sidebar folds a bot with Right and Left).
 - A menu has one light (`menu.at`): the pointer takes it and, leaving, puts it out; keys move it; it stays with
   its item when items come and go. Enter runs only a lit item on screen. A list is never higher than the window
   and is drawn again when the window changes, so make each `menuState` once, in `init` (it watches the size).
@@ -71,6 +75,8 @@ from the last layout; what can't be worked out does not run. The components keep
 ## Do / don't
 
 - Do give a row or header one primary action; put the rest behind a menu.
+- Don't let a dialog open the dialog that takes its place: `run("bots.<command>")` and let the lasting copy
+  (main.js) open it. What a view opened by a closing dialog reads never arrives.
 - Do ask first only when it cannot be undone. Otherwise act and offer Undo.
 - Do say what failed, with a retry, where the thing was.
 - Do cut long text with `cut(el)`. **Never `truncate()`, `overflow_hidden()` or `line_height()` on text:** gpui
@@ -86,7 +92,30 @@ Known limits: a list is walked with Tab, not arrows. A text field's ring needs `
 menu is one column (7 agents + models + efforts: about 590 px). There is no toggle chip (use a `sm` button with a
 check or circle icon) and no code box (a mono `div` in a `card`). The keys rule does not reach a view's own
 buttons, a kit control in a scrolling area that isn't `inView`, or Enter in a field scrolled away (the field's own
-event). A row added above the focused one in an `inView` list moves it to a new place, and the focus is lost.
+event). In an `inView` list without `keys`, a row added above the focused one moves it to a new place, and the
+focus is lost. Rows that are list rows of their own do not slide open and shut.
+The keyboard is left nowhere, and Tab does nothing, when the focused control goes away (give it to the panel first,
+as home.js does with `bodyFocus`) and when a host popup or dialog closes.
+
+A control's menu is the view's own, so that the keyboard comes back to the control. A view that opens menus keeps
+`hangState(cx, spare)` from init and calls `hangIn` first in render (`menuIn` before a command it hears opens one:
+all views of the window share the module); `menu(items)` then draws the list under the
+button, row or icon button whose press or key is running (`from`: another's id, where that one goes away with the
+pointer). A pick that leads to a second menu opens it in the same place. When the control went away with the pick,
+`spare` takes the keyboard. A menu asked by anything else (a command, a control the kit didn't make) is still the
+host's popup. A view that moves the keyboard itself after a pick (a name field) calls `hangLet`, or the menu's
+control takes it back. `menuState(cx, {resizes: false})` in a popup, which would leave its timer stranded.
+
+## The pointer: every click counts
+
+- Never add or remove a focus style, a wrapper or a handler because a control was pressed: gpui drops the click of
+  an element that changes between press and release (`ringed` declares an empty focus style instead).
+- A press on a control in a row is the control's: the row's `onDown` is not told. A control the kit didn't make,
+  in a draggable row, stops its own mouse-down.
+- A drag is the button held: end it on any release the window hears (`on_window_mouse_up`), on a move with no
+  button, and when the pointer leaves the window.
+- After a change to a screen, run the live check on the isolated app (a real click on every control once): the
+  fake host of the tests sees none of the above.
 
 Cost per redraw, kit / today's hand-made row, at 60 and 240 rows (script + build, ms): one line with a menu
 6.2 / 4.0 and 25.7 / 13.2; two lines with a button 10.7 / 6.1 and 43.5 / 26.5; a plain step 2.6 / 1.4 and

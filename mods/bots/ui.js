@@ -5,6 +5,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { notify } from "herdr";
 import * as Win from "./win.js";
 import * as Env from "./env.js";
+import { button as kitButton } from "./kit.js";
 
 export const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 export const CLEAR = "#00000000";
@@ -203,6 +204,7 @@ export function setupCard(v, t, where) {
   if (!problems.length && !unread.length) return [];
   const title = (x) => (x.signIn ? "Claude Code isn't signed in" : x.path ? `${x.name} needs an update` : `${x.name} is missing`);
   const why = (x) => state.errors?.[x.key] ?? (x.signIn ? "Bots can't answer until you sign in." : x.why ?? "Bots can't run without it.");
+  const small = (id, label, t, action) => kitButton(id, label, t, action, { size: "sm" });
   const buttons = (x) => (x.signIn
     ? [small("setup-signin", state.busy === "signin" ? "Opening…" : "Sign in to Claude Code", t, (cx) => v.signIn(cx))]
     : [small(`setup-install-${x.key}`, state.busy === x.key ? "Opening…" : x.fix?.label ?? "Install", t, (cx) => v.installSetup(x.key, cx)),

@@ -4,7 +4,7 @@
 // `v` is that copy (main.js); its state lives on it.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
+import { v_flex, h_flex, InputState, TextareaState } from "gpui-base";
 import { home, props, run, shared, setShared, closeOverlay, checking, knownAgents, spaces, panes, terminals, pickFolder, notify } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
@@ -13,31 +13,36 @@ import * as G from "./groups.js";
 import { mail } from "./mail.js";
 import { slugify, templateSoul, proposalSoul } from "./bot.js";
 import { createBot, importExport, EXPORT_PROMPT, nameFromExport } from "./create.js";
-import { CLEAR, MASCOTS, TILES, QUICK, ic, picture, button, iconButton, small, pills, label, lookOf, isDark, dayTime, copyWorked, setupCard } from "./ui.js";
-import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
+import { MASCOTS, TILES, QUICK, ic, picture, lookOf, isDark, copyWorked, setupCard } from "./ui.js";
+import { TEXT, SPACE, RADIUS, HEIGHT, tones, button, textField, dropdown, listRow, field, chip, menuState, menuList, dialogState, dialogFrame, loadingState, emptyState, windowSize } from "./kit.js";
+import { openPanel, openRoom, menuRows } from "./nav.js";
 import { faces } from "./side.js";
-import { picker } from "./pictures.js";
+import { pickerRows } from "./pictures.js";
+import { dayTime, upcoming } from "./time.js";
 
 export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp"];
 const close = () => closeOverlay(props()?.overlay);
+// Another dialog in this one's place is opened by the copy that lasts (main.js): one that a dialog opens
+// itself never finishes reading its files once that dialog closes.
+const replaceWith = (command) => { close(); run(`bots.${command}`); };
 /** Hands a dialog's answer back to the copy that asked (main.js `ask`). */
 const answer = (value) => { setShared("bots.answer", { id: props()?.id, value, n: Date.now() }); close(); };
-const field = (state, t, h = 34) => div().h(h).px(10).flex().items_center().rounded(8).border_1().border_color(t.input).bg(t.background).child(Input.new(state).h_full().w_full().text_size(13));
-const frame = (id, t) => v_flex().id(id).size_full().bg(t.surface).text_color(t.foreground).text_size(13);
-const head = (title, t, detail) => v_flex().px(20).pt(18).pb(4).gap(4).flex_none()
-  .child(div().text_size(15).font_semibold().child(title)).when(Boolean(detail), (el) => el.child(div().text_size(12.5).text_color(t.muted).child(detail)));
+/** A field's ring needs to know where the keyboard is: note it on the view. */
+function watch(v, state) {
+  state.on("focus", (_e, cx) => { v.focused = state; cx.notify(); });
+  state.on("blur", (_e, cx) => { if (v.focused === state) v.focused = null; cx.notify(); });
+}
+/** A one-line or (`opts.area`) several-line field of this dialog. */
+const entry = (v, id, state, t, opts = {}) => textField(id, state, t, { ...opts, focused: v.focused === state });
+const words = (t, text, more) => div().w_full().min_w(0).text_size(TEXT.sm).text_color(tones(t).sub).child(text).when(Boolean(more), more);
+const problem = (t, text) => div().w_full().min_w(0).text_size(TEXT.sm).text_color(tones(t).danger).child(text);
+const cancel = (id, t, text = "Cancel") => button(id, text, t, () => close(), { kind: "ghost" });
+/** Every dialog's frame: its own keyboard state, the close button, and Esc (the app's). */
+const frame = (v, id, t, spec) => dialogFrame(id, t, { state: v.dlg, onClose: () => close(), ...spec });
 
 // ---- snooze times (Orca: bot-item-snooze.ts) ----
 
 const two = (n) => String(n).padStart(2, "0");
-const clock = (d) => `${d.getHours() % 12 || 12}:${two(d.getMinutes())} ${d.getHours() < 12 ? "AM" : "PM"}`;
-/** A snooze time as its menu shows it: "6:00 PM" today, "Thu 9:00 AM" within six days, else "Nov 30, 9:00 AM". */
-export function whenLabel(ms, now = Date.now()) {
-  const d = new Date(ms), n = new Date(now);
-  if (d.toDateString() === n.toDateString()) return clock(d);
-  if (ms - now < 6 * 86400000) return `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} ${clock(d)}`;
-  return `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]} ${d.getDate()}, ${clock(d)}`;
-}
 /** The snooze choices: [{ key, label, at }]. After 5 PM, "Later today" becomes "In 3 hours" (on the hour). `week`: with "In a week". */
 export function snoozePresets(now = new Date(), week = false) {
   const at = (days, h) => { const d = new Date(now); d.setDate(d.getDate() + days); d.setHours(h, 0, 0, 0); return d.getTime(); };
@@ -50,14 +55,30 @@ export function snoozePresets(now = new Date(), week = false) {
 
 // ---- starting each role ----
 
+// Where the keyboard starts: a field's state, else nowhere in particular.
+const FIRST = { new: "fName", templates: "search", ask: "text", group: "gName" };
+
 export function initDialog(v, cx) {
   const role = v.role, p = props() ?? {};
   // Its content fades in a moment after the overlay itself is there.
   v.arrived = checking();
   if (!checking()) cx.timer.after(20, (cx) => { v.arrived = true; cx.notify(); });
+  v.focused = null;
+  if (role === "menu") {
+    v.menu = menuState(cx, { resizes: false });
+    if (!checking()) cx.timer.after(30, () => v.menu.focus.focus());
+    return;
+  }
+  initFields(v, cx, role, p);
+  const first = v[FIRST[role]];
+  v.dlg = dialogState(cx, { focus: first });
+  for (const x of [v.fName, v.fAbout, v.pic?.hex, v.search, v.text, v.date, v.time, v.gName, v.gFilter, v.goal, v.iName, v.iReply]) if (x?.on) watch(v, x);
+}
+
+function initFields(v, cx, role, p) {
   if (role === "new") initNew(v, cx);
   else if (role === "templates") {
-    v.list = []; v.category = "all"; v.at = null;
+    v.list = []; v.category = "all"; v.at = null; v.catMenu = menuState(cx);
     v.search = InputState.new({ placeholder: "Search templates", value: "" });
     v.search.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
@@ -113,7 +134,7 @@ export function initDialog(v, cx) {
       cx.notify();
     });
   } else if (role === "hand") {
-    v.all = []; v.to = p.space?.bot ?? null; v.space = spaces().find((s) => s.active)?.id ?? spaces()[0]?.id ?? null; v.busy = false;
+    v.all = []; v.to = p.space?.bot ?? null; v.space = spaces().find((s) => s.active)?.id ?? spaces()[0]?.id ?? null; v.busy = false; v.spaceMenu = menuState(cx);
     v.goal = InputState.new({ placeholder: "e.g. get it merged by Friday", value: "" });
     if (checking()) return;
     v.loading = true;
@@ -145,6 +166,7 @@ function initNew(v, cx) {
   v.agents = ["claude"]; v.busy = false; v.template = null; v.offer = p.offer ?? null; v.models = {}; v.picking = false; v.pic = {};
   v.form = { agent: "claude", model: "", effort: "", permission: "edits", mascot: MASCOTS[Math.floor(Math.random() * MASCOTS.length)], color: TILES[0][1], outfit: "", image: null };
   v.skillsOff = new Set();
+  v.menus = { agent: menuState(cx), model: menuState(cx), effort: menuState(cx), perm: menuState(cx) };
   v.fName = InputState.new({ placeholder: "Name", value: v.offer?.name ?? "" });
   v.fName.on("change", (_e, cx) => cx.notify());
   v.fName.on("submit", (_e, cx) => create(v, cx));
@@ -204,48 +226,53 @@ function renderNew(v, t) {
   const f = v.form, name = v.fName.value().trim(), tp = v.template;
   const models = v.models[f.agent] ?? S.AGENTS[f.agent]?.models ?? [["", "Default"]], efforts = S.AGENTS[f.agent]?.efforts ?? null;
   const skills = tp?.skills ?? [], on = skills.filter((s) => !v.skillsOff.has(s)).length;
-  const chip = (text) => h_flex().h(20).px(7).flex_none().items_center().rounded(20).bg(t.background).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(text);
   const pickAgent = (key, cx) => {
     f.agent = key; f.model = ""; f.effort = "";
     if (!v.models[key]) cx.spawn(async (cx) => { try { v.models[key] = await S.modelsOf(key); } catch {} cx.notify(); });
     cx.notify();
   };
-  return v_flex().id("new-bot").w_full().bg(t.surface).text_color(t.foreground).text_size(13)
-    .child(h_flex().h(84).px(20).items_center().bg(f.color)
-      .child(div().text_size(15).font_semibold().text_color(isDark(f.color) ? "#fafafa" : "#18181b").child(tp ? `New bot · ${tp.name}` : v.offer ? `New bot · Proposed by ${v.offer.byName}` : "New bot")))
-    .child(v_flex().px(20).pb(20)
-      .child(h_flex().mt(-28).gap(10).items_end()
-        .child(div().id("new-face").p(3).flex_none().rounded(21).bg(t.surface).cursor_pointer().on_click((_e, cx) => { v.picking = !v.picking; cx.notify(); }).child(picture(f, 64)))
-        .child(h_flex().pb(4).child(small("new-pic", v.picking ? "Done" : "Change picture", t, (cx) => { v.picking = !v.picking; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); }))))
-      .when(v.picking, (el) => el.child(div().pt(10).child(picker("new", f, t, (patch, cx) => { Object.assign(f, patch); cx.notify(); }, v.pic, name || "new"))))
-      .child(label("NAME", t))
-      .child(field(v.fName, t))
-      .child(label("IDENTITY", t))
-      .child(div().p(10).rounded(8).border_1().border_color(tooLong(v) ? t.ansi1 : t.input).bg(t.background).child(Textarea.new(v.fAbout).w_full().text_size(13)))
-      .when(tooLong(v), (el) => el.child(div().pt(4).text_size(11.5).text_color(t.ansi1).child("Too long: the first line says what it is for, in up to 200 characters.")))
-      .when(Boolean(tp), (el) => el.child(h_flex().pt(8).flex_wrap().gap(6)
-        .when(skills.length > 0, (x) => x.child(chip(on === skills.length ? `${skills.length} ${skills.length === 1 ? "skill" : "skills"}` : `${on}/${skills.length} skills`)))
-        .when((tp.schedules ?? []).length > 0, (x) => x.child(chip(`${tp.schedules.length} ${tp.schedules.length === 1 ? "schedule" : "schedules"}, turned off`)))
-        .children((tp.connectors ?? []).map((c) => chip(`Needs ${{ github: "GitHub", slack: "Slack", linear: "Linear", google: "Google" }[c] ?? c}`)))
-        .child(chip("Set up in first chat"))))
-      .when(skills.length > 0, (el) => el.child(h_flex().pt(6).flex_wrap().gap(4).children(skills.map((s) => h_flex().id(`skill-${s}`).h(22).px(8).gap(4).items_center().rounded(6).cursor_pointer()
-        .border_1().border_color(v.skillsOff.has(s) ? t.input : t.accent).text_size(11.5).text_color(v.skillsOff.has(s) ? t.dim : t.foreground)
-        .on_click((_e, cx) => { if (v.skillsOff.has(s)) v.skillsOff.delete(s); else v.skillsOff.add(s); cx.notify(); })
-        .child(ic(v.skillsOff.has(s) ? "circle" : "check", 11, v.skillsOff.has(s) ? t.dim : t.accent)).child(s)))))
-      .child(label("RUNS ON THIS COMPUTER WITH", t))
-      .child(pills("new-agent", v.agents.map((key) => [key, S.agentName(key)]), f.agent, t, pickAgent))
-      .when(S.AGENTS[f.agent] != null, (el) => el.child(div().pt(6).child(pills("new-model", models, f.model, t, (key, cx) => { f.model = key; cx.notify(); }))))
-      .when(Boolean(efforts), (el) => el.child(div().pt(6).child(pills("new-effort", efforts, f.effort, t, (key, cx) => { f.effort = key; cx.notify(); }))))
-      .child(div().pt(6).child(pills("new-perm", S.PERMISSIONS.map(([key, text]) => [key, text]), f.permission, t, (key, cx) => { f.permission = key; cx.notify(); })))
-      .child(div().pt(12).text_size(11.5).text_color(t.dim).child(`Folder: ~/.herdr/bots/${name ? slugify(name) : "{name}"}`))
-      .when(Boolean(v.note), (el) => el.child(div().pt(10).text_size(12).text_color(t.ansi1).child(v.note)))
-      .children(setupCard(v, t, "new").map((card) => div().pt(10).child(card)))
-      .child(h_flex().pt(16).gap(8).items_center()
-        .child(h_flex().id("to-templates").h(26).px(6).items_center().rounded(6).cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover))
-          .on_click(() => { close(); templatesDialog(); }).child("Template"))
-        .child(div().flex_1())
-        .child(button("cancel", "Cancel", t, () => close()))
-        .child(button("create", v.busy ? "Creating…" : "Create", t, (cx) => create(v, cx), true))));
+  const change = (cx) => { v.picking = !v.picking; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); };
+  const choose = (id, caption, menu, options, value, pick) => div().flex_1().min_w(160)
+    .child(field(t, caption, dropdown(id, options, value, t, pick, { menu, fill: true, label: caption })));
+  const set = (key) => (value, cx) => { f[key] = value; cx.notify(); };
+  const pair = (...children) => h_flex().w_full().flex_wrap().gap(SPACE.sm).items_start().children(children);
+  const title = tp ? `New bot · ${tp.name}` : v.offer ? `New bot · Proposed by ${v.offer.byName}` : "New bot";
+  const ink = isDark(f.color) ? "#fafafa" : "#18181b";
+  // The bot's own colour heads the dialog, with its face: what it will look like.
+  const hero = h_flex().w_full().flex_wrap().gap(SPACE.md).pl(SPACE.lg).pr(48).py(SPACE.md).items_center().bg(f.color)
+    .child(div().id("new-face").flex_none().cursor_pointer().on_click((_e, cx) => change(cx)).child(picture(f, 56)))
+    .child(v_flex().flex_1().min_w(140).gap(SPACE.xs).items_start()
+      .child(div().min_w(0).text_size(TEXT.lg).font_semibold().text_color(ink).child(title))
+      .child(button("new-pic", v.picking ? "Done" : "Change picture", t, change, { size: "sm" })));
+  const connectors = { github: "GitHub", slack: "Slack", linear: "Linear", google: "Google" };
+  return frame(v, "new-bot", t, {
+    title, hero, fit: 620,
+    body: [
+      ...(v.picking ? pickerRows("new", f, t, (patch, cx) => { Object.assign(f, patch); cx.notify(); }, v.pic, name || "new") : []),
+      field(t, "Name", entry(v, "new-name", v.fName, t, { label: "Name" })),
+      field(t, "Identity", entry(v, "new-about", v.fAbout, t, { area: true, label: "Identity",
+        error: tooLong(v) ? "Too long: the first line says what it is for, in up to 200 characters." : undefined })),
+      ...(tp ? [h_flex().w_full().flex_wrap().gap(SPACE.xs)
+        .when(skills.length > 0, (x) => x.child(chip(t, on === skills.length ? `${skills.length} ${skills.length === 1 ? "skill" : "skills"}` : `${on}/${skills.length} skills`)))
+        .when((tp.schedules ?? []).length > 0, (x) => x.child(chip(t, `${tp.schedules.length} ${tp.schedules.length === 1 ? "schedule" : "schedules"}, turned off`)))
+        .children((tp.connectors ?? []).map((c) => chip(t, `Needs ${connectors[c] ?? c}`)))
+        .child(chip(t, "Set up in first chat"))] : []),
+      ...(skills.length > 0 ? [h_flex().w_full().flex_wrap().gap(SPACE.xs).children(skills.map((s) => {
+        const off = v.skillsOff.has(s);
+        return button(`skill-${s}`, s, t, (cx) => { if (off) v.skillsOff.delete(s); else v.skillsOff.add(s); cx.notify(); },
+          { size: "sm", icon: off ? "circle" : "check", selected: !off, say: `Skill ${s}, ${off ? "off" : "on"}` });
+      }))] : []),
+      pair(choose("new-agent", "Runs with", v.menus.agent, v.agents.map((key) => [key, S.agentName(key)]), f.agent, pickAgent),
+        ...(S.AGENTS[f.agent] != null ? [choose("new-model", "Model", v.menus.model, models, f.model, set("model"))] : [])),
+      pair(...(efforts ? [choose("new-effort", "Effort", v.menus.effort, efforts, f.effort, set("effort"))] : []),
+        choose("new-perm", "Permission", v.menus.perm, S.PERMISSIONS.map(([key, text, hint]) => [key, text, hint]), f.permission, set("permission"))),
+      words(t, `Runs on this computer. Folder: ~/.herdr/bots/${name ? slugify(name) : "{name}"}`),
+      ...(v.note ? [problem(t, v.note)] : []),
+      ...setupCard(v, t, "new"),
+    ],
+    lead: button("to-templates", "Template", t, () => replaceWith("templates"), { kind: "ghost" }),
+    actions: [cancel("cancel", t), button("create", "Create", t, (cx) => create(v, cx), { kind: "primary", loading: v.busy })],
+  });
 }
 
 // ---- Bot templates ----
@@ -255,53 +282,39 @@ function renderTemplates(v, t) {
   const typed = v.search.value().trim(), q = typed.toLowerCase();
   const list = v.list.filter((x) => (v.category === "all" || x.category === v.category) && (!q || x.name.toLowerCase().includes(q) || x.line.toLowerCase().includes(q)));
   const cur = list.find((x) => x.id === v.at) ?? list[0] ?? null;
-  const use = (x) => { close(); newBotDialog(x.id); };
+  const use = (x) => replaceWith(`newfrom-${x.id}`);
+  const blank = () => replaceWith("new");
   const face = (x, size) => picture(MASCOTS.includes(x.mascot) ? x.mascot : MASCOTS[0], TILES[Math.max(0, MASCOTS.indexOf(x.mascot)) % 8][1], size);
-  const part = (title, text) => v_flex().gap(2).child(div().text_size(10.5).font_semibold().text_color(t.dim).child(title)).child(div().text_size(12.5).child(text));
-  return frame("templates", t)
-    .child(h_flex().h(48).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
-      .child(div().flex_1().text_size(15).font_semibold().child("Bot templates"))
-      .child(button("tpl-blank", "Blank bot", t, () => { close(); newBotDialog(); }))
-      .child(iconButton("tpl-close", "x", t, () => close())))
-    .child(h_flex().px(16).py(10).gap(8).flex_none().items_center()
-      .child(div().w(220).h(30).px(8).flex().flex_none().items_center().rounded(7).border_1().border_color(t.input).child(Input.new(v.search).h_full().w_full().text_size(12.5)))
-      .child(pills("tpl-cat", CATS, v.category, t, (key, cx) => { v.category = key; cx.notify(); })))
-    .child(h_flex().flex_1().min_h(0)
-      .child(v_flex().flex_1().min_w(0).h_full().overflow_y_scrollbar().px(10).pb(10).gap(2)
-        .when(!list.length && Boolean(v.loading), (el) => el.child(div().p(12).text_size(13).text_color(t.muted).child("Loading…")))
-        .when(!list.length && !v.loading, (el) => el.child(v_flex().p(12).gap(10).items_start()
-          .child(div().text_size(13).text_color(t.muted).child(typed ? `No templates match “${typed}”` : "No templates here."))
-          .when(Boolean(typed), (x) => x.child(h_flex().gap(8)
-            .child(button("tpl-blank-for", `Blank bot for “${typed.slice(0, 30)}”`, t, () => { close(); newBotDialog(); }, true))
-            .child(button("tpl-clear", "Clear search", t, (cx) => { v.search.set_value(""); cx.notify(); }))))))
-        .children(list.map((x) => h_flex().id(`tpl-${x.id}`).px(8).py(7).gap(10).flex_none().items_center().rounded(8).cursor_pointer()
-          .bg(cur?.id === x.id ? t.selected : CLEAR).hover((s) => s.bg(cur?.id === x.id ? t.selected : t.hover))
-          .on_click((_e, cx) => { v.at = x.id; cx.notify(); })
-          .child(face(x, 32))
-          .child(v_flex().flex_1().min_w(0)
-            .child(div().text_size(13).font_medium().truncate().child(x.name))
-            .child(div().text_size(12).text_color(t.muted).truncate().child(x.line))))))
-      .when(Boolean(cur), (el) => el.child(v_flex().w(330).flex_none().h_full().overflow_y_scrollbar().p(16).gap(12).border_l(1).border_color(t.border)
-        .child(h_flex().gap(10).items_center().child(face(cur, 44)).child(div().flex_1().min_w(0).text_size(15).font_semibold().child(cur.name)))
-        .child(div().text_size(12.5).text_color(t.muted).child(cur.firstChat))
-        .child(part("WATCHES", cur.watches)).child(part("DOES", cur.does)).child(part("REPORTS", cur.reports))
-        .when(cur.schedules.length > 0, (x) => x.child(part("SCHEDULES (TURNED OFF)", cur.schedules.map((s) => `${s.when}: ${s.what}`).join("\n"))))
-        .when(cur.events.length > 0, (x) => x.child(part("NEEDS EVENTS HERDR DOESN'T HAVE", cur.events.map((e) => e.name).join("\n"))))
-        .when(cur.skills.length > 0, (x) => x.child(part("SKILLS", cur.skills.join(", "))))
-        .child(v_flex().p(10).gap(4).rounded(8).bg(t.background).text_size(12).text_color(t.muted).children(cur.example.map((line) => div().child(line))))
-        .child(h_flex().child(button("tpl-use", "Use template", t, () => use(cur), true))))));
+  const part = (title, text) => v_flex().w_full().gap(SPACE.hair).child(div().text_size(TEXT.xs).font_semibold().text_color(tones(t).sub).child(title)).child(div().w_full().min_w(0).text_size(TEXT.sm).child(text));
+  const nothing = v.loading ? loadingState(t, { rows: 6, height: 44, id: "tpl-loading" })
+    : emptyState(t, { id: "tpl-none", icon: "search", title: typed ? `No templates match “${typed}”` : "No templates here.",
+      actions: typed ? [button("tpl-blank-for", `Blank bot for “${typed.slice(0, 30)}”`, t, blank, { kind: "primary" }),
+        button("tpl-clear", "Clear search", t, (cx) => { v.search.set_value(""); v.search.focus(); cx.notify(); })] : [] });
+  return frame(v, "templates", t, {
+    title: "Bot templates",
+    tools: [button("tpl-blank", "Blank bot", t, blank)],
+    top: [div().flex_1().min_w(180).child(entry(v, "tpl-search", v.search, t, { icon: "search", label: "Search templates" })),
+      div().w(200).flex_none().child(dropdown("tpl-cat", CATS, v.category, t, (key, cx) => { v.category = key; cx.notify(); }, { menu: v.catMenu, fill: true, label: "Category" }))],
+    body: list.length ? list.map((x) => listRow(`tpl-${x.id}`, t, { leading: face(x, 32), title: x.name, sub: x.line, selected: cur?.id === x.id, onPress: (cx) => { v.at = x.id; cx.notify(); } })) : [nothing],
+    aside: cur ? { width: Math.min(320, Math.floor(windowSize().width * 0.42)), children: [
+      h_flex().w_full().gap(SPACE.sm).items_center().child(face(cur, 44)).child(div().flex_1().min_w(0).text_size(TEXT.lg).font_semibold().child(cur.name)),
+      words(t, cur.firstChat),
+      part("Watches", cur.watches), part("Does", cur.does), part("Reports", cur.reports),
+      ...(cur.schedules.length ? [part("Schedules (turned off)", cur.schedules.map((s) => `${s.when}: ${s.what}`).join("\n"))] : []),
+      ...(cur.events.length ? [part("Needs events Herdr doesn’t have", cur.events.map((e) => e.name).join("\n"))] : []),
+      ...(cur.skills.length ? [part("Skills", cur.skills.join(", "))] : []),
+      v_flex().w_full().p(SPACE.sm).gap(SPACE.xs).rounded(RADIUS.md).bg(t.background).text_size(TEXT.sm).text_color(tones(t).sub).children(cur.example.map((line) => div().w_full().min_w(0).child(line))),
+    ] } : undefined,
+    actions: cur ? [button("tpl-use", "Use template", t, () => use(cur), { kind: "primary" })] : [],
+  });
 }
 
-// ---- a popup menu: items = [[label, command, danger?, hint?]]; a null command is greyed out ----
+// ---- a popup menu: items = [[label, command, danger?, hint?]]; a null command is greyed out (the first line: a heading) ----
 
 function renderMenu(v, t) {
-  const p = props() ?? {};
-  return v_flex().id("bots-menu").w_full().p(6).bg(t.popover).text_color(t.foreground).text_size(12.5)
-    .children((p.items ?? []).map(([text, command, danger, hint], n) => v_flex().id(`menu-${n}`).h(hint ? 46 : 30).px(9).justify_center().rounded(6)
-      .text_color(!command ? t.dim : danger ? t.ansi1 : t.foreground)
-      .when(Boolean(command), (el) => el.cursor_pointer().hover((s) => s.bg(t.selected)).on_click(() => { close(); run(`bots.${command}`); }))
-      .child(div().truncate().child(text))
-      .when(Boolean(hint), (el) => el.child(div().pl(14).text_size(11).text_color(t.dim).truncate().child(hint)))));
+  const items = menuRows(props()?.items);
+  return menuList("bots-menu", items, t, { menu: v.menu, frameless: true, fill: true, maxHeight: 2000, onClose: () => close(),
+    onPick: (x) => { close(); run(`bots.${x.key}`); } });
 }
 
 // ---- a question: one line or several ----
@@ -309,17 +322,12 @@ function renderMenu(v, t) {
 function renderAsk(v, t) {
   const p = props() ?? {}, value = v.text.value().trim();
   const over = p.max && value.length > p.max, ok = (value || !p.required) && !over;
-  return frame("bots-ask", t)
-    .child(head(p.title ?? "", t, p.detail))
-    .child(v_flex().px(20).pt(8).flex_1().min_h(0)
-      .when(Boolean(p.label), (el) => el.child(div().pb(5).text_size(11.5).text_color(t.dim).child(p.label)))
-      .child(p.lines ? div().p(10).rounded(8).border_1().border_color(over ? t.ansi1 : t.input).bg(t.background).child(Textarea.new(v.text).w_full().text_size(13)) : field(v.text, t))
-      .when(Boolean(p.hint) || over, (el) => el.child(div().pt(6).text_size(11.5).text_color(over ? t.ansi1 : t.dim).child(over ? `Keep it to ${p.max} characters.` : p.hint))))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
-      .child(button("ask-no", p.cancel ?? "Cancel", t, () => close()))
-      .child(h_flex().id("ask-yes").h(26).px(10).flex_none().items_center().rounded(7).border_1().border_color(p.danger ? t.ansi1 : t.solid).bg(p.danger ? t.ansi1 : t.solid)
-        .text_color(p.danger ? "#ffffff" : t.solid_foreground).text_size(12).font_medium().when(ok, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)).on_click(() => answer(value)))
-        .when(!ok, (el) => el.opacity(0.45)).child(p.ok ?? "Save")));
+  const input = entry(v, "ask-text", v.text, t, { area: Boolean(p.lines), label: p.label ?? p.title, error: over ? `Keep it to ${p.max} characters.` : undefined });
+  return frame(v, "bots-ask", t, {
+    title: p.title ?? "", detail: p.detail, fit: 400,
+    body: [p.label ? field(t, p.label, input) : input, ...(p.hint && !over ? [words(t, p.hint)] : [])],
+    actions: [cancel("ask-no", t, p.cancel ?? "Cancel"), button("ask-yes", p.ok ?? "Save", t, () => { if (ok) answer(value); }, { kind: p.danger ? "destroy" : "primary", disabled: !ok })],
+  });
 }
 
 // ---- Snooze until ----
@@ -330,19 +338,19 @@ function renderSnooze(v, t) {
   let at = Number.isFinite(typed) ? typed : NaN;
   if (Number.isFinite(at) && at <= Date.now()) at += 86400000 * Math.ceil((Date.now() - at) / 86400000 + 0.0001); // a time already past rolls forward
   const ok = Number.isFinite(at) && at - Date.now() <= 366 * 86400000;
-  return frame("bots-snooze", t)
-    .child(head("Snooze until", t, p.title))
-    .child(v_flex().px(14).pt(6).gap(2).flex_1().min_h(0)
-      .children(snoozePresets(now, true).map((s) => h_flex().id(`snooze-${s.key}`).h(34).px(8).gap(8).flex_none().items_center().rounded(7).cursor_pointer().hover((x) => x.bg(t.hover))
-        .on_click(() => answer(s.at)).child(ic("clock", 13, t.muted)).child(div().flex_1().child(s.label)).child(div().text_size(12).text_color(t.dim).child(whenLabel(s.at)))))
-      .child(div().px(8).pt(12).pb(5).text_size(11.5).text_color(t.dim).child("Custom time"))
-      .child(h_flex().px(8).gap(8).items_center()
-        .child(div().w(130).child(field(v.date, t, 30))).child(div().w(84).child(field(v.time, t, 30)))
-        .child(div().flex_1().text_size(12).text_color(ok ? t.muted : t.ansi1).child(ok ? whenLabel(at) : Number.isFinite(at) ? "At most a year from now." : "A date and a time, like 2026-12-01 09:00.")))
-      .child(div().px(8).pt(6).text_size(11.5).text_color(t.dim).child("Snoozing hides the item until then. The bot is not told.")))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
-      .child(button("snooze-no", "Cancel", t, () => close()))
-      .child(button("snooze-yes", "Snooze", t, () => { if (ok) answer(at); }, true)));
+  const says = ok ? upcoming(at) : Number.isFinite(at) ? "At most a year from now." : "A date and a time, like 2026-12-01 09:00.";
+  return frame(v, "bots-snooze", t, {
+    title: "Snooze until", detail: p.title, fit: 420,
+    body: [
+      snoozePresets(now, true).map((s) => listRow(`snooze-${s.key}`, t, { leading: ic("clock", 14, t.muted), title: s.label, meta: upcoming(s.at), say: `${s.label}, ${upcoming(s.at)}`, onPress: () => answer(s.at) })),
+      field(t, "Custom time", h_flex().w_full().flex_wrap().gap(SPACE.sm).items_center()
+        .child(div().w(140).child(entry(v, "snooze-date", v.date, t, { label: "Date" })))
+        .child(div().w(96).child(entry(v, "snooze-time", v.time, t, { label: "Time" })))
+        .child(div().flex_1().min_w(120).text_size(TEXT.sm).text_color(ok ? tones(t).sub : tones(t).danger).child(says))),
+      words(t, "Snoozing hides the item until then. The bot is not told."),
+    ],
+    actions: [cancel("snooze-no", t), button("snooze-yes", "Snooze", t, () => { if (ok) answer(at); }, { kind: "primary", disabled: !ok })],
+  });
 }
 
 // ---- a group's members ----
@@ -370,42 +378,45 @@ function renderGroup(v, t) {
     });
     cx.notify();
   };
-  return frame("bots-group", t)
-    .on_key_down((e, cx) => { if (e.key === "tab" && suggestion && !name) { v.gName.set_value(suggestion); cx.notify(); } })
-    .child(head(edit ? "Manage members" : "New group", t, "Bots in a group share one room."))
-    .child(h_flex().py(8).flex_none().justify_center().child(picked.length ? faces(picked, 112, t, t.surface) : div().size(112).rounded(24).bg(t.background)))
-    .child(v_flex().px(20).flex_none()
-      .child(field(v.gName, t))
-      .when(Boolean(suggestion) && name !== suggestion, (el) => el.child(h_flex().id("group-suggest").pt(5).gap(6).items_center().cursor_pointer().text_size(11.5).text_color(t.muted)
-        .on_click((_e, cx) => { v.gName.set_value(suggestion); cx.notify(); }).child(`Use “${suggestion}”`).child(div().px(4).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.dim).child("Tab"))))
-      .child(h_flex().pt(12).pb(5).items_center().child(div().flex_1().text_size(11.5).font_semibold().text_color(t.dim).child("Members")).child(div().text_size(11.5).text_color(t.dim).child(`${picked.length} picked`)))
-      .when(v.all.length > 10, (el) => el.child(div().pb(6).child(field(v.gFilter, t, 28)))))
-    .child(v_flex().px(14).flex_1().min_h(0).overflow_y_scrollbar().gap(2)
-      .when(Boolean(v.loading), (el) => el.child(div().px(6).py(8).text_size(12.5).text_color(t.muted).child("Loading…")))
-      .children(rows.map((b) => {
+  const suggest = suggestion && name !== suggestion;
+  // The picture gives way first: in a short window the members need the room.
+  const face = windowSize().height < 640 ? 48 : 88;
+  return frame(v, "bots-group", t, {
+    title: edit ? "Manage members" : "New group", detail: "Bots in a group share one room.",
+    onTab: (cx) => { if (suggestion && !v.gName.value().trim()) { v.gName.set_value(suggestion); cx.notify(); } },
+    top: [v_flex().w_full().gap(SPACE.sm)
+      .child(h_flex().w_full().justify_center().child(picked.length ? faces(picked, face, t, t.surface) : h_flex().size(face).items_center().justify_center().rounded(RADIUS.lg).bg(t.raised).child(ic("users", 28, t.dim))))
+      .child(entry(v, "group-name", v.gName, t, { label: "Group name" }))
+      // Its place is kept before there is a name to suggest: the members under it don't move.
+      .child(h_flex().id("group-suggest-slot").w_full().h(HEIGHT.sm).flex_none().gap(SPACE.sm).items_center()
+        .when(Boolean(suggest), (x) => x.child(button("group-suggest", `Use “${suggestion}”`, t, (cx) => { v.gName.set_value(suggestion); v.gName.focus(); cx.notify(); }, { kind: "ghost", size: "sm" })))
+        .when(Boolean(suggest) && !name, (x) => x.child(chip(t, "Tab"))))
+      .child(h_flex().w_full().items_center().text_size(TEXT.xs).font_semibold().text_color(tones(t).sub)
+        .child(div().flex_1().child("Members")).child(div().child(`${picked.length} picked`)))
+      .when(v.all.length > 10, (el) => el.child(entry(v, "group-filter", v.gFilter, t, { icon: "search", label: "Filter bots" })))],
+    body: [
+      ...(v.loading ? [loadingState(t, { rows: 3, height: 44, id: "group-loading" })] : []),
+      rows.map((b) => {
         const on = v.picked.includes(b.slug);
-        return h_flex().id(`group-${b.slug}`).h(44).px(6).gap(10).flex_none().items_center().rounded(8).cursor_pointer().bg(on ? t.selected : CLEAR).hover((s) => s.bg(on ? t.selected : t.hover))
-          .on_click((_e, cx) => { v.picked = on ? v.picked.filter((s) => s !== b.slug) : [...v.picked, b.slug]; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); })
-          .child(picture(lookOf(b), 30))
-          .child(v_flex().flex_1().min_w(0).child(div().text_size(13).font_medium().truncate().child(b.name)).child(div().text_size(12).text_color(t.muted).truncate().child(v.purpose[b.slug] || " ")))
-          .when(on, (el) => el.child(ic("check", 14, t.accent)));
-      })))
-    .when(Boolean(lost), (el) => el.child(div().px(20).pt(6).text_size(11.5).text_color(t.muted).child(`Removing ${lost.name} changes Replies to Only when mentioned.`)))
-    .when(Boolean(v.note), (el) => el.child(div().px(20).pt(6).text_size(12).text_color(t.ansi1).child(v.note)))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().items_center()
-      .when(edit, (el) => el.child(h_flex().id("group-delete").h(26).px(8).items_center().rounded(7).cursor_pointer().text_size(12).text_color(t.ansi1).hover((s) => s.bg(t.hover))
-        .on_click(() => { close(); run(`bots.gdelete-${v.group.id}`); }).child("Delete group")))
-      .child(div().flex_1().text_size(12).text_color(t.dim).child(hint))
-      .child(button("group-no", "Cancel", t, () => close()))
-      .child(button("group-yes", v.busy ? "Saving…" : edit ? "Save" : "Create", t, save, true).when(Boolean(hint) || !changed, (el) => el.opacity(0.45))));
+        return listRow(`group-${b.slug}`, t, { leading: picture(lookOf(b), 30), title: b.name, sub: v.purpose[b.slug] || " ", selected: on,
+          trailing: on ? ic("check", 14, t.accent) : undefined, reserve: 20, say: `${b.name}, ${on ? "picked" : "not picked"}`,
+          onPress: (cx) => { v.picked = on ? v.picked.filter((s) => s !== b.slug) : [...v.picked, b.slug]; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); } });
+      }),
+      ...(lost ? [words(t, `Removing ${lost.name} changes Replies to Only when mentioned.`)] : []),
+      ...(v.note ? [problem(t, v.note)] : []),
+    ],
+    lead: edit ? button("group-delete", "Delete group", t, () => { close(); run(`bots.gdelete-${v.group.id}`); }, { kind: "danger" }) : undefined,
+    hint: hint || undefined,
+    actions: [cancel("group-no", t), button("group-yes", edit ? "Save" : "Create", t, save, { kind: "primary", loading: v.busy, disabled: Boolean(hint) || !changed })],
+  });
 }
 
 // ---- the last tidy-up, reviewed ----
 
 function renderReview(v, t) {
   const s = v.tidy?.summary, b = v.who;
-  const group = (title, lines) => (lines.length ? v_flex().gap(4).child(div().text_size(11.5).font_semibold().text_color(t.dim).child(title))
-    .children(lines.map((l) => div().pl(8).text_size(12.5).text_color(t.foreground).child(l))) : div());
+  const group = (title, lines) => (lines.length ? [v_flex().w_full().gap(SPACE.xs).child(div().text_size(TEXT.xs).font_semibold().text_color(tones(t).sub).child(title))
+    .children(lines.map((l) => div().w_full().min_w(0).pl(SPACE.sm).text_size(TEXT.sm).child(l)))] : []);
   const strip = (l) => (M.looksSecret(l) ? "(a secret-looking line)" : String(l).replace(/^\s*[-*]\s+/, ""));
   const tidied = s ? [
     ...s.replaced.map((l) => `Marked replaced: ${strip(l)}`),
@@ -416,24 +427,27 @@ function renderReview(v, t) {
     if (v.busy) return;
     v.busy = true;
     cx.spawn(async (cx) => {
-      try { await M.undo(b, v.tidy.historyId); v.note = "Undone: MEMORY.md has its lines back."; v.row = { ...v.row, undone: true }; }
+      try { await M.undo(b, v.tidy.historyId); v.note = "Undone: MEMORY.md has its lines back."; v.row = { ...v.row, undone: true }; v.dlg.start.focus(); }
       catch (e) { v.note = String(e?.message ?? e); }
       v.busy = false;
       cx.notify();
     });
+    cx.notify();
   };
-  return frame("bots-review", t)
-    .child(head("Last night’s tidy-up", t, v.loading ? "Loading…" : v.tidy?.last ? `${b?.name ?? ""} · ${dayTime(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : "It hasn’t tidied yet."))
-    .child(v_flex().px(20).pt(10).gap(14).flex_1().min_h(0).overflow_y_scrollbar()
-      .when(Boolean(s), (el) => el.child(group("Learned from chats", (s?.learned ?? []).map(strip))).child(group("Tidied", tidied)))
-      .when(Boolean(s) && !(s.learned ?? []).length && !tidied.length, (el) => el.child(div().text_size(12.5).text_color(t.muted).child("Nothing needed changing.")))
-      .when(Boolean(v.tidy?.note), (el) => el.child(div().text_size(12).text_color(t.muted).child(v.tidy.note)))
-      .when(Boolean(v.note), (el) => el.child(div().text_size(12).text_color(t.muted).child(v.note))))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().items_center()
-      .when(Boolean(v.row) && !v.row.undone, (el) => el.child(button("review-undo", "Undo tidy-up", t, undo)))
-      .child(button("review-history", "Open history", t, () => { close(); if (b) openPanel({ slug: b.slug, side: "memory", memory: "history" }, b.name); }))
-      .child(div().flex_1())
-      .child(button("review-done", "Done", t, () => close(), true)));
+  return frame(v, "bots-review", t, {
+    title: "Last night’s tidy-up", fit: 360,
+    detail: v.loading ? "Loading…" : v.tidy?.last ? `${b?.name ?? ""} · ${dayTime(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : "It hasn’t tidied yet.",
+    body: [
+      ...(s ? [...group("Learned from chats", (s.learned ?? []).map(strip)), ...group("Tidied", tidied)] : []),
+      ...(s && !(s.learned ?? []).length && !tidied.length ? [words(t, "Nothing needed changing.")] : []),
+      ...(v.tidy?.note ? [words(t, v.tidy.note)] : []),
+      ...(v.note ? [words(t, v.note)] : []),
+    ],
+    lead: h_flex().gap(SPACE.sm)
+      .when(Boolean(v.row) && !v.row.undone, (el) => el.child(button("review-undo", "Undo tidy-up", t, undo, { loading: v.busy })))
+      .child(button("review-history", "Open history", t, () => { close(); if (b) openPanel({ slug: b.slug, side: "memory", memory: "history" }, b.name); }, { kind: "ghost" })),
+    actions: [button("review-done", "Done", t, () => close(), { kind: "primary" })],
+  });
 }
 
 // ---- handing a space to a bot ----
@@ -467,21 +481,21 @@ export function handOver(v, cx) {
 function renderHand(v, t) {
   const { space, agents } = handed(v);
   const about = !agents.length ? "It has no agents running." : agents.length === 1 ? "Its agent keeps running and works for the bot." : `Its ${agents.length} agents keep running and work for the bot.`;
-  return frame("bots-hand", t)
-    .child(head(space ? `Hand ${space.name} to a bot` : "Hand a space to a bot", t, about))
-    .child(v_flex().px(20).pt(8).gap(4).flex_1().min_h(0).overflow_y_scrollbar()
-      .child(div().pb(2).text_size(11.5).text_color(t.dim).child("Space"))
-      .child(pills("hand-space", spaces().slice(0, 12).map((s) => [s.id, s.name]), v.space ?? "", t, (key, cx) => { v.space = key; cx.notify(); }))
-      .child(div().pt(10).pb(2).text_size(11.5).text_color(t.dim).child(v.loading ? "Bot · Loading…" : "Bot"))
-      .children(v.all.map((b) => h_flex().id(`hand-${b.slug}`).h(40).px(6).gap(10).flex_none().items_center().rounded(8).cursor_pointer().bg(v.to === b.slug ? t.selected : CLEAR)
-        .hover((s) => s.bg(v.to === b.slug ? t.selected : t.hover)).on_click((_e, cx) => { v.to = b.slug; cx.notify(); })
-        .child(picture(lookOf(b), 26)).child(div().flex_1().min_w(0).truncate().child(b.name)).when(v.to === b.slug, (el) => el.child(ic("check", 14, t.accent)))))
-      .child(div().pt(10).pb(5).text_size(11.5).text_color(t.dim).child("What should it do with this? (optional)"))
-      .child(field(v.goal, t))
-      .when(Boolean(v.note), (el) => el.child(div().pt(6).text_size(12).text_color(t.ansi1).child(v.note))))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
-      .child(button("hand-no", "Cancel", t, () => close()))
-      .child(button("hand-yes", v.busy ? "Handing over…" : "Hand over", t, (cx) => handOver(v, cx), true)));
+  const all = spaces();
+  return frame(v, "bots-hand", t, {
+    title: space ? `Hand ${space.name} to a bot` : "Hand a space to a bot", detail: about, fit: 380,
+    body: [
+      field(t, "Space", all.length ? dropdown("hand-space", all.map((s) => [s.id, s.name]), v.space ?? "", t, (key, cx) => { v.space = key; cx.notify(); }, { menu: v.spaceMenu, fill: true, label: "Space" })
+        : words(t, "No space is open.")),
+      div().text_size(TEXT.xs).font_semibold().text_color(tones(t).sub).child(v.loading ? "Bot · Loading…" : "Bot"),
+      v.all.map((b) => listRow(`hand-${b.slug}`, t, { leading: picture(lookOf(b), 24), title: b.name, selected: v.to === b.slug, reserve: 20,
+        trailing: v.to === b.slug ? ic("check", 14, t.accent) : undefined, say: `${b.name}, ${v.to === b.slug ? "picked" : "not picked"}`,
+        onPress: (cx) => { v.to = b.slug; cx.notify(); } })),
+      field(t, "What should it do with this? (optional)", entry(v, "hand-goal", v.goal, t, { label: "What should it do with this?" })),
+      ...(v.note ? [problem(t, v.note)] : []),
+    ],
+    actions: [cancel("hand-no", t), button("hand-yes", "Hand over", t, (cx) => handOver(v, cx), { kind: "primary", loading: v.busy, disabled: !space || !v.to })],
+  });
 }
 
 // ---- a bot from another app ----
@@ -498,35 +512,35 @@ function renderImport(v, t) {
     });
     cx.notify();
   };
-  const step = (n, title) => h_flex().gap(8).items_center().child(h_flex().size(18).rounded(18).flex_none().items_center().justify_center().bg(t.background).text_size(10.5).text_color(t.muted).child(String(n))).child(div().text_size(12.5).font_semibold().child(title));
-  return frame("bots-import", t)
-    .child(head("Bring a bot from another app", t, "The new bot reads the old one's files itself in its first turn, and tells you what it brought over."))
-    .child(v_flex().px(20).pt(10).gap(8).flex_1().min_h(0).overflow_y_scrollbar()
-      .child(step(1, "Paste this message into the old bot"))
-      .child(div().p(10).rounded(8).bg(t.background).text_size(12).text_color(t.muted).child(EXPORT_PROMPT))
-      .child(h_flex().child(button("import-copy", v.copied ? "Copied" : "Copy message", t, (cx) => cx.spawn(async (cx) => { v.copied = await copyWorked(EXPORT_PROMPT); cx.notify(); }))))
-      .child(step(2, "Choose the folder it made, and paste its reply"))
-      .child(h_flex().gap(8).items_center()
-        .child(button("import-folder", v.folder ? "Change folder…" : "Choose folder…", t, (cx) => {
-          if (v.picking) return; // one folder dialog at a time
-          v.picking = true;
-          cx.spawn(async (cx) => {
-            try {
-              const from = await pickFolder({ prompt: "Choose the old bot's export folder" });
-              if (from) { v.folder = from; if (!v.iName.value().trim()) v.iName.set_value(nameFromExport(from)); }
-            } catch (e) { v.note = `Couldn't choose a folder: ${e?.message ?? e}`; }
-            v.picking = false;
-            cx.notify();
-          });
-        }))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(v.folder ? v.folder.replace(home(), "~") : "~/Downloads/<its name>-export")))
-      .child(div().p(10).rounded(8).border_1().border_color(t.input).bg(t.background).child(Textarea.new(v.iReply).w_full().text_size(12.5)))
-      .child(div().pt(2).text_size(11.5).text_color(t.dim).child("Name of the new bot"))
-      .child(field(v.iName, t))
-      .when(Boolean(v.note), (el) => el.child(div().text_size(12).text_color(t.ansi1).child(v.note))))
-    .child(h_flex().px(20).pb(18).pt(10).gap(8).flex_none().justify_end()
-      .child(button("import-no", "Cancel", t, () => close()))
-      .child(button("import-yes", v.busy ? "Bringing it over…" : "Create bot", t, go, true).when(!v.folder || !name, (el) => el.opacity(0.45))));
+  const step = (n, title) => h_flex().w_full().gap(SPACE.sm).items_center().child(h_flex().size(18).rounded(18).flex_none().items_center().justify_center().bg(t.background).text_size(TEXT.xs).text_color(tones(t).sub).child(String(n))).child(div().flex_1().min_w(0).text_size(TEXT.md).font_semibold().child(title));
+  const choose = (cx) => {
+    if (v.picking) return; // one folder dialog at a time
+    v.picking = true;
+    cx.spawn(async (cx) => {
+      try {
+        const from = await pickFolder({ prompt: "Choose the old bot's export folder" });
+        if (from) { v.folder = from; if (!v.iName.value().trim()) v.iName.set_value(nameFromExport(from)); }
+      } catch (e) { v.note = `Couldn't choose a folder: ${e?.message ?? e}`; }
+      v.picking = false;
+      cx.notify();
+    });
+  };
+  return frame(v, "bots-import", t, {
+    title: "Bring a bot from another app", detail: "The new bot reads the old one's files itself in its first turn, and tells you what it brought over.", fit: 460,
+    body: [
+      step(1, "Paste this message into the old bot"),
+      div().w_full().min_w(0).p(SPACE.sm).rounded(RADIUS.md).bg(t.background).text_size(TEXT.sm).text_color(tones(t).sub).child(EXPORT_PROMPT),
+      h_flex().w_full().child(button("import-copy", v.copied ? "Copied" : "Copy message", t, (cx) => cx.spawn(async (cx) => { v.copied = await copyWorked(EXPORT_PROMPT); cx.notify(); }), { icon: "copy" })),
+      step(2, "Choose the folder it made, and paste its reply"),
+      h_flex().w_full().flex_wrap().gap(SPACE.sm).items_center()
+        .child(button("import-folder", v.folder ? "Change folder…" : "Choose folder…", t, choose, { icon: "folder" }))
+        .child(div().flex_1().min_w(160).text_size(TEXT.sm).text_color(tones(t).sub).child(v.folder ? v.folder.replace(home(), "~") : "~/Downloads/<its name>-export")),
+      entry(v, "import-reply", v.iReply, t, { area: true, label: "What the old bot replied" }),
+      field(t, "Name of the new bot", entry(v, "import-name", v.iName, t, { label: "Name of the new bot" })),
+      ...(v.note ? [problem(t, v.note)] : []),
+    ],
+    actions: [cancel("import-no", t), button("import-yes", "Create bot", t, go, { kind: "primary", loading: v.busy, disabled: !v.folder || !name })],
+  });
 }
 
 export { notify };
