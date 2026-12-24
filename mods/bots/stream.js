@@ -1,0 +1,393 @@
+// A Claude bot's reply while it is being written.
+//
+// Claude Code (2.1.152 and on) gives each batch of finished lines to a MessageDisplay hook. A chat is
+// started with a settings file of the mod's own whose hook puts every batch in a new file of its own;
+// this reads those files and shows a message only while the saved conversation doesn't hold it. No node:
+// the hook is a few lines of sh. Without it (an older Claude, hooks switched off, another agent, a
+// chat started before this) nothing is written and a reply arrives whole, as before.
+//
+// Everything it writes is under ~/.herdr/bots-stream, a folder nothing else uses, one folder a chat,
+// <slug>/<chat>/ (names encoded by `safe`):
+//   <prompt>.<n>   one batch of the turn answering that prompt, n from 0, made once and never added to.
+//                  Claude Code may run several hooks at once; none of them shares a file.
+//   head           the prompt of the last batch; its time is when the chat last wrote.
+//   settings.json  what the chat was started with.
+// A batch file whose text has gone holds "x". An emptied file keeps its name, so numbers go on from it.
+// Cleaning up only ever touches files with these names, at this depth.
+//
+// Text goes when its turn ends (Stop). A turn cut short has no Stop: its text goes when the next turn
+// writes or ends, when a poll finds the chat idle for a while, when the chat starts again or is closed
+// or removed, or by a sweep once the chat has been quiet ten minutes. No process is left behind to do it.
+//
+// For the view:
+//   const v = await poll(b, chat, items, { busy })  on a timer under five seconds while a chat is shown.
+//       items: what S.transcript gave last; busy: the chat is working. v: another number when partial()
+//       may answer differently; each reader keeps the last it saw and draws again when it differs.
+//       Nothing is given up on until polls have found the chat not working for five seconds.
+//   partial(b, chat, items)  [{ id, text, done }], oldest first: what to draw after `items`. Give it the
+//       very items being drawn, in the same frame: then a reply is never on screen twice.
+// Removing is done already: store.js calls clear() for New chat, Close and Remove.
+
+import { home, readTextFile, writeTextFile } from "herdr";
+import { exec, find, IS_WINDOWS } from "./win.js";
+import { quiet } from "./bot.js";
+
+const SINCE = [2, 1, 152]; // the first Claude Code with MessageDisplay; an older one warns about it at every start
+const GONE_AFTER = 5000; // idle this long and still not in the conversation: it was never saved
+const AWAY = 5000; // no look for this long: the chat was not being shown
+const TRIES = 20; // numbers a batch tries past the free one, taken by hooks running at the same time
+const MOST = 2000; // batches of one turn that are kept
+
+// Only these are ever emptied or removed. $d: a chat's folder, bots-stream/<slug>/<chat> and no deeper.
+const CHAT = `case $d in */.herdr/bots-stream/*/*/*) exit 0 ;; */.herdr/bots-stream/?*/?*) ;; *) exit 0 ;; esac
+`;
+// $1 is a batch file: <prompt>.<n>, a plain file.
+const BATCH = `batch() {
+  f=\${1##*/}
+  case $f in *.*) ;; *) return 1 ;; esac
+  case \${f%.*} in ""|*[!0-9A-Za-z-]*) return 1 ;; esac
+  case \${f##*.} in ""|*[!0-9]*) return 1 ;; esac
+  [ -f "$1" ] && [ ! -L "$1" ]
+}
+`;
+
+// What both hooks read first: their input into $j, its prompt's id into $p.
+const INPUT = `j=
+while IFS= read -r l || [ -n "$l" ]; do j=$j$l; done
+p=\${j#*'"prompt_id":"'}
+p=\${p%%'"'*}
+case $p in ''|*[!0-9A-Za-z-]*) exit 0 ;; esac
+`;
+// Claude Code waits for a MessageDisplay hook before it shows the lines, and nothing it does may reach
+// the terminal. $1: the chat's folder, with a space after it (see `arg`). Builtins only. `head` is
+// written first, so that text is never there without its time. A number is claimed with an empty file,
+// then written: a write that fails leaves that one file.
+export const HOOK = `exec >/dev/null 2>&1
+PATH=/usr/bin:/bin:$PATH
+umask 077
+d=\${1% }
+${CHAT}[ -d "$d" ] || exit 0
+${INPUT}case $j in *'"agent_id":"'*) exit 0 ;; esac
+s=\${j#*'"transcript_path":"'}
+n=0
+if [ -e "$d/$p.0" ]; then
+  h=1
+  while [ -e "$d/$p.$h" ]; do h=$((h * 2)); done
+  n=$((h / 2))
+  while [ $((h - n)) -gt 1 ]; do
+    m=$(((n + h) / 2))
+    if [ -e "$d/$p.$m" ]; then n=$m; else h=$m; fi
+  done
+  n=$h
+fi
+[ "$n" -lt ${MOST} ] || exit 0
+# A turn's first batch: what earlier turns left is saved by now (one cut short ran no Stop).
+if [ "$n" = 0 ]; then
+  ${BATCH}for x in "$d"/*; do
+    case \${x##*/} in "$p".*) continue ;; esac
+    batch "$x" && echo x > "$x"
+  done
+fi
+printf '%s\\n' "$p" > "$d/head"
+set -C
+t=0
+until true > "$d/$p.$n"; do
+  [ -e "$d/$p.$n" ] && [ "$t" -lt ${TRIES} ] || exit 0
+  n=$((n + 1))
+  t=$((t + 1))
+done
+set +C
+printf '{"transcript_path":"%s","turn_id":"%s\\n' "\${s%%'"'*}" "\${j#*'"turn_id":"'}" > "$d/$p.$n"
+exit 0
+`;
+// The turn is over and the conversation holds it: the reply doesn't stay in a second place. Only the
+// files of its own prompt are emptied, so a queued turn that has begun keeps its own. Run async: Claude
+// Code names a Stop hook it waits for in its spinner. It may start before the last batch's hook has
+// written, so it gives that a moment. What was there when it started is from this turn or an earlier one
+// (one cut short, whose text nothing else may have taken), and is emptied too; older turns' emptied
+// files are removed.
+export const STOP = `exec >/dev/null 2>&1
+PATH=/usr/bin:/bin:$PATH
+d=\${1% }
+${CHAT}[ -d "$d" ] || exit 0
+set -- "$d"/*
+${INPUT}${BATCH}sleep 1
+for x in "$d/$p".* "$@"; do batch "$x" && echo x > "$x"; done
+set --
+for x in "$d"/*; do
+  batch "$x" || continue
+  case \${x##*/} in "$p".*) continue ;; esac
+  c=
+  IFS= read -r c < "$x"
+  [ "$c" = x ] && set -- "$@" "$x"
+done
+[ $# -eq 0 ] || rm -f -- "$@"
+exit 0
+`;
+
+// Git's sh reads an argument with no space in it as a pattern: ' [ ] { } in a path (O'Brien) would
+// change it. With a space it is taken as written; the scripts cut the space off again.
+const arg = (path) => `${path} `;
+
+// Any name as a folder name of letters, digits, _ - and ~ only: no two alike, and none a path or a
+// pattern to anything that reads it.
+const safe = (name) => String(name).replace(/[^A-Za-z0-9_-]/g, (c) => `~${c.charCodeAt(0).toString(16)}~`) || "~";
+const root = () => `${home()}/.herdr/bots-stream`.replace(/\\/g, "/");
+/** A chat's folder, and in it the settings that have its batches written. */
+export function filesOf(b, chat) {
+  const dir = `${root()}/${safe(b.slug)}/${safe(chat)}`;
+  return { dir, settings: `${dir}/settings.json` };
+}
+
+const hook = (sh, script, dir, more) => [{ hooks: [{ type: "command", command: sh, args: ["-c", script, "herdr-stream", arg(dir)], timeout: 5, ...more }] }];
+export const settingsFor = (sh, dir) => ({ hooks: { MessageDisplay: hook(sh, HOOK, dir), Stop: hook(sh, STOP, dir, { async: true }) } });
+
+// ---- what is left on disk ----
+
+// A chat's folder: this module's files in it, then the folder if that left it empty.
+const REMOVE_ONE = `${BATCH}remove() {
+  d=$1
+  set --
+  for x in "$d"/*; do
+    case \${x##*/} in head|settings.json) [ -f "$x" ] && set -- "$@" "$x" ;; *) batch "$x" && set -- "$@" "$x" ;; esac
+  done
+  [ $# -eq 0 ] || rm -f -- "$@"
+  [ ! -d "$d" ] || rmdir "$d" 2>/dev/null
+}
+`;
+const START = `d=\${1% }
+${CHAT}${REMOVE_ONE}remove "$d"
+d=\${1% }
+mkdir -p "$d" && chmod 700 "$d"`;
+const REMOVE = `d=\${1% }
+${CHAT}${REMOVE_ONE}remove "$d"
+exit 0`;
+const REMOVE_ALL = `s=\${1% }
+case $s in */.herdr/bots-stream/*/*) exit 1 ;; */.herdr/bots-stream/?*) ;; *) exit 1 ;; esac
+${REMOVE_ONE}for c in "$s"/*/; do [ -d "$c" ] && remove "\${c%/}"; done
+[ ! -d "$s" ] || rmdir "$s" 2>/dev/null
+exit 0`;
+const EMPTY = `d=\${1% }
+${CHAT}${BATCH}shift
+for p in "$@"; do
+  for x in "$d/$p".*; do
+    batch "$x" || continue
+    c=
+    IFS= read -r c < "$x"
+    case $c in '{'*) echo x > "$x" ;; esac
+  done
+done`;
+// A chat that has not written for ten minutes: a turn cut short, or a terminal that was ended, ran no
+// Stop. A turn still writing has a new `head` and keeps all it has; one silent for that long loses
+// what it wrote, which is saved by then. $1: bots-stream itself.
+const STALE = `r=\${1% }
+case $r in */.herdr/bots-stream) ;; *) exit 1 ;; esac
+find "$r" -mindepth 3 -maxdepth 3 -type f -name head -mmin +10 -exec sh -c '${BATCH}for h; do
+  for x in "\${h%/head}"/*; do
+    batch "$x" || continue
+    c=
+    IFS= read -r c < "$x"
+    [ "$c" = x ] || echo x > "$x"
+  done
+done' sh {} +`;
+
+const SWEEP_EVERY = 10 * 60000;
+let swept = 0;
+/** Empties the batches of chats gone quiet: at the app's start, then every ten minutes it is called in. */
+export async function sweep() {
+  if (Math.abs(Date.now() - swept) < SWEEP_EVERY) return; // either way: the clock may be set back
+  swept = Date.now();
+  await exec("sh", ["-c", STALE, "sh", arg(root())]);
+}
+
+/** Forgets a chat's reply and removes its files; with no chat, those of all the bot's chats. */
+export async function clear(b, chat) {
+  if (chat === undefined) {
+    for (const key of [...chats.keys()]) if (key.startsWith(`${b.slug}/`)) chats.delete(key);
+    await exec("sh", ["-c", REMOVE_ALL, "sh", arg(`${root()}/${safe(b.slug)}`)]);
+    return;
+  }
+  chats.delete(keyOf(b, chat));
+  await exec("sh", ["-c", REMOVE, "sh", arg(filesOf(b, chat).dir)]);
+}
+
+// ---- starting ----
+
+const versions = new Map(); // a claude's path -> [major, minor, patch]
+async function versionOf(claude) {
+  if (!versions.has(claude)) {
+    const m = /(\d+)\.(\d+)\.(\d+)/.exec((await exec(claude, ["--version"], { timeout: 10000 })).stdout);
+    if (!m) return null;
+    versions.set(claude, m.slice(1).map(Number));
+  }
+  return versions.get(claude);
+}
+const atLeast = (v, min) => Boolean(v) && (v[0] - min[0] || v[1] - min[1] || v[2] - min[2]) >= 0;
+
+// Claude Code reads only the last --settings it is given, so ours and one already there become one.
+async function together(value, ours, cwd) {
+  const inline = value.trim().startsWith("{");
+  const path = /^([A-Za-z]:)?[\\/]/.test(value) ? value : `${cwd}/${value}`;
+  const had = JSON.parse(inline ? value : await readTextFile(path));
+  const hooks = { ...had.hooks };
+  for (const [event, list] of Object.entries(ours.hooks)) hooks[event] = [...(hooks[event] ?? []), ...list];
+  return { ...had, hooks };
+}
+
+/**
+ * The command line that starts Claude for a chat, with the reply written as it comes. `argv` as it
+ * was when that can't be done; never throws, a chat starts either way.
+ */
+export async function launchArgs(b, chat, argv) {
+  try {
+    await sweep();
+    const sh = IS_WINDOWS ? await find("sh") : "/bin/sh";
+    if (!sh || !atLeast(await versionOf(argv[0]), SINCE)) return argv;
+    const { dir, settings: file } = filesOf(b, chat);
+    const end = argv.indexOf("--") < 0 ? argv.length : argv.indexOf("--");
+    const flags = argv.slice(0, end), rest = argv.slice(end);
+    let settings = settingsFor(sh, dir);
+    const at = flags.findIndex((a) => a === "--settings" || a.startsWith("--settings="));
+    if (at >= 0) {
+      const joined = flags[at].includes("=");
+      settings = await together(joined ? flags[at].slice(flags[at].indexOf("=") + 1) : flags[at + 1], settings, b.home);
+      flags.splice(at, joined ? 1 : 2);
+    }
+    // An empty folder: what an earlier run left is saved by now, or never will be.
+    chats.delete(keyOf(b, chat));
+    if ((await exec("sh", ["-c", START, "sh", arg(dir)])).code !== 0) return argv;
+    const text = JSON.stringify(settings), now = await readTextFile(file);
+    if (now !== text) await writeTextFile(file, text, now);
+    return [...flags, "--settings", file, ...rest];
+  } catch {
+    return argv;
+  }
+}
+
+// ---- reading ----
+
+const chats = new Map(); // "slug/chat" -> what is known of its reply
+const keyOf = (b, chat) => `${b.slug}/${chat}`;
+let changes = 0; // one count for all chats: a cleared chat's next number is not one a reader has had
+const fresh = () => ({ turns: new Map(), messages: new Map(), gone: new Set(), prompts: new Map(), left: false, idle: 0, polled: 0, late: false, said: "[]", version: ++changes });
+const keep = (map, most) => { while (map.size > most) map.delete(map.keys().next().value); };
+const read = async (path) => { try { return await readTextFile(path); } catch { return null; } };
+
+// The same words, however they are wrapped.
+const squash = (s) => String(s ?? "").replace(/\s+/g, "");
+
+function take(state, prompt, line, now) {
+  let d;
+  try { d = JSON.parse(line); } catch { return; }
+  if (typeof d?.message_id !== "string" || typeof d.delta !== "string" || !Number.isInteger(d.index)) return;
+  state.left = true;
+  if (state.gone.has(d.message_id)) return;
+  let m = state.messages.get(d.message_id);
+  if (!m) state.messages.set(d.message_id, (m = { id: d.message_id, prompt, session: String(d.transcript_path), parts: [], done: false, grew: now }));
+  if (m.parts[d.index] === undefined) { m.parts[d.index] = d.delta; m.grew = now; }
+  if (d.final) m.done = true;
+  keep(state.messages, 50);
+}
+// The turn's batch files, from where the last look got to. One still being written has no line end yet:
+// those after it are read now, and all of them again next time.
+async function readTurn(state, dir, prompt, now) {
+  let at = state.turns.get(prompt) ?? 0, waiting = false;
+  for (let i = at; i < MOST; i++) {
+    const line = await read(`${dir}/${prompt}.${i}`);
+    if (line === null) break;
+    if (!line.endsWith("\n")) { waiting = true; continue; }
+    take(state, prompt, line, now);
+    if (!waiting) at = i + 1;
+  }
+  state.turns.delete(prompt);
+  state.turns.set(prompt, at);
+}
+// From its first line up to the first batch that is missing.
+function textOf(m) {
+  let text = "";
+  for (let i = 0; i < m.parts.length && m.parts[i] !== undefined; i++) text += m.parts[i];
+  return quiet(text).text.trimEnd();
+}
+function drop(state, id) {
+  state.messages.delete(id);
+  state.gone.add(id);
+  keep(state.gone, 500);
+}
+
+// Text alone can't say which saved reply a message is: bots repeat themselves. But one saved above the
+// line of the message's own prompt is certainly not it, however late the hook was or the view looked.
+// $1: the session file, $2: the prompt. "found", then the replies above its line.
+const ABOVE = `awk -v p="\\"promptId\\":\\"$2\\"" 'index($0,p){f=1;exit} /"type":"assistant"/ && match($0,/"uuid":"[^"]*"/){u=u substr($0,RSTART+8,RLENGTH-9) "\\n"} END{if(f)printf "found\\n%s",u}' "\${1% }"`;
+async function lookUp(state) {
+  for (const m of [...state.messages.values()]) {
+    const known = state.prompts.get(m.prompt) ?? { older: null, tries: 0 };
+    if (known.older || known.tries >= 10) continue;
+    known.tries++;
+    state.prompts.set(m.prompt, known);
+    const [found, ...ids] = (await exec("sh", ["-c", ABOVE, "sh", arg(m.session), m.prompt], { timeout: 10000 })).stdout.split("\n");
+    if (found.trim() === "found") known.older = new Set(ids.map((l) => l.trim()));
+  }
+  keep(state.prompts, 20);
+}
+
+// Whether `items` may hold this message already. When that is in doubt, it does: a preview that is
+// missing is better than a reply shown twice.
+function held(state, m, words, items) {
+  if (words === "Noresponserequested.") return true;
+  const older = state.prompts.get(m.prompt)?.older;
+  return items.filter((i) => (i.kind === "text" || i.kind === "limit") && !older?.has(i.id.replace(/-\d+$/, "")))
+    .map((i) => squash(i.text)).join("").includes(words); // one message may be saved as several blocks
+}
+
+/** What is written and not in `items`: [{ id, text, done }]. */
+export function partial(b, chat, items = []) {
+  const state = chats.get(keyOf(b, chat)), shown = [];
+  for (const m of (!state?.late && state?.messages.values()) || []) { // nothing until a late look has sorted them
+    const text = textOf(m), words = squash(text);
+    if (words && !held(state, m, words, items)) shown.push({ id: m.id, text, done: m.done });
+  }
+  return shown;
+}
+
+/** Reads what has been written since. A number, another one once partial() may answer differently. */
+export async function poll(b, chat, items = [], { busy = false } = {}) {
+  const key = keyOf(b, chat), { dir } = filesOf(b, chat), now = Date.now();
+  const state = chats.get(key) ?? fresh();
+  chats.set(key, state);
+  state.late ||= now - state.polled >= AWAY;
+  const head = String((await read(`${dir}/head`)) ?? "").trim();
+  if (/^[0-9A-Za-z-]+$/.test(head) && !state.turns.has(head)) state.turns.set(head, 0);
+  // The last two turns seen: a late hook of the one before may have set `head` back.
+  for (const prompt of [...state.turns.keys()].slice(-2)) await readTurn(state, dir, prompt, now);
+  keep(state.turns, 4);
+  if (chats.get(key) !== state) return ++changes; // cleared meanwhile
+  // What finished while no one looked is saved, maybe further back than `items` reach, and a preview of
+  // it would sit under newer steps. Only a message still being written is kept: the newest.
+  if (state.late) {
+    const newest = [...state.messages.keys()].at(-1);
+    for (const m of [...state.messages.values()]) if (m.done || m.id !== newest) drop(state, m.id);
+    state.late = false;
+  }
+  await lookUp(state);
+  // One look that finds the chat idle gives nothing up: the status may flicker in a pause.
+  if (busy) state.idle = 0; else state.idle ||= now;
+  const rested = state.idle > 0 && now - state.idle >= GONE_AFTER;
+  // Let go of what is over: saved for good, or idle so long that it never will be.
+  for (const m of [...state.messages.values()]) {
+    const words = squash(textOf(m));
+    if ((words && (m.done || rested) && held(state, m, words, items)) || (rested && now - m.grew >= GONE_AFTER)) drop(state, m.id);
+  }
+  // A turn cut short has no Stop: once there is nothing left to show from its files, they are emptied.
+  if (rested && state.left && !state.messages.size) {
+    state.left = false;
+    await exec("sh", ["-c", EMPTY, "sh", arg(dir), ...state.turns.keys()]);
+  }
+  state.polled = Date.now();
+  // Not what `items` hide: each reader has its own, and knows when they change.
+  const said = JSON.stringify([...state.messages.values()].map((m) => [m.id, textOf(m), m.done, Boolean(state.prompts.get(m.prompt)?.older)]));
+  if (said !== state.said) {
+    state.said = said;
+    state.version = ++changes;
+  }
+  return state.version;
+}

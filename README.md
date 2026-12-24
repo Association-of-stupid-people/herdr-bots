@@ -115,12 +115,14 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 | A bot | `~/.herdr/bots/<slug>/` (`SOUL.md`, `MEMORY.md`, `items/`, `automations/`, `workers/`, ...) |
 | Your bot folders | `~/.herdr/bots-state/folders.json` (names and who is in them; no bot is moved on disk) |
 | The mod's own state for a bot | `~/.herdr/bots-state/<slug>/` |
+| A reply a Claude bot is writing, for a short while (see Safety notes) | `~/.herdr/bots-stream/<slug>/<chat>/` |
 | Group rooms | `~/.herdr/bot-groups/` |
 | Deleted bots | `~/.herdr/bots-removed/` (deleting moves the folder, it does not erase it) |
 
 ## Safety notes
 
 - A bot with **Full access** edits files and runs commands without asking. Give it only to bots you trust, with folders you are happy for them to change. The permission levels are in each bot's Settings.
+- A Claude bot's chat (Claude Code 2.1.152 or newer) is started with two hooks, `MessageDisplay` and `Stop`, in a settings file of the mod's own, so its reply can be read while it is written. Your Claude settings are not changed. The hooks put the finished lines of the reply in `~/.herdr/bots-stream/<slug>/<chat>/`. The text is removed about a second after a turn ends. A turn that ends without that (Esc, an error, its terminal ended) leaves its text there until the chat's next reply begins to be written, its next turn ends, or the chat is started again. In a chat left alone it goes at the first cleanup after 10 quiet minutes; a cleanup runs at most every 10 minutes, and only while a Bots sidebar or panel is open or when a bot chat starts, so **with the app closed it stays on disk**. Closing, removing or beginning the chat again removes it at once. If hooks are switched off, replies arrive whole.
 - Bots never get your secrets from this mod. Do not put API keys in `SOUL.md`, `MEMORY.md` or `tools.json`: those are plain files. The memory guard refuses lines that look like secrets, but it is a guard, not a vault.
 - *Look around* is switched off (since 0.2.0), until its read-only guard has had another security check.
 
