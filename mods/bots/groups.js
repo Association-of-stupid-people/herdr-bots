@@ -120,6 +120,10 @@ async function append(g, message) {
 const turnsPath = (g) => `${dirOf(g)}/turns.json`;
 /** The turns going on in the room: [{ bot, root, ask, at, by? }] (`ask`: this asking's own id, written in its prompt). */
 export async function turns(g) { try { return JSON.parse((await readTextFile(turnsPath(g))) ?? "[]"); } catch { return []; } }
+// Bots Stop caught at work whose asking is not noted yet ("group/bot" -> until when): settling their
+// turns now could show a note on the way as the reply. Let go after a while, should a read never end.
+const noting = new Map(), NOTING = 60000;
+let noted = Promise.resolve(); // their notes go into the group's file one after another, or one would undo another
 
 // ---- who a message is for ----
 
@@ -292,7 +296,7 @@ export async function tick(g, bots) {
     const b = bots.find((x) => x.slug === t.bot);
     if (!b || !g.members.includes(t.bot)) continue; // it left: its turn is dropped
     const st = statusOf(b, chat);
-    if (busy(st) || Date.now() - t.at < 8000) left.push(t); else over.push({ t, b });
+    if (busy(st) || Date.now() - t.at < 8000 || noting.get(`${g.id}/${t.bot}`) > Date.now()) left.push(t); else over.push({ t, b });
   }
   if (!over.length) return false;
   try { await writeTextFile(turnsPath(g), JSON.stringify(left), raw); } catch { return false; }
@@ -308,24 +312,24 @@ export async function tick(g, bots) {
 // What a bot itself said or did; anything else in its transcript came to it from outside.
 const ITS_OWN = new Set(["text", "step", "item", "limit", "error"]);
 /**
- * The answer of turn `t`: the last words after its own prompt (known by the asking's id, so no other
- * asking's words pass for it), up to a prompt that began another turn. `from`: where its prompt is
- * (-1: nowhere). Asked again while still at work, words with a tool call after them were only a note
- * on the way; with no others, `later`: one answer does for both and comes with that turn (`pending`:
- * the turns going on).
+ * What turn `t` said: the words after its own prompt (known by the asking's id, so no other asking's
+ * words pass for it), up to a prompt that began another turn. `from`: where its prompt is (-1:
+ * nowhere). `acted`: a tool call came after the last of the words. `again`: it was asked the next
+ * thing while still at work (`pending`: the turns going on). `interrupted`: Claude says it was stopped.
  */
 function answerOf(items, t, pending) {
   const mine = (i) => i.kind === "note" && i.text === "Asked in a group" && (t.ask ? i.ask === t.ask : !i.at || i.at >= t.at - 60000);
   let from = items.length - 1;
   while (from >= 0 && !mine(items[from])) from--;
-  let said = null, acted = false; // acted: a tool call came after `said`
+  const words = [];
+  let acted = false;
   if (from >= 0) for (const i of items.slice(from + 1)) {
-    if (i.kind === "text") { said = i; acted = false; }
+    if (i.kind === "text") { words.push(i.text); acted = false; }
     else if (i.kind === "step" || i.kind === "item") acted = true;
-    else if (i.queued) { if (i.ask && pending.some((x) => x !== t && x.bot === t.bot && x.ask === i.ask)) return { from, said: acted ? null : said, later: acted || !said }; }
-    else if (!ITS_OWN.has(i.kind)) break;
+    else if (i.queued) { if (i.ask && pending.some((x) => x !== t && x.bot === t.bot && x.ask === i.ask)) return { from, words, acted, again: true }; }
+    else if (!ITS_OWN.has(i.kind)) return { from, words, acted, interrupted: i.kind === "note" && i.text === "Interrupted" };
   }
-  return { from, said };
+  return { from, words, acted };
 }
 
 // One member's turn has ended.
@@ -333,20 +337,30 @@ async function settleTurn(g, bots, members, t, b, pending) {
   const chat = roomChat(g), line = (text) => append(g, { author: { bot: b.slug, name: b.name }, text, root: t.root, line: true });
   if (driverOf(b) === "screen") { await line(`${agentName(agentOf(b))} replies can't be read into a group: see its chat`); return; }
   const items = roomsOf(b).some((r) => r.id === chat) ? await transcript(b, chat) : [];
-  const { from, said, later } = answerOf(items, t, pending);
-  if (later) return;
-  const stoppedAt = (g.stopped ?? {})[t.bot] ?? 0;
-  if (!said) { await line(stoppedAt >= t.root ? "Stopped" : from < 0 && !statusOf(b, chat) ? "Didn't start. Send it again, or open its chat to see why" : "Ended its turn without a reply"); return; }
-  const reply = await append(g, { author: { bot: b.slug, name: b.name }, text: said.text.slice(-CONTEXT.reply), root: t.root, took: Date.now() - t.at });
+  const { from, words, acted, again, interrupted } = answerOf(items, t, pending);
+  if (again && !words.length) return; // one answer does for both, and comes with that turn
+  const now = await readGroup(g);
+  if (!words.length) { await line(interrupted || ((now.stopped ?? {})[t.bot] ?? 0) >= t.root ? "Stopped" : from < 0 && !statusOf(b, chat) ? "Didn't start. Send it again, or open its chat to see why" : "Ended its turn without a reply"); return; }
+  // Cut short with a tool call after its words, they may have been only a note on the way. They are
+  // shown as that, under their own post and not as its reply, and nobody is asked on their strength.
+  const stopped = interrupted || (acted && (now.cut ?? []).includes(t.ask));
+  const short = again ? acted && "Got another message while working." : stopped && "Stopped.";
+  if (short) {
+    const soFar = words.join("\n\n").slice(-CONTEXT.reply).replace(/^/gm, "> ");
+    await append(g, { author: { bot: b.slug, name: b.name }, text: `${short} Before that it had said:\n\n${soFar}`, root: t.root, partial: true });
+    return;
+  }
+  const said = words.at(-1);
+  const reply = await append(g, { author: { bot: b.slug, name: b.name }, text: said.slice(-CONTEXT.reply), root: t.root, took: Date.now() - t.at });
   // Hand-offs: each member its reply mentions, unless the room was stopped at or after this post.
   const all = await messages(g, CONTEXT.messages + 5);
   const rootPost = all.find((m) => m.seq === t.root && m.author === "owner") ?? reply;
-  const asked = mentionsOf(said.text, members.filter((m) => m.slug !== b.slug)).bots;
+  const asked = mentionsOf(said, members.filter((m) => m.slug !== b.slug)).bots;
   const next = [];
   // Bots that keep mentioning each other would go on for ever: after a few hand-offs under one post the room waits for the owner.
   const handed = all.filter((m) => m.root === t.root && m.line && / asked /.test(m.text)).length;
   if (asked.length && handed >= HANDOFFS) { if (handed === HANDOFFS) await line(`Paused after ${HANDOFFS} hand-offs. Reply to continue.`); return; }
-  for (const slug of mentionsOf(said.text, members).everyone ? [] : asked) {
+  for (const slug of mentionsOf(said, members).everyone ? [] : asked) {
     const target = members.find((m) => m.slug === slug);
     const fresh = await readGroup(g);
     if (!target || target.paused || ((fresh.stopped ?? {})[slug] ?? 0) >= t.root || ((fresh.stopped ?? {})[b.slug] ?? 0) >= t.root) continue;
@@ -364,10 +378,27 @@ async function readGroup(g) { try { return JSON.parse((await readTextFile(`${dir
  */
 export async function stop(g, bots, only) {
   const who = (only ? [only] : g.members).map((s) => bots.find((b) => b.slug === s)).filter(Boolean);
+  // Seen before anything ends them: who is at work, and the askings they could be on.
+  const atWork = who.filter((b) => busy(statusOf(b, roomChat(g)))), open = await turns(g);
+  for (const b of atWork) noting.set(`${g.id}/${b.slug}`, Date.now() + NOTING);
   await patchGroup(g, (d) => { d.stopped = { ...(d.stopped ?? {}) }; for (const b of who) d.stopped[b.slug] = d.seq ?? 0; });
-  let failed = null; // every member is tried, then the trouble is told
-  for (const b of who) { try { await interrupt(b, roomChat(g)); } catch (e) { failed = new Error(`${b.name}: ${e?.message ?? e}`); } }
-  if (failed) throw failed;
+  const ended = await Promise.allSettled(who.map((b) => interrupt(b, roomChat(g)))); // all at once
+  for (const b of atWork) noteCut(g, b, open); // not waited for: reading may be slow, or never end
+  const failed = ended.findIndex((r) => r.status === "rejected"); // every member is tried, then the trouble is told
+  if (failed >= 0) throw new Error(`${who[failed].name}: ${ended[failed].reason?.message ?? ended[failed].reason}`);
+}
+// Notes the asking a bot was on when Stop caught it: that turn is the one cut off, also where its
+// conversation won't say so. One whose turn had ended keeps its answer as its reply.
+async function noteCut(g, b, open) {
+  try {
+    const asks = new Set(open.filter((t) => t.bot === b.slug && t.ask).map((t) => t.ask)); // not one posted since
+    const on = (await transcript(b, roomChat(g))).reverse().find((i) => asks.has(i.ask));
+    if (!on) return;
+    const write = noted.then(() => patchGroup(g, (d) => { d.cut = [...(d.cut ?? []), on.ask].slice(-50); })); // more than one Stop can come before the room reads them
+    noted = write.catch(() => {});
+    await write;
+  } catch {} // unread: only what Claude says itself then tells that it was cut off
+  finally { noting.delete(`${g.id}/${b.slug}`); }
 }
 
 export { readJsonDir };

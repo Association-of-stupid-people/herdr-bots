@@ -4,15 +4,13 @@
 // reached. They stand on Linux whatever this machine is: `uname` says so, and PATH is fake.bin plus a
 // folder of the system's programs without those in BLOCKED. reset({ real: true }) sees the machine.
 import { spawn } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { own } from "./temps.mjs";
 
 export const fake = {};
-const temps = [];
-process.on("exit", () => { for (const dir of temps) try { rmSync(dir, { recursive: true, force: true }); } catch {} });
 
 // What would open a window or a dialog (a test then waits for ever), touch the clipboard, or make a
 // test depend on what the machine has installed. A test that needs one writes its own into fake.bin.
@@ -21,8 +19,7 @@ const BLOCKED = new Set(["osascript", "pbcopy", "pbpaste", "sips", "open", "xdg-
 let tools = null;
 function standIn() {
   if (tools) return tools;
-  tools = mkdtempSync(join(tmpdir(), "herdr-bots-tools-"));
-  temps.push(tools);
+  tools = mkdtempSync(join(own(), "tools-"));
   for (const dir of ["/usr/bin", "/bin"]) {
     for (const name of existsSync(dir) ? readdirSync(dir) : []) {
       if (BLOCKED.has(name)) continue;
@@ -52,12 +49,9 @@ export async function idle(timeout = process.platform === "linux" ? 10000 : 3000
 }
 
 export function reset(options = {}) {
-  let temp = mkdtempSync(join(tmpdir(), "herdr-bots-test-"));
-  // macOS's /var is a link to /private/var, and a program's `pwd` names the latter.
-  if (process.platform !== "win32") temp = realpathSync(temp);
-  temps.push(temp);
+  const temp = mkdtempSync(join(own(), "test-"));
   const home = join(temp, "home"), appHome = join(temp, "app"), bin = join(temp, "bin");
-  for (const dir of [home, appHome, bin]) mkdirSync(dir, { recursive: true });
+  for (const dir of [home, appHome, bin, join(temp, "tmp")]) mkdirSync(dir, { recursive: true });
   // The installed mods, as the app has them (templates.json, outfits.json, look-hook.sh).
   cpSync(fileURLToPath(new URL("../../mods/", import.meta.url)), join(appHome, "mods"), { recursive: true });
   for (const name of ["hc", "claude"]) {
@@ -106,13 +100,15 @@ export const home = () => { count("home"); return fake.home; };
 export const appHome = () => { count("appHome"); return fake.appHome; };
 
 function programEnv() {
-  const own = { HOME: fake.home, SHELL: "/bin/sh", LANG: "C.UTF-8", ...fake.env };
-  if (process.platform !== "win32") return { PATH: [fake.bin, ...(fake.real ? ["/usr/bin", "/bin"] : [standIn()])].join(delimiter), ...own };
+  // Their temp files too: the real tools leave folders behind.
+  const tmp = join(fake.temp, "tmp");
+  const set = { HOME: fake.home, SHELL: "/bin/sh", LANG: "C.UTF-8", TMPDIR: tmp, TMP: tmp, TEMP: tmp, ...fake.env };
+  if (process.platform !== "win32") return { PATH: [fake.bin, ...(fake.real ? ["/usr/bin", "/bin"] : [standIn()])].join(delimiter), ...set };
   // Windows needs its own variables to start anything; the Unix tools are Git's.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "PATH"));
   const git = join(env.ProgramFiles ?? "C:\\Program Files", "Git");
   const PATH = [fake.bin, join(git, "usr", "bin"), join(git, "cmd"), join(env.SystemRoot ?? "C:\\Windows", "System32")].join(delimiter);
-  return { ...env, PATH, USERPROFILE: fake.home, ...own };
+  return { ...env, PATH, USERPROFILE: fake.home, ...set };
 }
 
 // Windows finds programs by .exe, so the fake hc and claude (sh scripts) are answered here:

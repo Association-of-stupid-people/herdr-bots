@@ -4,11 +4,15 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fake, reset, mod, makeBot } from "./support/harness.mjs";
+import { fake, reset, mod, makeBot, exec, idle } from "./support/harness.mjs";
+
+const ASKED = "Got another message while working. Before that it had said:", STOPPED = "Stopped. Before that it had said:";
+/** What the group shows of a turn that was cut short: under its post, and not as its reply. */
+const soFar = (head, ...said) => `${head}\n\n${said.join("\n\n").replace(/^/gm, "> ")}`;
 
 let prompts;
 /** A group of one bot that is at its prompt, so each post is typed to it. */
-async function room() {
+async function room(posts = ["alpha question", "bravo question"]) {
   reset();
   const S = await mod("bots/store.js"), G = await mod("bots/groups.js");
   await makeBot("scout"); await makeBot("clerk"); // a group is two or more
@@ -44,9 +48,17 @@ async function room() {
     const asked = new Map(all.filter((m) => m.author === "owner").map((m) => [m.seq, m.text]));
     return all.filter((m) => m.author !== "owner").map((m) => [asked.get(m.root)?.replace("@Scout ", ""), m.text]);
   };
-  await post("alpha question");
-  await post("bravo question");
-  return { log, settle, answers };
+  /** Stop, pressed while its terminal says `status`; `read`: and what it was on noted. */
+  const stop = async (status = "working", read = true) => {
+    fake.terminals = [{ ...fake.terminals[0], status }];
+    await soon(G.stop(await reload(), [b]), "Stop");
+    fake.terminals = [{ ...fake.terminals[0], status: "idle" }];
+    if (read) await idle();
+  };
+  /** The replies proper: what is shown as something a bot answered. */
+  const replies = async () => (await G.messages(g)).filter((m) => m.author !== "owner" && !m.line && !m.partial).map((m) => m.text);
+  for (const text of posts) await post(text);
+  return { log, settle, answers, stop, replies, post };
 }
 
 test("two quick posts each get their own answer", async () => {
@@ -114,8 +126,58 @@ async function pair() {
   };
   const post = async (text) => G.post((await G.listGroups())[0], text, bots);
   const byClerk = async (line) => (await G.messages(g)).filter((m) => m.author.name === "Clerk" && Boolean(m.line) === line).map((m) => m.text);
-  return { sent, log, settle, post, byClerk };
+  const stop = async () => G.stop((await G.listGroups())[0], bots);
+  /** Both at work; returns the terminals sent an interrupt. `hang`: those whose interrupt lasts the test out. */
+  const atWork = (t, hang = []) => {
+    let end;
+    const hung = new Promise((done) => (end = done));
+    t.after(() => end({ code: 0, stdout: "", stderr: "" }));
+    const interrupted = [], typed = fake.commands.hc;
+    fake.terminals = fake.terminals.map((t) => ({ ...t, status: "working" }));
+    fake.commands.hc = (args, options) => {
+      if (args[0] !== "interrupt") return typed(args, options);
+      interrupted.push(args[1]);
+      return hang.includes(args[1]) ? hung : { code: 0, stdout: "", stderr: "" };
+    };
+    return interrupted;
+  };
+  return { sent, log, settle, post, byClerk, stop, atWork };
 }
+
+/** The reads of a conversation wait until let go, at the latest when the test ends (`count`: only the first so many). */
+function holdReads(t, count = Infinity) {
+  let letGo;
+  const gate = new Promise((done) => (letGo = done)), real = fake.commands;
+  t.after(() => letGo()); // never left hanging: what waits on it would count as busy in the tests after
+  fake.commands = new Proxy(real, { get: (all, name) => (!/(^|[\\/])sh(\.exe)?$/.test(String(name)) ? all[name] : (args, options) => {
+    const run = () => { const held = fake.commands; fake.commands = real; const p = exec(name, args, options); fake.commands = held; return p; };
+    return String(args[1]).includes("api-request") && count-- > 0 ? gate.then(run) : run();
+  }) });
+  return letGo;
+}
+const soon = (promise, what, ms = 8000) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(`${what}: still waiting after ${ms} ms`)), ms).unref())]);
+const until = async (check, ms = 5000) => { for (const end = Date.now() + ms; !check() && Date.now() < end;) await new Promise((r) => setTimeout(r, 10)); };
+
+test("Stop interrupts every bot at once: none waits for another's interrupt, or for what was said to be read", async (t) => {
+  const r = await pair();
+  await r.post("@Scout @Clerk look at it");
+  await r.log("scout", "on it"); await r.log("clerk", "on it");
+  const interrupted = r.atWork(t, ["t1"]);
+  holdReads(t); // one bot's interrupt does not end, and no conversation can be read
+  r.stop();
+  await until(() => interrupted.length === 2);
+  assert.deepEqual(interrupted.sort(), ["t1", "t2"]);
+});
+
+test("Stop is done while the conversations are still being read", async (t) => {
+  const r = await pair();
+  await r.post("@Scout @Clerk look at it");
+  await r.log("scout", "on it"); await r.log("clerk", "on it");
+  const interrupted = r.atWork(t);
+  holdReads(t);
+  await soon(r.stop(), "Stop");
+  assert.deepEqual(interrupted.sort(), ["t1", "t2"]);
+});
 
 // Both asked; Scout's answer hands the same post to Clerk, who is still on its first turn for it.
 test("a member asked twice about one post answers each time", async () => {
@@ -147,7 +209,71 @@ test("a progress note is not posted as the answer to the post before the one tha
   const r = await room();
   await r.log(["asked", 0], ["said", "Let me check the files."], ["tool"], ["queued", 1], ["said", "both answered"]);
   await r.settle();
-  assert.deepEqual(await r.answers(), [["bravo question", "both answered"]]);
+  assert.deepEqual(await r.answers(), [["alpha question", soFar(ASKED, "Let me check the files.")], ["bravo question", "both answered"]]);
+  assert.deepEqual(await r.replies(), ["both answered"]);
+});
+
+test("an answer with a tool call after it, then a question cutting in: it stays under its own post, once", async () => {
+  const r = await room();
+  await r.log(["asked", 0], ["said", "THE PORT IS 8080"], ["tool"], ["said", "Saved to memory."], ["tool"], ["queued", 1], ["said", "THE HOST IS example"]);
+  await r.settle();
+  await r.settle();
+  assert.deepEqual(await r.answers(), [["alpha question", soFar(ASKED, "THE PORT IS 8080", "Saved to memory.")], ["bravo question", "THE HOST IS example"]]);
+});
+
+test("stopped in the middle of a turn: the room says so, and no progress note is its reply", async () => {
+  const r = await room(["alpha question"]);
+  await r.log(["asked", 0], ["said", "Let me check the files."], ["tool"]);
+  await r.stop();
+  await r.settle();
+  assert.deepEqual(await r.answers(), [["alpha question", soFar(STOPPED, "Let me check the files.")]]);
+  assert.deepEqual(await r.replies(), []);
+});
+
+test("Claude saying it was interrupted counts as stopped, with the room's Stop or without it", async () => {
+  const r = await room(["alpha question"]);
+  await r.log(["asked", 0], ["said", "Let me ch"], ["typed", "[Request interrupted by user]"]);
+  await r.settle();
+  assert.deepEqual(await r.answers(), [["alpha question", soFar(STOPPED, "Let me ch")]]);
+});
+
+test("stopped before it said anything", async () => {
+  const r = await room(["alpha question"]);
+  await r.log(["asked", 0], ["tool"], ["typed", "[Request interrupted by user for tool use]"]);
+  await r.settle();
+  assert.deepEqual(await r.answers(), [["alpha question", "Stopped"]]);
+});
+
+test("stopped where Claude records no interrupt, then asked again before the room read it", async () => {
+  const r = await room(["alpha question"]);
+  const cutShort = [["asked", 0], ["said", "Let me check the files."], ["tool"]];
+  await r.log(...cutShort);
+  await r.stop();
+  await r.post("bravo question");
+  await r.log(...cutShort, ["asked", 1], ["said", "bravo answer"]);
+  await r.settle();
+  assert.deepEqual(await r.answers(), [["alpha question", soFar(STOPPED, "Let me check the files.")], ["bravo question", "bravo answer"]]);
+});
+
+test("the room read while Stop is still noting what a bot was on: nothing is shown from half of it", async (t) => {
+  const r = await room(["alpha question"]);
+  await r.log(["asked", 0], ["said", "Let me check the files."], ["tool"]);
+  const letGo = holdReads(t, 1); // Stop's own read hangs; the room's go through
+  await r.stop("working", false);
+  await r.settle();
+  assert.deepEqual(await r.answers(), []);
+  letGo();
+  await idle();
+  await r.settle();
+  assert.deepEqual(await r.answers(), [["alpha question", soFar(STOPPED, "Let me check the files.")]]);
+});
+
+test("Stop after it was done, with the room not read yet: its answer is its reply", async () => {
+  const r = await room(["alpha question"]);
+  await r.log(["asked", 0], ["said", "alpha answer"], ["tool"]);
+  await r.stop("idle");
+  await r.settle();
+  assert.deepEqual(await r.replies(), ["alpha answer"]);
 });
 
 test("words with a tool call after them when the turn ran to its end are still its answer", async () => {

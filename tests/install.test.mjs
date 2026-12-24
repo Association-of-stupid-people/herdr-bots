@@ -2,23 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { own } from "./support/temps.mjs";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const script = join(repo, "install.sh");
 const unix = process.platform !== "win32";
 const MODS = ["bots", "bots-agents", "bots-spaces"];
 
-const temps = [];
-process.on("exit", () => { for (const t of temps) rmSync(t, { recursive: true, force: true }); });
 const stub = (path, body) => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); };
 
 // A machine with nothing but the basic file tools: no git, node, npm, claude, hc or herdr-app.
 function machine({ appHome = true } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "herdr-bots-install-"));
-  temps.push(root);
+  const root = mkdtempSync(join(own(), "install-"));
   const home = join(root, "home"), app = join(home, ".config", "herdr-app"), bin = join(root, "bin");
   mkdirSync(bin, { recursive: true });
   mkdirSync(join(home, ".herdr", "bots", "scout"), { recursive: true });
