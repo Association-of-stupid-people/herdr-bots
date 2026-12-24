@@ -101,7 +101,7 @@ test("side chats close when finished or quiet, never while they owe something, a
   const [S, b] = await bots("scout");
   const C = await mod("bots/care.js");
   const chat = (id, days) => ({ id, title: id, session: `s-${id}`, created: iso(Date.now() - days * 86400000) });
-  const list = ["done", "quiet", "fresh", "draft", "selected", "mail", "asked", "unheard"];
+  const list = ["done", "quiet", "fresh", "draft", "selected", "mail", "asked", "unheard", "queued"];
   await S.saveMeta(b, { chats: list.map((id) => chat(id, id === "done" || id === "fresh" ? 0 : 30)) });
   for (const id of list) {
     const file = await session(`s-${id}`, id === "unheard" ? [["user", "hi"]] : [["user", "hi"], ["assistant", "hello"]]);
@@ -110,6 +110,8 @@ test("side chats close when finished or quiet, never while they owe something, a
   await item(b, 1, { status: "done", chat: "done" });
   await item(b, 2, { status: "needs_you", chat: "asked" });
   await put(state(b, "mail-queue.jsonl"), `${JSON.stringify({ chat: "mail", text: "x" })}\n`);
+  await put(state(b, "queue-queued.json"), JSON.stringify({ paused: false, sentAt: 0, items: [{ id: "1", text: "later", state: "waiting", at: 1 }] }));
+  await put(state(b, "queue-quiet.json"), JSON.stringify({ paused: false, sentAt: 0, items: [] })); // nothing waits in it
   await put(join(fake.home, ".herdr", "bots-state", "chats-since"), String(Date.now() - 60 * 86400000));
   fake.shared.set("bots.views", { one: { at: Date.now(), chat: "scout/selected", drafts: ["scout/draft"] } });
   assert.deepEqual((await C.closeChats(b, await S.listItems(b))).sort(), ["done", "quiet"]);

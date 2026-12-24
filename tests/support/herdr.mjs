@@ -123,6 +123,23 @@ function windowsStub(command_) {
 }
 const undefinedProgram = (name) => ({ code: 1, stdout: "", stderr: `not found: ${name}` });
 
+// Herdr is a Rust program: on Windows it puts quotes around an argument only when it has a space or a
+// tab (or is empty), which is not what Node does. Git's sh reads an unquoted argument over again, so a
+// test has to start programs the way Herdr does.
+function rustQuoted(arg) {
+  const around = arg === "" || arg.includes(" ") || arg.includes("\t");
+  let out = around ? '"' : "", slashes = 0;
+  for (const c of arg) {
+    if (c === "\\") slashes++;
+    else { if (c === '"') out += "\\".repeat(slashes + 1); slashes = 0; }
+    out += c;
+  }
+  return around ? `${out}${"\\".repeat(slashes)}"` : out;
+}
+const start = (command, args, options) => (process.platform === "win32"
+  ? spawn(command, args.map(rustQuoted), { ...options, windowsVerbatimArguments: true, argv0: `"${command}"` })
+  : spawn(command, args, options));
+
 export function exec(command_, args = [], options = {}) {
   count("exec");
   fake.log.exec.push({ command: command_, args, options });
@@ -131,12 +148,15 @@ export function exec(command_, args = [], options = {}) {
     if (handler) return handler(args, options);
     return new Promise((resolve, reject) => {
       const env = programEnv();
-      const child = spawn(command_, args.map(String), { cwd: options.cwd ?? fake.home, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
+      const child = start(command_, args.map(String), { cwd: options.cwd ?? fake.home, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
       let stdout = "", stderr = "", late = false;
       const timer = options.timeout && setTimeout(() => {
         late = true;
         try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       }, options.timeout);
+      // Decoded as one stream: a character can lie across two chunks.
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
       child.stdout.on("data", (d) => { stdout += d; });
       child.stderr.on("data", (d) => { stderr += d; });
       child.on("error", (e) => {

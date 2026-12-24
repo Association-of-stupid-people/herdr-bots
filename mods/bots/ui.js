@@ -21,14 +21,8 @@ export const OUTFITS = [["", "No outfit"], ["tie", "Tie"], ["detective", "Detect
 export const clip = (s, n) => { s = String(s ?? "").replace(/[#*`>_]/g, "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1).replace(/[\ud800-\udbff]$/, "") + "…" : s; }; // not through an emoji
 export const labelOf = (list, key) => (list.find(([k]) => k === (key ?? "")) ?? [key, key || list[0][1]])[1];
 export const hash = (text) => { let h = 0; for (const c of text) h = (h * 31 + c.charCodeAt(0)) % 9973; return h; };
-export const span = (ms) => { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; };
-export const ago = (ms) => { const s = (Date.now() - ms) / 1000; return s < 60 ? "now" : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`; };
-export const two = (n) => String(n).padStart(2, "0");
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-/** A time as people write it: "5:46 PM", and with its day, "Nov 24, 5:46 PM". */
-export const hhmm = (ms) => { const d = new Date(ms), h = d.getHours(); return `${h % 12 || 12}:${two(d.getMinutes())} ${h < 12 ? "AM" : "PM"}`; };
-export const dayTime = (ms) => { const d = new Date(ms); return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${hhmm(ms)}`; };
-export const clock = (ms) => { const d = new Date(ms); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
+// Times are written in time.js; these are the names the views already use.
+export { two, ago, span, clock, dayTime, time as hhmm } from "./time.js";
 
 export const mascotOf = (b) => { const id = b.avatar === "image" ? String(b.mascotWas ?? "") : String(b.avatar ?? "").replace("mascot:", ""); return MASCOTS.includes(id) ? id : MASCOTS[hash(b.slug) % MASCOTS.length]; };
 export const tileOf = (b) => (/^#[0-9a-f]{6}$/i.test(b.color ?? "") ? b.color : TILES[0][1]);
