@@ -40,6 +40,8 @@ function editor(v, t, file) {
     })))
     .child(v_flex().id("file-box").flex_1().min_h(0).overflow_y_scrollbar().p(SPACE.sm).rounded(RADIUS.md)
       .border_1().border_color(v.writing === "editor" ? ink.accent : t.input).bg(t.surface)
+      // The text is only as high as its lines: a press on the room under them is still for it.
+      .on_click(() => v.editor.focus())
       .child(Textarea.new(v.editor).w_full().text_size(TEXT.md)))
     .child(h_flex().h(HEIGHT.lg).gap(SPACE.sm).flex_none().items_center()
       .child(cut(div()).flex_1().text_size(TEXT.sm).text_color(v.note ? ink.danger : ink.sub).child(v.note ?? (v.dirty ? "Not saved" : "")))

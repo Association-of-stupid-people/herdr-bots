@@ -261,7 +261,7 @@ const hasCard = (v, slug) => v.hoverBot === slug || (v.hoverKept?.slug === slug 
 // A press on a row's name: not the end of a drag, and twice in a row renames it.
 const pressed = (v, key, name, open) => (cx, e) => {
   if (Date.now() - (v.dragged ?? 0) < 350) return;
-  if (e?.click_count === 2) v.startRename(key, name); else open(cx);
+  if (e?.click_count === 2) v.startRename(key, name, cx); else open(cx);
 };
 
 function botRow(v, b, t, ctx) {

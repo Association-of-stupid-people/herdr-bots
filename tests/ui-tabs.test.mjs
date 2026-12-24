@@ -89,3 +89,13 @@ test("unsaved words in Soul stay through the other tabs", async () => {
   buttons(soul(), ["soul-mode", "file-revert", "file-save"]);
   assert.equal(await readFile(join(dir, "SOUL.md"), "utf8"), "# ann\n", "and are not written by themselves");
 });
+
+test("a click anywhere in the editor's box puts the keyboard in the text", async () => {
+  const { v, cx, soul } = await shown();
+  read(v, "soul", "# ann\n");
+  v.soulEdit = true;
+  let focused = 0;
+  v.editor.focus = () => focused++;
+  fire(byId(soul(), "file-box"), "on_click", {}, cx);
+  assert.equal(focused, 1);
+});

@@ -336,3 +336,19 @@ test("the suggestions mark takes no height from the row's line, and keeps its si
   const tips = byId(draw(), "side-tips-bot1");
   assert.ok(tips.$calls.some(([n, a]) => n === "my" && a[0] < 0));
 });
+
+test("a double press draws the name field and gives it the keyboard once it is drawn", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  let focused = 0;
+  v.renameInput.focus = () => focused++;
+  const drawn = cx.notified;
+  fire(byId(draw(), "side-bot1"), "on_click", { stop_propagation() {}, click_count: 2 }, cx);
+  assert.ok(cx.notified > drawn, "the row is drawn again");
+  const at = focused;
+  cx.tick(60);
+  assert.equal(focused, at + 1, "asked again when the field is there");
+  v.cancelRename(cx);
+  cx.tick(60);
+  assert.equal(focused, at + 1);
+});

@@ -805,7 +805,7 @@ export default class Bots extends View {
         else if (verb === "open" && b) openPanel({ slug: b.slug }, b.name);
         else if (verb === "groupopen" && g) openRoom(g.id, g.name);
         else if (verb === "settings" && b) openPanel({ slug: b.slug, side: "settings" }, b.name);
-        else if (verb === "rename" && b) this.startRename(b.slug, b.name);
+        else if (verb === "rename" && b) this.startRename(b.slug, b.name, cx);
         else if (verb === "fold" && b) this.toggleFold(b.slug, cx);
         else if (c === "closeview") { /* the bot view's own copy leaves */ }
         else if (verb === "reopen" && b) this.chatCommand(verb, b, chat, cx);
@@ -818,7 +818,7 @@ export default class Bots extends View {
         else if (verb === "chatclose" && b && chat !== S.HOME) this.act(cx, () => S.closeChat(b, chat));
         else if (verb === "chatdel" && b && chat !== S.HOME) this.askDeleteChat(b, chat);
         else if (verb === "chatdelyes" && b && chat !== S.HOME) this.deleteChat(b, chat, cx);
-        else if (verb === "grename" && g) this.startRename(`g:${g.id}`, g.name);
+        else if (verb === "grename" && g) this.startRename(`g:${g.id}`, g.name, cx);
         else if (verb === "gmembers" && g) groupDialog(g.id);
         else if ((verb === "gread" || verb === "gunread") && g) setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${g.id}`]: verb === "gread" ? Date.now() : 0 });
         else if (verb === "gdelete" && g) {
@@ -934,11 +934,14 @@ export default class Bots extends View {
   }
 
   // Renaming in place: Enter or a click elsewhere keeps the name, Esc drops it.
-  startRename(key, name) {
+  startRename(key, name, cx) {
     this.renaming = key; this.drag = null;
     hangLet(this.hung); // a rename picked from a menu: the keyboard is the field's now
     this.renameInput.set_value(name); this.renameInput.focus();
     this.renameInput.set_selected_range({ start: 0, end: name.length });
+    // The field is drawn by the next frame at the soonest, so the keyboard is asked for again then.
+    cx?.timer.after(60, (cx) => { if (this.renaming === key) this.renameInput.focus(); cx.notify(); });
+    cx?.notify();
   }
   commitRename(cx) {
     const key = this.renaming, name = this.renameInput.value().trim().slice(0, 64);
@@ -1032,8 +1035,7 @@ export default class Bots extends View {
   renameFolder(id, cx) {
     const f = this.folderList().find((x) => x.id === id);
     if (!f) return;
-    this.startRename(F.folderKey(id), f.name);
-    cx?.timer.after(60, (cx) => { if (this.renaming === F.folderKey(id)) this.renameInput.focus(); cx.notify(); }); // its row may only now be drawn
+    this.startRename(F.folderKey(id), f.name, cx);
   }
   nameFolder(id, name, cx) {
     const f = this.folderList().find((x) => x.id === id);
