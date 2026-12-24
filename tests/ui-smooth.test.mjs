@@ -29,7 +29,7 @@ function sessions() {
     if (!script.includes("api-request")) return { code: 0, stdout: "", stderr: "" };
     const session = /([^/]+)\.jsonl$/.exec(last)[1];
     await held.get(session);
-    return { code: 0, stdout: (said.get(session) ?? []).slice(-Number(/tail -n (\d+)/.exec(script)[1])).join("\n"), stderr: "" };
+    return { code: 0, stdout: (said.get(session) ?? []).slice(-Number(args.at(-2))).join("\n"), stderr: "" };
   };
   fake.commands = stubSh(fake.commands, (args, options) => sh(args, options));
 }
@@ -818,6 +818,32 @@ test("a very long turn is drawn up to 240 parts, and what a reader up in it has 
   // And once it has ended, a finished turn opened by hand is bounded too.
   fake.terminals = [term("scout", "idle")];
   el = await readAgain(m);
+  assert.ok(byId(el, "chat-rows-scout-home").$kids.length <= 250);
+});
+
+test("the rest of a long finished turn opened by hand is reached a page at a time", async () => {
+  const m = await shown({ "s-home": 0 });
+  const { v, cx, draw } = m, h = handle(v);
+  const steps = Array.from({ length: 300 }, (_, n) => JSON.stringify({ type: "assistant", uuid: `w-${n}`, timestamp: "2026-01-01T10:00:00Z", message: { content: [{ type: "tool_use", name: "Bash", input: { command: `echo step-${n}.` } }] } }));
+  said.set("s-home", [line("q", "user", "do it all"), ...steps, line("z", "assistant", "ALL DONE")]);
+  let el = await readAgain(m);
+  const header = walk(el).find((e) => e.$calls.some(([name, args]) => name === "id" && String(args[0]).startsWith("turn-")) && e.$on.on_click);
+  fire(header, "on_click", {}, cx);
+  el = draw();
+  const has = (n) => textOf(el).includes(`step-${n}.`);
+  assert.deepEqual([has(0), has(239), has(240)], [true, true, false]);
+  assert.match(textOf(el), /60 more in this turn/);
+  const press_ = (start) => fire(walk(el).find((e) => e.$calls.some(([name, args]) => name === "id" && String(args[0]).startsWith(start))), "on_click", {}, cx);
+  const n = scrolls(h);
+  press_("turn-more-");
+  el = draw();
+  assert.ok(scrolls(h) > n, "taken to the top of the turn");
+  assert.deepEqual([has(240), has(299), has(239)], [true, true, false]);
+  assert.match(textOf(el), /240 earlier in this turn/);
+  assert.match(textOf(el), /ALL DONE/);
+  press_("turn-before-");
+  el = draw();
+  assert.deepEqual([has(0), has(240)], [true, false]);
   assert.ok(byId(el, "chat-rows-scout-home").$kids.length <= 250);
 });
 

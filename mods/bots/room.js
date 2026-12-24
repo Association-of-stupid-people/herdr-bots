@@ -11,20 +11,27 @@ import { ORANGE, CLEAR, span, ic, picture, button, iconButton, small, lookOf, sp
 import { firstDrawn, stops, drew, DRAWN } from "./reading.js";
 import { groupDialog } from "./nav.js";
 import { topBar, barButton, lightsOf, CHAT_PAGE } from "./panel.js";
+import { partial } from "./stream.js";
 import { faces } from "./side.js";
 
 const row = (el) => h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(760).min_w(0).child(el));
+
+/** What the room draws of the message being typed: whether there is one, whom it goes to, what the Replies button says. */
+export function composerSays(v) {
+  const g = v.group, typed = v.roomMsg.value().trim();
+  const members = g.members.map((s) => v.bots.find((b) => b.slug === s)).filter(Boolean);
+  const to = typed ? G.addressed(g, typed, v.bots) : { bots: [] };
+  const mode = g.reply?.kind === "all" ? "All bots" : g.reply?.kind === "bot" ? members.find((b) => b.slug === g.reply.bot)?.name ?? "Only when mentioned" : "Only when mentioned";
+  const replies = to.error ? "Correct mention" : typed && G.mentionsOf(typed, members).bots.length
+    ? (to.bots.length === members.length && members.length > 1 ? `All bots · ${members.length}` : to.bots.length === 1 ? members.find((b) => b.slug === to.bots[0])?.name : `${to.bots.length} mentioned`) : mode;
+  return { ready: Boolean(typed) && !to.error, error: to.error ?? null, replies };
+}
 
 export function renderRoom(v, t) {
   const g = v.group;
   const members = g.members.map((s) => v.bots.find((b) => b.slug === s)).filter(Boolean);
   const chat = G.roomChat(g);
-  const typed = v.roomMsg.value().trim();
-  const to = typed ? G.addressed(g, typed, v.bots) : { bots: [] };
-  const mode = g.reply?.kind === "all" ? "All bots" : g.reply?.kind === "bot" ? members.find((b) => b.slug === g.reply.bot)?.name ?? "Only when mentioned" : "Only when mentioned";
-  // What the Replies button says for the message being typed.
-  const replies = to.error ? "Correct mention" : typed && G.mentionsOf(typed, members).bots.length
-    ? (to.bots.length === members.length && members.length > 1 ? `All bots · ${members.length}` : to.bots.length === 1 ? members.find((b) => b.slug === to.bots[0])?.name : `${to.bots.length} mentioned`) : mode;
+  const says = composerSays(v), replies = says.replies, to = { error: says.error };
   const rows = [div().h(8).flex_none()];
   const turning = new Map((v.roomTurns ?? []).map((x) => [x.bot, x]));
   const md = (id, text) => TextView.markdown(id, text).selectable();
@@ -65,7 +72,10 @@ export function renderRoom(v, t) {
   const foot = rows.length;
   for (const b of members) {
     const st = S.statusOf(b, chat), turn = turning.get(b.slug);
-    if (!turn && st !== "working" && st !== "blocked") continue;
+    // What it is writing, where its message will stand: also between its turn and the post.
+    const { said, since } = v.roomSaid(b.slug);
+    const writing = () => { for (const m of partial(b, chat, said, { since })) rows.push(row(div().pl(28).text_size(13.5).child(md(`rm-live-${m.id}`, m.text)))); };
+    if (!turn && st !== "working" && st !== "blocked") { writing(); continue; }
     const term = S.term(b, chat);
     atWork++;
     if (st === "blocked") asking++;
@@ -80,6 +90,7 @@ export function renderRoom(v, t) {
         .child(button(`rm-deny-${b.slug}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(term.address, false), `perm-${term.address}`)))
         .child(button(`rm-allow-${b.slug}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(term.address, true), `perm-${term.address}`), true)))
       .child(iconButton(`rm-stop-${b.slug}`, "square", t, (cx) => v.stopRoom(b.slug, cx)).tooltip(`Stop ${b.name}`))));
+    writing();
   }
   // Where the drawn part stops short, who is at work belongs to the end, further down.
   if (at.cut) {
@@ -95,7 +106,7 @@ export function renderRoom(v, t) {
   const key = `room:${g.id}`, read = at.loadedKey === key;
   const failed = !read && v.roomError?.key === key ? v.roomError.text : null;
   const working = members.some((b) => { const st = S.statusOf(b, chat); return st === "working" || st === "starting"; }) || (v.roomTurns ?? []).length > 0;
-  const ready = Boolean(typed) && !to.error;
+  const ready = says.ready;
   return v_flex().flex_1().min_w(0).h_full()
     // The room's bar, drawn as the bot's (and as Herdr's tab bar, whose place it takes).
     .child(topBar(t, v.inView ? lightsOf() : 10, [

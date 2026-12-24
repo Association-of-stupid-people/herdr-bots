@@ -12,6 +12,7 @@ import * as M from "./memory.js";
 import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, ic, picture, button, iconButton, small, pills, find, lookOf, spinner, guard, openPath, setupCard, awaited, latest, holdPlace, EARLIER, FOOT, FOOT_SHORT } from "./ui.js";
 import { firstDrawn, stops, drew, DRAWN } from "./reading.js";
 import { closeView, newBotDialog, templatesDialog, reviewDialog } from "./nav.js";
+import { partial } from "./stream.js";
 import { side } from "./home.js";
 import { renderRoom } from "./room.js";
 
@@ -164,23 +165,33 @@ function chat(v, b, t) {
     const texts = entries.filter((x) => x.kind === "text");
     const final = asLive ? null : texts[texts.length - 1] ?? null;
     const folded = entries.some((x) => x.kind === "step" || (x.kind === "text" && x !== final));
+    const headAt = rows.length;
     rows.push(row(h_flex().id(`turn-${id}`).h(30).gap(8).items_center().text_size(13).text_color(t.muted)
       .when(folded && !live, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => { if (held) delete at.held[id]; v.turns[id] = !open; v.recheckSoon(cx); cx.notify(); }))
+        .on_click((_e, cx) => { if (held) delete at.held[id]; delete at.pages?.[id]; v.turns[id] = !open; v.recheckSoon(cx); cx.notify(); }))
       .child(v.avatar(b, t, 20))
       .when(live, (el) => el.child(spinner(12, t.working)))
       .child(live ? `Working for ${span(took)}` : `Worked for ${span(took)}`)
       .when(folded && !live, (el) => el.child(ic(open ? "chevron-down" : "chevron-right", 13, t.dim)))));
     const steps = entries.filter((x) => x.kind === "step");
-    // No turn is drawn past DRAWN parts, so a very long one can't stall the draw. Only what folds away
-    // once it has ended counts, its steps and notes on the way: never its answer.
+    // No turn is drawn past DRAWN parts at a time, so a very long one can't stall the draw; a press
+    // shows the next or the earlier ones. Only what folds away once it has ended counts, its steps and
+    // notes on the way: never its answer.
     const answer = live ? null : texts[texts.length - 1];
-    let parts = 0, more = 0, cutAt = 0;
+    const skip = at.pages?.[id] ?? 0;
+    let parts = 0, earlier = 0, more = 0, cutAt = 0;
     const room = () => {
-      if ((live && at.following) || parts++ < DRAWN) return true;
+      if (live && at.following) return true;
+      const n = parts++;
+      if (n < skip) { earlier++; return false; }
+      if (n < skip + DRAWN) return true;
       if (!more++) cutAt = rows.length;
       return false;
     };
+    // A page of the turn, read from its top.
+    const turnPage = (key, text, from) => row(h_flex().id(`${key}-${id}`).pl(28).py(2).gap(6).items_center().cursor_pointer().text_size(12).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { (at.pages ??= {})[id] = from; at.following = false; at.jump = false; at.anchor = null; at.handle.scroll_to_item(headAt); cx.notify(); })
+      .child(text).child(ic(from > skip ? "chevron-down" : "chevron-up", 12, t.dim)));
     // Its last eight steps while it works; a reader up in it keeps the ones they had.
     const had = steps.findIndex((x) => x.id === kept);
     let start = 0;
@@ -205,7 +216,8 @@ function chat(v, b, t) {
         .when(Boolean(x.tail), (el) => el.child(x.tail))));
       else if (x.kind === "error") rows.push(row(div().py(5).text_size(12.5).text_color(t.ansi1).child(x.text)));
     }
-    if (more) rows.splice(cutAt, 0, row(div().pl(28).py(2).text_size(12).text_color(t.dim).child(`${more} more in this turn`)));
+    if (more) rows.splice(cutAt, 0, turnPage("turn-more", `${more} more in this turn`, skip + DRAWN));
+    if (earlier) rows.splice(headAt + 1, 0, turnPage("turn-before", `${earlier} earlier in this turn`, Math.max(0, skip - DRAWN)));
     if (final) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${final.id}`, final.text))));
     turn = null;
   };
@@ -224,12 +236,17 @@ function chat(v, b, t) {
   // One entry that can't be drawn says so; the rest of the conversation stays.
   const lost = (e) => { turn = null; rows.push(row(div().py(4).text_size(12).text_color(t.ansi1).child(`Couldn’t draw this part: ${e?.message ?? e}`))); };
   if (at.anchor) at.anchor.index = null;
+  // What is being written and not saved yet, weighed against the very items drawn, so never twice; drawn
+  // as a saved message is, so nothing moves when one takes its place; and where its asking is.
+  const writing = v.loadedKey === v.chatKey(b) ? partial(b, v.chat, v.items) : [];
+  const write = (list) => { for (const m of list) rows.push(row(div().py(5).text_size(13.5).child(md(`live-${m.id}`, m.text)))); };
+  const last = writing.filter((m) => !m.before);
   const stop = stops(at, all, CHAT_PAGE), marks = []; // where a later draw may start: [row, id]
   let end = from;
   for (; end < all.length; end++) {
     const i = all[end];
     try {
-    if (!inTurn(i)) { flush(false); if (stop(end, rows.length)) break; marks.push([rows.length, i.id]); }
+    if (!inTurn(i)) { flush(false); if (stop(end, rows.length)) break; marks.push([rows.length, i.id]); write(writing.filter((m) => m.before === i.id)); }
     // The row to put back in place: its turn's first, or its own.
     if (at.anchor?.id === i.id) at.anchor.index = rows.length;
     if (inTurn(i)) {
@@ -301,15 +318,23 @@ function chat(v, b, t) {
   }
   drew(at, all, from, end);
   const sent = v.pending.length > 0;
+  const key = v.chatKey(b), read = v.loadedKey === key;
   // Where the drawn part stops short, what belongs to the end (the running turn, cards) is not drawn.
   let foot = null;
   if (at.cut) { try { flush(false); } catch (e) { lost(e); } foot = rows.length; }
-  else if (!sent) { try { flush(busy); } catch (e) { lost(e); } }
+  else if (!sent) { try { flush(busy); } catch (e) { lost(e); } write(last); }
   else {
     flush(false);
-    v.pending.forEach((p, n) => rows.push(bubble(`p-${n}`, p.text, true)));
+    // A reply to what was asked before the first of these goes above it; else it answers that one.
+    const earlier = (m) => m.asked || m.at < v.pending[0].at;
+    write(last.filter(earlier));
+    // Claude answers in the order sent: the first such reply is the first message's, and so on.
+    const theirs = last.filter((m) => !earlier(m));
+    v.pending.forEach((p, n) => { rows.push(bubble(`p-${n}`, p.text, true)); write(n === v.pending.length - 1 ? theirs.slice(n) : theirs.slice(n, n + 1)); });
     if (st !== "blocked" && !stuck) { turn = { id: "pending", start: v.pending[0].at, end: 0, entries: [] }; flush(true); }
   }
+  // What is being written and not saved yet: after the very items it is weighed against, so never twice,
+  // and drawn as a saved message is, so nothing moves when one takes its place.
   // What its agents ask in their terminals: this chat's, and its workers'. The owner answers here.
   const card = (id, title, body, mono, buttons) => row(v_flex().id(id).my(8).p(12).gap(10).rounded(10).border_1().border_color(ORANGE).bg(t.surface)
     .child(h_flex().gap(8).items_center().child(div().size(8).rounded(8).flex_none().bg(ORANGE)).child(div().min_w(0).text_size(13).font_semibold().child(title)))
@@ -364,11 +389,10 @@ function chat(v, b, t) {
   else holdPlace(rows, at);
 
   // A new bot whose first turn ended with nothing said can be greeted again.
-  const silent = v.chat === S.HOME && !sent && !busy && !cards && v.items.length > 0 && v.items.every((i) => i.kind === "note") && st == null && S.driverOf(b) === "claude";
-  const key = v.chatKey(b), read = v.loadedKey === key;
+  const silent = v.chat === S.HOME && !writing.length && !sent && !busy && !cards && v.items.length > 0 && v.items.every((i) => i.kind === "note") && st == null && S.driverOf(b) === "claude";
   const failed = !read && v.readError?.key === key ? v.readError.text : null;
   const running = st === "working" || st === "starting";
-  const empty = read && (v.items.length === 0 || silent) && !sent && !busy && !cards;
+  const empty = read && (v.items.length === 0 || silent) && !writing.length && !sent && !busy && !cards;
   const glow = (v.glow ?? 0) > Date.now();
   const ready = Boolean(v.msg.value().trim());
   const agent = S.agentOf(b);

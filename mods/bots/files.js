@@ -43,6 +43,15 @@ const unread = (v, b, t, side) => {
   return awaited(t, why, why ? (cx) => { v.fileError = null; v.tab(side, cx); } : null);
 };
 
+/** What Settings draws of what is typed in it: the new name, and which values differ from the saved ones. */
+export function settingsSays(v, b) {
+  const name = v.sName.value().trim(), renamed = Boolean(name) && name !== b.name;
+  return {
+    taken: renamed && v.bots.some((x) => x !== b && x.name.toLowerCase() === name.toLowerCase()), renamed,
+    focus: v.sFocus.value().trim() !== W.lookOf(b).focus, tidyAt: v.sTidyAt.value().trim() !== (W.tidyAt?.(b) ?? "03:00"),
+  };
+}
+
 // ---- Soul: read it, or edit it ----
 
 export function soulTab(v, b, t) {
@@ -135,8 +144,7 @@ export function settingsTab(v, b, t) {
   const perm = S.permissionOf(b), look = W.lookOf(b), tidy = b.tidy ?? "off";
   const running = v.running?.[b.slug];
   const tidyAt = W.tidyAt?.(b) ?? "03:00", tidyLabel = W.tidyAtLabel?.(b) ?? "3 AM";
-  const name = v.sName.value().trim();
-  const taken = name && name !== b.name && v.bots.some((x) => x !== b && x.name.toLowerCase() === name.toLowerCase());
+  const name = v.sName.value().trim(), says = settingsSays(v, b), taken = says.taken;
   const onOff = (id, on, set) => pills(id, [["off", "Off"], ["on", "On"]], on ? "on" : "off", t, (key, cx) => set(key === "on")(cx));
   const row = (text, control, hint) => v_flex().pt(6).gap(3).child(h_flex().gap(8).items_center().child(div().flex_1().min_w(0).text_size(12.5).child(text)).child(div().flex_none().child(control)))
     .when(Boolean(hint), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(hint)));
@@ -152,7 +160,7 @@ export function settingsTab(v, b, t) {
       .child(v_flex().flex_1().min_w(0).gap(4)
         .child(h_flex().gap(6).items_center()
           .child(div().flex_1().h(30).px(8).flex().items_center().rounded(7).border_1().border_color(taken ? t.ansi1 : t.input).bg(t.surface).child(Input.new(v.sName).h_full().w_full().text_size(13)))
-          .when(Boolean(name) && name !== b.name && !taken, (el) => el.child(button("name-save", "Rename", t, (cx) => v.act(cx, async () => { await S.saveMeta(b, { name }); await S.brief(b); }), true))))
+          .when(says.renamed && !taken, (el) => el.child(button("name-save", "Rename", t, (cx) => v.act(cx, async () => { await S.saveMeta(b, { name }); await S.brief(b); }), true))))
         .child(h_flex().child(small("set-pic", v.picking ? "Done" : "Change picture", t, (cx) => { v.picking = !v.picking; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); })))))
     .when(taken, (el) => el.child(hint("Another bot already has that name.", t.ansi1)))
     .when(Boolean(v.picking), (el) => el.child(div().pt(10).child(picker("set", lookOf(b), t, (patch, cx) => v.act(cx, async () => {
@@ -182,7 +190,7 @@ export function settingsTab(v, b, t) {
     .child(div().pt(6).text_size(11.5).text_color(t.dim).child("Look for"))
     .child(h_flex().pt(3).gap(6).items_center()
       .child(div().flex_1().h(28).px(8).flex().items_center().rounded(7).border_1().border_color(t.input).bg(t.surface).child(Input.new(v.sFocus).h_full().w_full().text_size(12.5)))
-      .when(v.sFocus.value().trim() !== look.focus, (el) => el.child(button("focus-save", "Save", t, meta({ look: { ...(b.look ?? {}), focus: v.sFocus.value().trim() } }), true))))
+      .when(says.focus, (el) => el.child(button("focus-save", "Save", t, meta({ look: { ...(b.look ?? {}), focus: v.sFocus.value().trim() } }), true))))
     .child(h_flex().pt(6).gap(8).items_center().child(div().flex_1().text_size(11.5).text_color(sugg.lastFailure ? t.ansi1 : t.dim).child(sugg.lastFailure ? `The last look didn't finish: ${sugg.lastFailure}` : looked))
       .child(running === "look" ? div().text_size(11.5).text_color(t.muted).child("Looking…") : small("set-look-now", "Look now", t, (cx) => (b.paused ? v.tell("Turn the bot on to look around.", cx) : v.background(b, "look", cx)))))
     .child(hint("Each look is a run of your agent, so it uses your plan. It is off until you turn it on.")))
@@ -190,7 +198,7 @@ export function settingsTab(v, b, t) {
     .child(pills("set-tidy", [["off", "Off"], ["nightly", `Each night after ${tidyLabel}`], ["weekly", `Once a week, after ${tidyLabel}`]], tidy, t, (key, cx) => meta({ tidy: key })(cx)))
     .when(tidy !== "off", (el) => el.child(h_flex().pt(6).gap(8).items_center().child(div().text_size(11.5).text_color(t.dim).child("Not before (HH:MM)"))
       .child(div().w(72).h(28).px(8).flex().items_center().rounded(7).border_1().border_color(t.input).bg(t.surface).child(Input.new(v.sTidyAt).h_full().w_full().text_size(12.5)))
-      .when(v.sTidyAt.value().trim() !== tidyAt, (x) => x.child(button("tidy-at-save", "Save", t, (cx) => v.saveTidyAt(cx), true)))))
+      .when(says.tidyAt, (x) => x.child(button("tidy-at-save", "Save", t, (cx) => v.saveTidyAt(cx), true)))))
     .child(hint(`${b.name} reads its chats since the last tidy-up, adds what you told it, merges repeated lines and files details into topic files. Lines without a date are never taken out, and nothing is erased.`))
     .child(h_flex().pt(6).gap(8).items_center()
       .child(div().flex_1().text_size(11.5).text_color(v.tidy?.note && !v.tidy?.last ? t.ansi1 : t.dim)
