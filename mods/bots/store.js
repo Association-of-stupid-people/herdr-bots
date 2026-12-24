@@ -792,7 +792,7 @@ function readOwner(id, raw, at) {
   if (items) return { id, kind: "owner-items", verb: items[1], ns: items[2].split(",").map(Number), to: items[3] ?? "", at };
   const result = text.match(/^\[Herdr result: ([^\]]*)\]\s*([\s\S]*)$/);
   if (result) return { id, kind: "sched", text: result[1], body: result[2], result: true, at };
-  if (text.startsWith("[Herdr group ")) return { id, kind: "note", text: "Asked in a group", at };
+  if (text.startsWith("[Herdr group ")) return { id, kind: "note", text: "Asked in a group", at, ask: /^Original human instruction \(room message [\w-]+, ask ([\w-]+)\):/m.exec(text)?.[1] }; // `ask`: which of the group's askings
   if (text.startsWith("[Herdr limit]")) return { id, kind: "note", text: "Continued after its usage limit reset", at };
   if (text.startsWith("[Herdr handed over]")) return { id, kind: "note", text: `Handed over: ${clip(text.replace(/^\[Herdr handed over\]\s*/, "").split("\n")[0], 80)}`, at };
   const sched = text.match(/^\[Herdr schedule: ([^\]]*)\]\s*([\s\S]*)$/);
