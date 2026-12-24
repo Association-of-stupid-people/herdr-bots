@@ -120,7 +120,8 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
     try { meta = JSON.parse((await readTextFile(`${b.home}/bot.json`)) ?? "null"); } catch {}
     if (!meta) return;
     const now = { ...b, chats: [], rooms: [], closed: [], ...meta };
-    const have = new Set([...S.allChats(now), ...now.closed].map((c) => safe(c.id)));
+    // A deleted one keeps its draft while the delete can still be undone (trash.js).
+    const have = new Set([...S.allChats(now), ...now.closed, ...(now.deleted ?? [])].map((c) => safe(c.id)));
     for (const chat of await chats(b)) if (!have.has(chat)) await drop(b, chat);
   }
 

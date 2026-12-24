@@ -32,6 +32,8 @@ function standIn() {
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
 let busy = 0, steps = 0;
 async function tracked(work) {
+  // fake.gate(run): a test that orders what two copies do, step by step, or stops one for good.
+  if (fake.gate) { const run = work; work = () => fake.gate(run); }
   busy++; steps++;
   try { return await work(); } finally { busy--; steps++; }
 }

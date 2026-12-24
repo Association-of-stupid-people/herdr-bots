@@ -1,5 +1,6 @@
 // What must be done for every bot, shown or not, while a window is open: queued messages go out,
-// permission hooks are told that somebody can answer, and pictures a crash left behind are removed.
+// permission hooks are told that somebody can answer, deletes that can no longer be undone are made
+// final, and pictures a crash left behind are removed.
 // One copy of the mod does it (main.js only starts it). Also here, for every copy: the chats whose
 // trust question is being answered, and removing a chat for good.
 
@@ -7,6 +8,7 @@ import { shared, setShared, terminals, appHome } from "herdr";
 import { exec } from "./win.js";
 import * as S from "./store.js";
 import * as P from "./permits.js";
+import * as Trash from "./trash.js";
 import { createQueue } from "./queue.js";
 import { createDrafts, markGone, dropThumbs, thumbName } from "./drafts.js";
 
@@ -15,6 +17,7 @@ export { goneAt } from "./drafts.js";
 const TURN = 2000;   // ms between two looks
 const SILENT = 8000; // a keeper not heard of for this long is gone
 const BEAT = 9000;   // hooks want to hear at least every ten seconds
+const EMPTY = 20000; // between two looks for deletes to make final, while any is waiting
 const KEEPER = "bots.keeper", TRUSTING = "bots.trusting";
 const TRUST = 2 * 60000; // a mark older than this was left by a copy that closed
 
@@ -25,7 +28,7 @@ const TRUST = 2 * 60000; // a mark older than this was left by a copy that close
  * first. `bots()`: every bot, as listed. `queue`: this copy's `createQueue()`.
  */
 export function createKeeper({ me = `${Date.now()}-${Math.random()}`, rank = 1, bots, queue = createQueue(), drafts = createDrafts(), now = Date.now }) {
-  let beaten = 0, swept = false;
+  let beaten = 0, swept = false, emptied = null, emptying = false;
   const pumping = new Set();
 
   function leads() {
@@ -60,6 +63,16 @@ export function createKeeper({ me = `${Date.now()}-${Math.random()}`, rank = 1, 
           if (tried.length) cx.notify();
         } catch {}
         finally { pumping.delete(b.slug); }
+      });
+    }
+    // Once at the start, for what a closed app left; after that only while something was deleted.
+    if (!emptying && (emptied == null || (Trash.pending() && now() - emptied >= EMPTY))) {
+      emptied = now();
+      emptying = true;
+      cx.spawn(async () => {
+        try { await Trash.sweep(all, { now: now(), forget: (b, chat, end) => forget(b, chat, { end, queue, drafts }) }); }
+        catch {}
+        finally { emptying = false; }
       });
     }
     if (!swept) {

@@ -229,6 +229,16 @@ test("answers: from the right turn, the sender told of a held chat, a late one a
   assert.deepEqual(await json(state(b, "requests-late.json")), []);
 });
 
+test("a request to a chat that can still be undone waits for it: it is not said to have failed", async () => {
+  const [S, a, b] = await bots("asker", "doer");
+  const M = await mod("bots/mail.js");
+  await S.saveMeta(b, { deleted: [{ id: "c1", title: "One", session: "s-1", deletedAt: Date.now(), was: 0 }] });
+  await put(state(b, "requests.json"), [{ from: a.slug, fromName: a.name, type: "question", subject: "one", chat: "c1", at: Date.now() - 600000 }]);
+  await M.settleRequests(b, [a, b]);
+  assert.equal(said(), "");
+  assert.equal((await json(state(b, "requests.json"))).length, 1);
+});
+
 test("small fixes: glued quiet marker, a removed memory line, a run looked at late", async () => {
   const [, b] = await bots("scout");
   const { quiet } = await mod("bots/bot.js"), Mem = await mod("bots/memory.js"), R = await mod("bots/runs.js");

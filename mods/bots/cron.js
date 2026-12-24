@@ -1,6 +1,8 @@
 // Five-field cron ("minute hour day-of-month month day-of-week"), local time.
 // Fields take *, a, a-b, a,b,c and /step. Day-of-week is 0-7, 0 and 7 Sunday.
 // As in cron, when both day fields are restricted either one matching is enough.
+// A time the clocks jump over is due once, at the first time there is after the jump; a time that
+// comes twice is due once, the first time.
 
 const RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
 
@@ -30,42 +32,90 @@ export function parse(text) {
   return { sets, anyDom: parts[2] === "*", anyDow: parts[4] === "*" };
 }
 
-function matches(c, d) {
-  const [min, hour, dom, mon, dow] = c.sets;
-  if (!min.has(d.getMinutes()) || !hour.has(d.getHours()) || !mon.has(d.getMonth() + 1)) return false;
-  const onDom = dom.has(d.getDate()), onDow = dow.has(d.getDay());
+const MINUTE = 60000, DAY = 1440 * MINUTE;
+// Time is stepped as instants, and only ever read as local time, never written: setting a Date's
+// fields moves it by itself at a clock change, and not the same way in every engine.
+const floor = (ms) => Math.floor(ms / MINUTE) * MINUTE;
+
+function onDay(c, month, date, weekday) {
+  if (!c.sets[3].has(month)) return false;
+  const onDom = c.sets[2].has(date), onDow = c.sets[4].has(weekday);
   if (c.anyDom && c.anyDow) return true;
   if (c.anyDom) return onDow;
   if (c.anyDow) return onDom;
   return onDom || onDow;
 }
+const matches = (c, minute, hour, month, date, weekday) => c.sets[0].has(minute) && c.sets[1].has(hour) && onDay(c, month, date, weekday);
+// A local time written as if it were UTC, so that one the clocks skip can be written too.
+const wallOf = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes());
 
-const minute = (ms) => { const d = new Date(ms); d.setSeconds(0, 0); return d; };
+// Whether something is due in the minute that begins at `t`, `d`.
+function due(c, t, d) {
+  const off = d.getTimezoneOffset();
+  if (d.getMinutes() % 15 === 0) { // the clocks only ever land on a quarter hour
+    const before = new Date(t - MINUTE);
+    if (before.getTimezoneOffset() > off) { // they have just jumped forward
+      for (let wall = wallOf(before) + MINUTE, end = wallOf(d); wall < end; wall += MINUTE) {
+        const w = new Date(wall);
+        if (matches(c, w.getUTCMinutes(), w.getUTCHours(), w.getUTCMonth() + 1, w.getUTCDate(), w.getUTCDay())) return true;
+      }
+    }
+  }
+  if (!matches(c, d.getMinutes(), d.getHours(), d.getMonth() + 1, d.getDate(), d.getDay())) return false;
+  // Not the second time round of a time the clocks went back over.
+  const back = off - new Date(t - 180 * MINUTE).getTimezoneOffset();
+  return !(back > 0 && wallOf(new Date(t - back * MINUTE)) === wallOf(d));
+}
 
-/** The latest matching minute after `after` and up to `now` (both ms), looking back at most `graceMin`. */
+// How many minutes on (`way` 1: to the next day or hour) or back (-1: to the first of this one) can be
+// stepped at once from `d`, because nothing is due in between. Never over a change of the clocks.
+function stride(c, t, d, way) {
+  const h = d.getHours(), m = d.getMinutes();
+  const size = !onDay(c, d.getMonth() + 1, d.getDate(), d.getDay()) ? 1440 : !c.sets[1].has(h) ? 60 : 0;
+  if (!size) return 1;
+  const into = size === 60 ? m : h * 60 + m, n = way > 0 ? size - into : into;
+  return n > 1 && new Date(t + way * n * MINUTE).getTimezoneOffset() === d.getTimezoneOffset() ? n : 1;
+}
+
+/** The latest due minute after `after` and up to `now` (both ms), looking back at most `graceMin`. */
 export function latestDue(cron, after, now, graceMin = 720) {
   const c = parse(cron);
   if (!c) return null;
-  const d = minute(now);
-  for (let i = 0; i <= graceMin; i++) {
-    if (d.getTime() <= after) return null;
-    if (matches(c, d)) return d.getTime();
-    d.setMinutes(d.getMinutes() - 1);
+  let t = floor(now);
+  for (const oldest = t - graceMin * MINUTE; t >= oldest && t > after;) {
+    const d = new Date(t);
+    if (due(c, t, d)) return t;
+    t -= stride(c, t, d, -1) * MINUTE;
   }
   return null;
 }
 
-/** The next matching minute after `from` (ms), within about a year, or null. */
+// Answers that still hold: a screen asks again at every draw, and a yearly line or one no day matches
+// is a long walk. [since, at]: from `since` up to `at` the next one is `at`.
+const known = new Map();
+
+/** The next due minute after `from` (ms), within about a year, or null. */
 export function next(cron, from) {
+  // (The two offsets: another time zone has other answers.)
+  const key = `${cron}|${new Date(0).getTimezoneOffset()},${new Date(15552000000).getTimezoneOffset()}`, since = floor(from);
+  const had = known.get(key) ?? [];
+  const hit = had.find(([lo, at]) => since >= lo && since < (at ?? lo + DAY));
+  if (hit) return hit[1];
+  const at = walk(cron, from);
+  if (known.size >= 200) known.delete(known.keys().next().value);
+  known.set(key, [[since, at], ...had].slice(0, 8));
+  return at;
+}
+
+function walk(cron, from) {
   const c = parse(cron);
   if (!c) return null;
-  const d = minute(from);
-  for (let i = 0; i < 527040; i++) {
-    d.setMinutes(d.getMinutes() + 1);
-    // Skip whole days and hours that can't match, so a yearly schedule stays cheap.
-    if (!c.sets[3].has(d.getMonth() + 1)) { d.setDate(d.getDate() + 1); d.setHours(0, -1, 0, 0); continue; }
-    if (!c.sets[1].has(d.getHours())) { d.setMinutes(59); continue; }
-    if (matches(c, d)) return d.getTime();
+  let t = floor(from) + MINUTE;
+  // (29 February can be eight years away.)
+  for (const end = t + 8 * 366 * DAY; t < end;) {
+    const d = new Date(t);
+    if (due(c, t, d)) return t;
+    t += stride(c, t, d, 1) * MINUTE;
   }
   return null;
 }

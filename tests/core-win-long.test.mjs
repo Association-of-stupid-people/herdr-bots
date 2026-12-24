@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
 
@@ -156,6 +156,70 @@ test("a routine's result of any length is kept", async () => {
     same(row?.text, text(n).trim(), `result ${n}`);
   }
   assert.deepEqual((await R.results(b)).map((r) => r.text.length), SIZES);
+});
+
+// Home reads results.jsonl with a call that takes no file over 1 MiB.
+let asked = 0; // (where a session's file is, is remembered: a new name each time)
+const runAll = async (b, sizes) => {
+  const R = await mod("bots/runs.js"), S = await mod("bots/store.js"), out = [];
+  mkdirSync(S.stateDir(b), { recursive: true });
+  for (const [i, n] of sizes.entries()) {
+    const session = `kept-${++asked}`;
+    writeFileSync(`${S.stateDir(b)}/runs.json`, JSON.stringify([{ id: `r${i}`, name: "Digest", session, at: Date.now() - 60000 }]));
+    lines(join(fake.home, ".claude", "projects", "p", `${session}.jsonl`), [reply(text(n))]);
+    out.push(...(await R.tickRuns(b)));
+  }
+  return [R, out, `${S.stateDir(b)}/results.jsonl`];
+};
+
+test("many long results all stay on Home: the file never grows past what can be read", async () => {
+  const [, b] = await bot();
+  const [R, , path] = await runAll(b, Array.from({ length: 30 }, () => 40000));
+  assert.ok(readFileSync(path).length < 1000000, `${readFileSync(path).length} bytes`);
+  const rows = await R.results(b);
+  assert.equal(rows.length, 30);
+  assert.equal(rows.at(-1).text, text(40000).trim());
+  assert.match(rows[0].text, /no longer kept here/);
+});
+
+test("a result too long to keep whole says that it was cut", async () => {
+  const [, b] = await bot();
+  const [R] = await runAll(b, [300000]);
+  const [row] = await R.results(b);
+  assert.ok(row.text.startsWith(text(300000).slice(0, 50000)) && row.text.length < 61000, `${row.text.length}`);
+  assert.match(row.text, /Cut here: too long to keep/);
+});
+
+test("a result that cannot be written is said on Home, and kept once it can be", async () => {
+  const [S, b] = await bot();
+  const path = `${S.stateDir(b)}/results.jsonl`;
+  mkdirSync(path, { recursive: true }); // nothing can be appended to a folder
+  const [R, told] = await runAll(b, [500]);
+  assert.match(told[0].text, /couldn't be recorded/);
+  const readable = async () => { try { return await R.results(b); } catch (e) { return e.message; } };
+  rmdirSync(path);
+  let rows = await readable();
+  assert.deepEqual(rows.map((r) => [r.name, r.outcome, /couldn't be kept here/.test(r.text), r.seen]), [["Digest", "failed", true, true]]);
+  // Tried again a minute later, and said once.
+  assert.deepEqual(await R.tickRuns(b), []);
+  const list = `${S.stateDir(b)}/runs.json`;
+  writeFileSync(list, JSON.stringify(JSON.parse(readFileSync(list, "utf8")).map((r) => ({ ...r, triedAt: Date.now() - 61000 }))));
+  assert.equal((await R.tickRuns(b)).length, 1);
+  rows = await R.results(b);
+  assert.deepEqual(rows.map((r) => [r.outcome, r.text]), [["finished", text(500).trim()]]);
+});
+
+test("the manifest of an export is whole, however long the schedules are", { skip: !W.IS_WINDOWS }, async () => {
+  const [S, b] = await bot();
+  const Work = await mod("bots/work.js");
+  mkdirSync(join(b.home, "automations"), { recursive: true });
+  writeFileSync(join(b.home, "automations", "digest.json"), JSON.stringify({ name: "Digest", cron: "30 9 * * *", prompt: text(40000) }));
+  // Git for Windows has no zip: PowerShell is left the folder. Failing here keeps it to be read.
+  fake.commands["powershell.exe"] = () => ({ code: 1, stdout: "", stderr: "not today" });
+  await assert.rejects(Work.exportBot(b), /not today/);
+  const manifest = JSON.parse(readFileSync(`${S.stateDir(b)}/package/manifest.json`, "utf8"));
+  same(manifest.schedules[0].prompt, text(40000), "prompt");
+  nothingLeft();
 });
 
 // ---- time limits ----

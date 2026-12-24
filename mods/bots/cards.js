@@ -125,7 +125,7 @@ const textOf = (content) => (typeof content === "string" ? content : (Array.isAr
 // Terminal colour and link codes: a card draws words.
 const ANSI = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)?|\[[0-9;:?<=>]*[ -\/]*[@-~]|[@-Z\\-_])/g;
 const plain = (s) => String(s ?? "").replace(ANSI, "");
-const REJECTED = /^(The user doesn't want to proceed with this tool use|The user doesn't want to take this action|Permission to use .{1,80} has been denied)/;
+export const REJECTED = /^(The user doesn't want to proceed with this tool use|The user doesn't want to take this action|Permission to use .{1,80} has been denied)/;
 
 export class Deck {
   /** `lines`: how many of a session's last lines a first read takes. `cards`: the most it holds. */

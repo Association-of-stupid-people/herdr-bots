@@ -166,6 +166,8 @@ export async function settleRequests(b, bots) {
     if (!asker) { over.push([r, null]); continue; }
     // Still waiting to be delivered (paused, a usage limit, not ready): it hasn't failed to start.
     if (queue.some((x) => x.chat === r.chat && x.text.includes(`[Herdr from ${r.fromName} · ${r.type}]`))) { still.push(r); continue; }
+    // A deleted chat that can still be undone (trash.js) is not gone: its request waits.
+    if ((b.deleted ?? []).some((c) => c.id === r.chat)) { still.push(r); continue; }
     // A chat removed since: its mail went to the Home Chat.
     const chat = chatsOf(b).some((c) => c.id === r.chat) ? r.chat : HOME;
     const st = statusOf(b, chat);
