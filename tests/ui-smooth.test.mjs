@@ -59,10 +59,14 @@ async function shown(chats = { "s-home": 3, "s-side": 2, "s-clerk": 2 }) {
 }
 const textOf = (el) => texts(el).join("\n");
 const handle = (v) => v.at?.handle ?? v.scroll;
+const R = await mod("bots/reading.js");
 /** The area laid out as a long conversation and the reader at `y` (1600 is the end, where it is first laid out). */
 function at(m, y, h = handle(m.v)) {
   if (!h.view) { h.view = 400; h.content = 2000; h.y = 1600; m.v.quick(m.cx); }
-  h.content = 2000; h.y = y;
+  h.content = 2000;
+  // A move is the reader's own doing: a turn of the wheel.
+  if (y !== h.y) R.wheel([m.v.at, m.v.roomAt].find((x) => x.handle === h), { delta: { x: 0, y: h.y - y } });
+  h.y = y;
   m.v.quick(m.cx);
 }
 const readAgain = async (m) => { m.v.loadChat(m.cx); await idle(); return m.draw(); };
@@ -200,7 +204,7 @@ test("a room's Show earlier keeps the place the same way, and it follows who sta
   draw();
   assert.equal(h.scrolled.length, 1, "once");
 
-  h.y = 10; v.quick(cx);
+  at(m, 10, h);
   h.scrolled.length = 0;
   fake.terminals = [...fake.terminals, term("clerk", "working", { chat: "g-g1" })];
   el = draw();
@@ -322,7 +326,7 @@ test("a room follows and releases the same way", async () => {
   posts = [...posts, post(2)];
   await v.loadRoom(); draw();
   assert.equal(scrolls(h), n + 1);
-  h.y = 100; v.quick(cx);
+  at(m, 100, h);
   n = scrolls(h);
   append("s-home", "meanwhile", "chat news"); // a bot's own chat is still read while the room is shown
   v.loadChat(cx);
@@ -597,16 +601,22 @@ test("in a room too", async () => {
 
 // ---- where the reader is (reading.js) ----
 
-test("only a move up releases; the kept conversations are bounded and let their handles go", async () => {
-  const R = await mod("bots/reading.js");
+test("only the reader's move up releases; the kept conversations are bounded and let their handles go", async () => {
   const h = ScrollHandle.new(), at = R.reading(h);
   assert.equal(R.arrived(at), true, "not laid out yet: at the end");
   h.view = 100; h.content = 500; h.y = 400; R.look(at);
   h.content = 900;
   assert.equal(R.arrived(at), true, "growth");
   h.y = 300;
+  assert.equal(R.arrived(at), true, "moved up by nothing the reader did");
+  h.y = 400; R.look(at);
+  R.wheel(at, { delta: { x: 0, y: 100 } });
+  h.y = 300;
   assert.equal(R.arrived(at), false);
   assert.equal(at.below, true);
+  h.y = 800; R.look(at);
+  assert.equal(at.following, false, "at the end, but not brought there by the reader");
+  R.wheel(at, { delta: { x: 0, y: -100 } });
   h.y = 500; R.look(at);
   assert.equal(at.following, false, "down, but not to the end");
   h.y = 800; R.look(at);
@@ -676,7 +686,7 @@ async function upInARoom(count) {
   draw();
   const h = v.roomAt.handle;
   h.view = 400; h.content = 2000; h.y = 1600; v.quick(cx);
-  h.y = 100; v.quick(cx);
+  at(m, 100, h);
   const add = async (n) => { posts.push(...Array.from({ length: n }, (_, i) => posted(posts.length + i))); await v.loadRoom(); return draw(); };
   return { ...m, add, h };
 }
@@ -716,7 +726,7 @@ for (const added of [20, 60, 150, 300]) {
     const m = await upInARoom(200);
     let el = await m.add(added);
     for (let first = 140; first > 0;) {
-      m.h.y = 12; m.v.quick(m.cx);
+      at(m, 12, m.h);
       el = press(m, el, "room-earlier");
       first = Math.max(0, first - 60);
       assert.equal(postsOf(el)[0], `post ${first}`);

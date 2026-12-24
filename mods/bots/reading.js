@@ -20,27 +20,101 @@ export function atEnd(handle) {
 
 /** A conversation not read yet, at its end. */
 export const reading = (handle, key = null) => ({ key, handle, following: true, below: false, y: 0,
+  held: false, // the button is down over the conversation
+  off: false, // the wheel took the reader up: only their own hand brings them back
+  end: null, stuck: null, tries: 0, checking: false, // the last row drawn; getting back to it (catchUp); a recheck is on its way
+  previews: new Map(), gone: new Map(), as: new Map(), had: new Set(), // the elements messages are drawn as (elementOf)
   items: [], loadedKey: null, turns: {}, limit: null, // what was drawn
   jump: false, // the next draw goes to the end
   cards: 0, busy: 0, extra: null, // what the last draw held
   first: null, last: null, shown: [], cut: false, // what it drew: the ids of its ends, the items, and whether more come after them
-  live: null, held: {}, // the turn drawn as running: { id, step }; turns kept that way for a reader up in them
+  live: null, kept: {}, // the turn drawn as running: { id, step }; turns kept that way for a reader up in them
   anchor: null }); // "Show earlier" and "Show newer": what to put back in place
 
 /**
- * Takes in where the scroll area is now. Only a move up away from the end releases the reader:
- * content that grows under them, or a box that shrinks, does not. True when following changed.
+ * Takes in where the scroll area is now. Only the reader releases themselves: with the wheel (`wheel`),
+ * or by moving up with the button held over the conversation (`press`: its scrollbar, a selection
+ * dragged). A move up that a change of layout made (a box of another height, a message not yet laid
+ * out) does not: `catchUp` takes them back. True when following changed.
  */
 export function look(at) {
   if (!laidOut(at)) return false;
   const was = at.following, y = at.handle.offset().y;
-  if (atEnd(at.handle) && !at.cut) follow(at); // the foot of what is drawn is not the end while more come after it
-  else if (y < at.y - 1) at.following = false;
+  // The foot of what is drawn is not the end while more come after it. And turned up, a scroll that was on
+  // its way can still land at the end: that is not the reader coming back.
+  if (atEnd(at.handle) && !at.cut && (!at.off || at.handle.content_size().height <= at.handle.viewport_size().height + SLACK)) follow(at);
+  else if (at.held && y < at.y - 1) { at.following = false; at.off = true; }
   at.y = y;
   return was !== at.following;
 }
+/** A turn of the wheel over the conversation: up, it ends following at once. True when it did. */
+export function wheel(at, e) {
+  if (e?.delta?.y < 0) at.off = false;
+  if (!(e?.delta?.y > 0) || !laidOut(at) || at.handle.content_size().height <= at.handle.viewport_size().height + SLACK) return false;
+  const was = at.following;
+  at.following = false; at.off = true; at.jump = false; at.y = at.handle.offset().y;
+  return was;
+}
+/** The button went down over the conversation. */
+export function press(at) { at.held = true; at.off = false; at.jump = false; if (laidOut(at)) at.y = at.handle.offset().y; }
+/** And up again, wherever: what it moved meanwhile is the reader's. True when following changed. */
+export function release(at) {
+  if (!at.held) return false;
+  const changed = look(at);
+  at.held = false;
+  return changed;
+}
+/**
+ * A reader who follows and was left short of the end by the layout is taken to it again (`at.end`: the
+ * last row drawn). The next frame does it; true when the view must be drawn for one, as nothing else
+ * would bring it. Given up when three times changed nothing.
+ */
+export function catchUp(at) {
+  if (!at.following || at.held || at.cut || at.checking || at.end == null || atEnd(at.handle)) { at.stuck = null; return false; }
+  const h = at.handle, now = `${h.offset().y} ${h.content_size().height} ${h.viewport_size().height}`;
+  at.tries = now === at.stuck ? at.tries + 1 : 0;
+  at.stuck = now;
+  if (at.tries > 2) return false;
+  h.scroll_to_item(at.end);
+  return at.tries === 2;
+}
+
+const bare = (text) => String(text ?? "").replace(/\s+/g, "");
+/**
+ * Says what is previewed in this draw, as [[element id, text]]; call it before `elementOf`, and before
+ * `drew`.
+ */
+export function previewing(at, previews) {
+  const now = new Map(previews.map(([id, text]) => [id, bare(text)]));
+  for (const [id, words] of at.previews) if (!now.has(id)) at.gone.set(id, words);
+  for (const id of now.keys()) at.gone.delete(id);
+  while (at.gone.size > 8) at.gone.delete(at.gone.keys().next().value);
+  at.previews = now;
+  at.had = new Set(at.shown.map((x) => x.id));
+}
+/**
+ * The element a saved message is drawn as (`own`, but for one that takes a preview's place: it takes
+ * the preview's element). A new element is not laid out on its first frame, and the conversation would
+ * be shorter by the reply for it.
+ */
+export function elementOf(at, id, own, text) {
+  const kept = at.as.get(id);
+  if (kept) return at.previews.has(kept) ? own : kept; // (the preview back again: never two of one element)
+  if (!at.gone.size || at.had.has(id)) return own;
+  const words = bare(text);
+  if (words) for (const [element, was] of at.gone) {
+    if (!was || !(words.includes(was) || was.includes(words))) continue;
+    at.gone.delete(element);
+    at.as.set(id, element);
+    if (at.as.size > 60) at.as.delete(at.as.keys().next().value);
+    return element;
+  }
+  return own;
+}
+
 /** The reader opened or shut something in place: whether they are still at the end is asked afresh. */
 export function recheck(at) {
+  at.checking = false;
   if (!laidOut(at)) return false;
   const was = at.following;
   if (atEnd(at.handle) && !at.cut) follow(at); else at.following = false;
@@ -53,7 +127,7 @@ export function arrived(at) {
   if (!at.following) at.below = true;
   return at.following;
 }
-export function follow(at) { at.following = true; at.below = false; }
+export function follow(at) { at.following = true; at.below = false; at.off = false; }
 
 // `line(x)`: takes a line of its own; `joined(x)`: drawn as one with what is before it (a turn's
 // parts). No more than six items are taken for a line.

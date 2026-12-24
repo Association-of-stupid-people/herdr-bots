@@ -9,8 +9,8 @@ import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
 import * as M from "./memory.js";
-import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, ic, picture, button, iconButton, small, pills, find, lookOf, spinner, guard, openPath, setupCard, awaited, latest, holdPlace, EARLIER, FOOT, FOOT_SHORT } from "./ui.js";
-import { firstDrawn, stops, drew, DRAWN } from "./reading.js";
+import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, ic, picture, button, iconButton, small, pills, find, lookOf, spinner, guard, openPath, setupCard, awaited, hand, latest, holdPlace, EARLIER, FOOT, FOOT_SHORT } from "./ui.js";
+import { firstDrawn, stops, drew, wheel, previewing, elementOf, DRAWN } from "./reading.js";
 import { closeView, newBotDialog, templatesDialog, reviewDialog } from "./nav.js";
 import { partial } from "./stream.js";
 import { side } from "./home.js";
@@ -131,6 +131,7 @@ function chat(v, b, t) {
     .child(div().id(id).max_w(600).min_w(0).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised)
       .text_size(13.5).opacity(faint ? 0.55 : 1).child(text)));
   const md = (id, text) => TextView.markdown(id, text).selectable();
+  const saved = (x) => md(elementOf(at, x.id, `m-${x.id}`, x.text), x.text); // (a preview's element goes on in it)
   // A turn: what the bot did after one message. As in Orca, only its last message stays in view
   // once it ends: its steps and what it said before them fold under "Worked for".
   let turn = null;
@@ -140,9 +141,9 @@ function chat(v, b, t) {
     const id = turn.id;
     // A reader who was up while this turn ran keeps it as it was when it ends: the same steps, at the
     // same sizes. Folding or restyling it would move the text they are reading.
-    const kept = at.live?.id === id ? at.live.step : at.held[id]; // the first step drawn last time
-    if (!live && at.live?.id === id) { if (at.following) delete at.held[id]; else at.held[id] = at.live.step; at.live = null; }
-    const held = !live && Object.hasOwn(at.held, id), asLive = live || held;
+    const kept = at.live?.id === id ? at.live.step : at.kept[id]; // the first step drawn last time
+    if (!live && at.live?.id === id) { if (at.following) delete at.kept[id]; else at.kept[id] = at.live.step; at.live = null; }
+    const held = !live && Object.hasOwn(at.kept, id), asLive = live || held;
     const open = asLive || v.turns[id];
     const took = (turn.end || Date.now()) - (turn.start || Date.now());
     // One note per item a turn touched, worded by the most telling thing it did to it.
@@ -168,7 +169,7 @@ function chat(v, b, t) {
     const headAt = rows.length;
     rows.push(row(h_flex().id(`turn-${id}`).h(30).gap(8).items_center().text_size(13).text_color(t.muted)
       .when(folded && !live, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => { if (held) delete at.held[id]; delete at.pages?.[id]; v.turns[id] = !open; v.recheckSoon(cx); cx.notify(); }))
+        .on_click((_e, cx) => { if (held) delete at.kept[id]; delete at.pages?.[id]; v.turns[id] = !open; v.recheckSoon(cx); cx.notify(); }))
       .child(v.avatar(b, t, 20))
       .when(live, (el) => el.child(spinner(12, t.working)))
       .child(live ? `Working for ${span(took)}` : `Worked for ${span(took)}`)
@@ -205,8 +206,8 @@ function chat(v, b, t) {
       if (x === final) continue;
       if (x.kind === "step") { if (open && shown.has(x) && room()) rows.push(row(h_flex().pl(28).py(2).gap(8).items_center().text_size(12).text_color(t.dim).child(div().truncate().child(x.text)))); }
       else if (x.kind === "text") {
-        if (asLive) { if (x === answer || room()) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${x.id}`, x.text)))); }
-        else if (open && room()) rows.push(row(div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(md(`m-${x.id}`, x.text))));
+        if (asLive) { if (x === answer || room()) rows.push(row(div().py(5).text_size(13.5).child(saved(x)))); }
+        else if (open && room()) rows.push(row(div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(saved(x))));
       }
       else if (x.kind === "item") rows.push(row(h_flex().id(`note-${x.id}`).h(26).gap(6).items_center().cursor_pointer().text_size(13).text_color(t.muted)
         .on_click((_e, cx) => { v.side = "home"; v.narrowPanel = true; v.openTheItem(x.n, cx); })
@@ -218,7 +219,7 @@ function chat(v, b, t) {
     }
     if (more) rows.splice(cutAt, 0, turnPage("turn-more", `${more} more in this turn`, skip + DRAWN));
     if (earlier) rows.splice(headAt + 1, 0, turnPage("turn-before", `${earlier} earlier in this turn`, Math.max(0, skip - DRAWN)));
-    if (final) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${final.id}`, final.text))));
+    if (final) rows.push(row(div().py(5).text_size(13.5).child(saved(final))));
     turn = null;
   };
   const head = (icon, text) => h_flex().gap(6).items_center().text_size(13).text_color(t.muted).child(ic(icon, 14, t.muted)).child(div().truncate().child(text));
@@ -239,6 +240,7 @@ function chat(v, b, t) {
   // What is being written and not saved yet, weighed against the very items drawn, so never twice; drawn
   // as a saved message is, so nothing moves when one takes its place; and where its asking is.
   const writing = v.loadedKey === v.chatKey(b) ? partial(b, v.chat, v.items) : [];
+  previewing(at, writing.map((m) => [`live-${m.id}`, m.text]));
   const write = (list) => { for (const m of list) rows.push(row(div().py(5).text_size(13.5).child(md(`live-${m.id}`, m.text)))); };
   const last = writing.filter((m) => !m.before);
   const stop = stops(at, all, CHAT_PAGE), marks = []; // where a later draw may start: [row, id]
@@ -385,7 +387,8 @@ function chat(v, b, t) {
   if (at.following && (cards > at.cards || news)) at.jump = true;
   else if (news) at.below = true;
   at.cards = cards; at.extra = extra;
-  if (at.jump) { at.jump = false; at.anchor = null; at.handle.scroll_to_item(rows.length - 1); }
+  at.end = rows.length - 1;
+  if (at.jump) { at.jump = false; at.anchor = null; at.stuck = null; at.handle.scroll_to_item(at.end); }
   else holdPlace(rows, at);
 
   // A new bot whose first turn ended with nothing said can be greeted again.
@@ -412,8 +415,8 @@ function chat(v, b, t) {
             : clip(v.purpose[b.slug], 240) || `Ask ${b.name} anything. It remembers what matters across chats.`))
         .when(silent, (el) => el.child(button("kick-again", "Try again", t, (cx) => v.retryKickoff(b, cx), true)))
       // The conversation fades in the first time it is read. Each chat is its own element: a switch to one already read doesn't.
-      : v_flex().relative().flex_1().min_h(0)
-        .child(v_flex().id(`chat-rows-${b.slug}-${v.chat}`).flex_1().min_h(0).track_scroll(at.handle).overflow_y_scrollbar().opacity(read || sent || cards ? 1 : 0).transition("opacity", FADE).children(rows))
+      : hand(v_flex().id("chat-hand").relative().flex_1().min_h(0), at)
+        .child(v_flex().id(`chat-rows-${b.slug}-${v.chat}`).flex_1().min_h(0).track_scroll(at.handle).on_scroll_wheel((e, cx) => { if (wheel(at, e)) cx.notify(); }).overflow_y_scrollbar().opacity(read || sent || cards ? 1 : 0).transition("opacity", FADE).children(rows))
         .when(!read && !sent && !cards, (el) => el.child(v_flex().absolute().top(0).left(0).size_full()
           .child(awaited(t, failed, failed ? (cx) => { v.readError = null; v.unreadFrom = null; v.loadChat(cx); cx.notify(); } : null))))
         .when(!at.following && (at.below || at.cut || asking > 0), (el) => el.child(latest("chat-latest", asking > 0, t, (cx) => { v.toEnd(); cx.notify(); }))))

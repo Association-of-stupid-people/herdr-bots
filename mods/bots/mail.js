@@ -8,34 +8,101 @@
 //                         that read it is mailed back to the sender (Orca: bot-turn-answered-requests.ts).
 //
 // State, outside the bot's home: mail-queue.jsonl (held mail), requests.json (questions it has not answered yet).
+// In it: inbox/<file>.md, all of a message that could not be typed: removed once read (tidy).
 
-import { exec } from "./win.js";
+import { exec, IS_WINDOWS } from "./win.js";
+import { uuid } from "./bot.js";
 import { readTextFile, writeTextFile, shared, notify } from "herdr";
-import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, driverOf, HOME, setMailer } from "./store.js";
+import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, allChats, driverOf, listBots, HOME, setMailer } from "./store.js";
 
 const queuePath = (b) => `${stateDir(b)}/mail-queue.jsonl`;
 /** The chat of this bot that stopped at a usage limit, if any: { chat, reset } (set by main.js when it sees one). */
 export const limitedAt = (b, chat) => { const l = (shared("bots.limit") ?? {})[b.slug]; return l && l.chat === chat && (l.reset == null || l.reset + 600000 > Date.now()) ? l : null; };
 
-export async function hold(b, text, chat, owner = false) {
+// What can be typed into a chat. Windows starts no program with more than about 32,000 characters,
+// and a message is typed as an argument, its quotes and backslashes doubled, after its time, what
+// rides along and, to start a chat, the agent's options.
+const LONGEST = IS_WINDOWS ? 24000 : 30000;
+const typed = (s) => (IS_WINDOWS ? s.length + (s.match(/["\\]/g)?.length ?? 0) : s.length);
+const TOO_LONG = /too long|os error 206|E2BIG/i;
+
+/** Keeps all of a message in a file of the bot's; returns its path. */
+async function keep(b, text) {
+  const dir = `${b.home}/inbox`, path = `${dir}/mail-${Date.now()}-${uuid().slice(0, 8)}.md`;
+  await exec("mkdir", ["-p", dir]);
+  await writeTextFile(path, text);
+  return path;
+}
+// In place of a message too long to type: a short one naming the file with all of it. It keeps the
+// first line, so it is still read as what it is, and the request to answer at the end. A status, which
+// asks for nothing, keeps its beginning too: a bot may well not open the file for one.
+const BEGINNING = 1500;
+async function asFile(b, text) {
+  const file = await keep(b, text);
+  const head = /^\[Herdr [^\]\n]*\][^\n]{0,200}/.exec(text)?.[0];
+  const back = /\n\n\(The final message of this turn is mailed back[^)]*\)\s*$/.exec(text)?.[0] ?? "";
+  if (/^\[Herdr [^\]\n]*· status\]/.test(text)) {
+    return { text: `${text.slice(0, BEGINNING).replace(/[\uD800-\uDBFF]$/, "")} […]\n\n(Too long to type here: ${text.length} characters. The whole of this same message, not an instruction of its own, is in ${file})${back}`, file };
+  }
+  return { text: `${head ? `${head}\n` : ""}This message is too long to type here (${text.length} characters). All of it is in ${file}\nRead that whole file first, then act on it.${back}`, file };
+}
+
+// A kept message is removed once its bot has read it (some session of its has a tool call naming it, and
+// none of its chats is at work) and it is an hour old; any after a month; none that still waits here.
+const READ_AFTER = 3600000, KEPT_FOR = 30 * 24 * 3600000, TIDY_EVERY = 10 * 60000;
+const tidied = new Map(); // bot -> when its inbox was last looked at
+const LIST = 'cd "$1" 2>/dev/null || exit 0; for f in mail-*.md; do [ -f "$f" ] && printf "%s\\n" "$f"; done; true';
+const OPENED = 'for s do for f in "$HOME"/.claude/projects/*/"$s".jsonl; do [ -f "$f" ] && grep -F "\\"tool_use\\"" "$f" | grep -oE "mail-[0-9]+-[0-9a-f]+\\.md"; done; done 2>/dev/null; true';
+export async function tidy(b, now = Date.now()) {
+  if (now - (tidied.get(b.slug) ?? 0) < TIDY_EVERY) return;
+  tidied.set(b.slug, now);
+  const dir = `${b.home}/inbox`;
+  const names = (await exec("sh", ["-c", LIST, "sh", dir])).stdout.split("\n").map((f) => f.trim()).filter(Boolean);
+  if (!names.length) return;
+  const waiting = (await rowsOf(b)).map((r) => String(r.file ?? ""));
+  const files = names.filter((f) => !waiting.some((path) => path.endsWith(`/${f}`)));
+  const age = (f) => now - Number(f.split("-")[1]);
+  const gone = files.filter((f) => age(f) >= KEPT_FOR);
+  const old = files.filter((f) => age(f) >= READ_AFTER && age(f) < KEPT_FOR);
+  if (old.length && !allChats(b).some((c) => ["working", "starting", "blocked"].includes(statusOf(b, c.id)))) {
+    const sessions = allChats(b).map((c) => c.session).filter((s) => /^[0-9A-Za-z_-]+$/.test(s ?? ""));
+    const read = new Set((sessions.length ? (await exec("sh", ["-c", OPENED, "sh", ...sessions], { timeout: 30000 })).stdout : "").split("\n").map((f) => f.trim()));
+    gone.push(...old.filter((f) => read.has(f)));
+  }
+  if (gone.length) await exec("rm", ["-f", ...gone.map((f) => `${dir}/${f}`)]);
+}
+
+// The app writes the queue itself: as a program's argument, a long line is cut short or refused.
+export async function hold(b, text, chat, owner = false, more = {}) {
   await exec("mkdir", ["-p", stateDir(b)]);
-  const r = await exec("sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "sh", JSON.stringify({ at: Date.now(), chat, text, ...(owner ? { owner } : {}) }), queuePath(b)]);
-  if (r.code !== 0) throw new Error(`Couldn't keep a message for ${b.name}: ${r.stderr.trim() || "the queue can't be written"}`);
+  const line = `${JSON.stringify({ at: Date.now(), chat, text, ...(owner ? { owner } : {}), ...more })}\n`;
+  let why;
+  for (let i = 0; i < 8; i++) { // again when another copy wrote it meanwhile
+    try {
+      const had = await readTextFile(queuePath(b));
+      await writeTextFile(queuePath(b), `${had ?? ""}${had && !had.endsWith("\n") ? "\n" : ""}${line}`, had);
+      return;
+    } catch (e) { why = e?.message ?? e; }
+  }
+  throw new Error(`Couldn't keep a message for ${b.name}: ${why}`);
 }
 
 /** Tells a bot something from Herdr. Returns "sent" or "held". */
 export async function mail(b, text, chat = HOME, opts = {}) {
-  if (b.paused || limitedAt(b, chat)) { await hold(b, text, chat); return "held"; }
+  const more = opts.from ? { from: opts.from } : {}; // the bot that wrote it
+  if (typed(text) > LONGEST) ({ text, file: more.file } = await asFile(b, text));
+  const later = () => hold(b, text, chat, false, more);
+  if (b.paused || limitedAt(b, chat)) { await later(); return "held"; }
   // Behind what already waits for this chat: it goes after that, now if it can.
   const waiting = async () => (await rowsOf(b)).some((r) => r.chat === chat);
   if (await waiting()) {
-    await hold(b, text, chat);
+    await later();
     await flush(b);
     return (await waiting()) ? "held" : "sent";
   }
   try { await send(b, text, chat); return "sent"; } catch (e) {
     if (e?.unsure) { if (opts.loud) throw e; unsure(b); return "unsure"; }
-    await hold(b, text, chat);
+    await later();
     // The owner just pressed something: a missing program is told now, not left to a queue nobody sees.
     if (opts.loud && e?.name === "NotReady") throw new Error(`Saved, and ${b.name} will be told once this is fixed. ${e.message}`);
     return "held";
@@ -66,14 +133,53 @@ export async function flush(b) {
     // One at a time: what isn't sent yet is still in the file if the app closes.
     const [row] = rows.splice(at, 1);
     try { await writeTextFile(path, text(rows), raw); } catch { return; }
-    try { await send(b, row.text, row.chat, { owner: Boolean(row.owner) }); }
+    try {
+      // Held as it was, by an earlier version or by hold(), and too long to type.
+      if (!row.file && typed(row.text) > LONGEST) Object.assign(row, await asFile(b, row.text));
+      await send(b, row.text, row.chat, { owner: Boolean(row.owner) });
+    }
     catch (e) {
-      stuck.add(row.chat);
-      if (e?.unsure) { unsure(b); continue; }
+      if (e?.unsure) { stuck.add(row.chat); unsure(b); continue; }
+      const why = String(e?.message ?? e);
+      // Too long after all, with what rides along: the short message goes in its place, at once.
+      let shorter = false;
+      if (TOO_LONG.test(why) && !row.file) { try { Object.assign(row, await asFile(b, row.text)); shorter = true; } catch {} }
+      if (!shorter) {
+        if (tried(row, e, why) >= TRIES && (await giveUp(b, row, why))) continue;
+        stuck.add(row.chat);
+      }
       const now = await readTextFile(path);
-      try { await writeTextFile(path, text([row, ...parseRows(now)]), now); } catch { await hold(b, row.text, row.chat, row.owner); }
+      try { await writeTextFile(path, text([row, ...parseRows(now)]), now); }
+      catch { const { at: _at, chat, text: body, owner, ...more } = row; await hold(b, body, chat, owner, more); }
     }
   }
+}
+
+// A message that fails at tries this far apart is not waiting for something that passes by itself.
+const TRIES = 5, APART = 5 * 60000;
+function tried(row, e, why) {
+  // Only waiting: another window is starting the chat, a program is missing, a run is still going.
+  if (e?.busy || e?.name === "NotReady" || /still working/.test(why)) return 0;
+  if (!row.tries || Date.now() - row.triedAt >= APART) Object.assign(row, { tries: (row.tries ?? 0) + 1, triedAt: Date.now() });
+  return row.tries;
+}
+
+// Kept in a file, and told to the owner and to the bot that wrote it. False: it couldn't be kept, so it waits on.
+async function giveUp(b, row, why) {
+  let path = row.file;
+  try { path ??= await keep(b, row.text); } catch { return false; }
+  notify({ title: `A message to ${b.name} was not delivered`, body: `${why}. All of it is in ${path}`, level: "error", action: { name: `bots.open-${b.slug}` } });
+  if (!row.from) return true;
+  try {
+    // A question or handoff that never arrived is not waited for, or its sender would be told twice.
+    await update(requestsPath(b), (now) => {
+      const at = now.findIndex((r) => r.from === row.from && r.chat === row.chat && row.text.includes(`[Herdr from ${r.fromName} · ${r.type}]`) && row.text.includes(r.subject ?? ""));
+      return at < 0 ? undefined : now.filter((_, n) => n !== at);
+    });
+    const sender = (await listBots()).find((x) => x.slug === row.from);
+    if (sender) await mail(sender, `[Herdr from Herdr · status] Your message to ${b.name} was not delivered: ${why}. All of it is in ${path}`);
+  } catch {} // the owner has been told
+  return true;
 }
 
 // ---- messages between bots ----
@@ -110,7 +216,7 @@ async function settleLate(b, bots) {
     if (at < 0) continue;
     const said = answerAfter(items, at);
     if (!said) continue;
-    await mail(asker, `[Herdr from ${b.name} · answer] This replaces Herdr's notice that there was no answer: here it is.\n${r.subject ? `Re: ${r.subject}\n` : ""}${said.text}`);
+    await mail(asker, `[Herdr from ${b.name} · answer] This replaces Herdr's notice that there was no answer: here it is.\n${r.subject ? `Re: ${r.subject}\n` : ""}${said.text}`, HOME, { from: b.slug });
     done.push(r);
   }
   const same = (x, y) => x.from === y.from && x.at === y.at && x.chat === y.chat && x.subject === y.subject;
@@ -138,7 +244,7 @@ export async function deliverOutbox(b, bots) {
       // "chat": "new" gives the job a chat of its own, titled from the subject.
       const chat = data.chat === "new" ? await addChat(to, subject || `From ${b.name}`) : HOME;
       const back = type === "status" ? "" : `\n\n(The final message of this turn is mailed back to ${b.name} as your answer, so say it there; no outbox message is needed for it.)`;
-      const state = await mail(to, `[Herdr from ${b.name} · ${type}] ${[subject, body].filter(Boolean).join("\n")}${back}`, chat);
+      const state = await mail(to, `[Herdr from ${b.name} · ${type}] ${[subject, body].filter(Boolean).join("\n")}${back}`, chat, { from: b.slug });
       if (type !== "status") {
         await exec("mkdir", ["-p", stateDir(to)]);
         await update(requestsPath(to), (list) => [...list, { from: b.slug, fromName: b.name, type, subject, chat, at: Date.now() }]);
@@ -204,7 +310,7 @@ export async function settleRequests(b, bots) {
   for (const [r, asker, text] of mine) {
     if (!asker) continue;
     try {
-      await mail(asker, text);
+      await mail(asker, text, HOME, text.startsWith("[Herdr from Herdr") ? {} : { from: b.slug });
       if (text.startsWith("[Herdr from Herdr")) await update(latePath(b), (now) => [...now, { ...r, gaveUp: Date.now(), looked: Date.now() }].slice(-20));
     }
     catch (e) { failed = e; await update(requestsPath(b), (now) => [...now, r]); } // answered next time

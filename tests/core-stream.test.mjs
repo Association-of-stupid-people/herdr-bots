@@ -422,16 +422,34 @@ test("stopped with Stop: the saved reply holds more than was shown, and replaces
   assert.deepEqual(await drawn(b, "home", [...before, saved("n0", "First line, of\nthe new one, cut he"), { id: "i", kind: "note", text: "Interrupted" }], {}), []);
 });
 
-test("what is never saved goes after a while, and only once the chat is idle for a while", async (t) => {
+test("what was cut off and never saved goes after a while, and only once the chat is idle for a while", async (t) => {
   const b = await bot("hal"), { show } = await started(b), at = session(["p1"]), pass = clock(t);
   run(show, shown(at, "p1", "m", 0, "words lost\n"));
-  await T.poll(b, "home", [], busy);
+  const asked = { id: "q-0", kind: "user", text: "q", at: 1, prompt: "p1" };
+  const cut = [asked, { id: "i-0", kind: "note", text: "Interrupted", at: 2 }];
+  await T.poll(b, "home", [asked], busy);
   pass(60000);
-  assert.deepEqual(await drawn(b, "home", []), ["words lost"]);
-  assert.deepEqual(await drawn(b, "home", [], {}), ["words lost"]);
+  assert.deepEqual(await drawn(b, "home", cut), ["words lost"]);
+  assert.deepEqual(await drawn(b, "home", cut, {}), ["words lost"]);
   pass(6000);
-  assert.deepEqual(await drawn(b, "home", [], {}), []);
+  assert.deepEqual(await drawn(b, "home", cut, {}), []);
   assert.equal(/words/.test(onDisk(b)), false);
+});
+
+// The session file can be written after the chat turns idle, by how much is not known.
+test("what may yet be saved stays: finished, or with nothing that says it was cut off; not for ever", async (t) => {
+  const b = await bot("ian"), { show } = await started(b), at = session(["p1"]), pass = clock(t);
+  const asked = [{ id: "q-0", kind: "user", text: "q", at: 1, prompt: "p1" }];
+  await T.poll(b, "home", asked, busy);
+  run(show, shown(at, "p1", "m", 0, "words coming\n", true));
+  run(show, shown(at, "p1", "n", 0, "half a li"));
+  await T.poll(b, "home", asked, busy);
+  // Looked at all the while, as the chat on screen is.
+  const shownFor = async (ms) => { for (let n = 0; n < ms; n += 4000) { pass(4000); await T.poll(b, "home", asked, {}); } };
+  await shownFor(120000);
+  assert.deepEqual(await drawn(b, "home", asked, {}), ["words coming", "half a li"]);
+  await shownFor(4 * 60000);
+  assert.deepEqual(await drawn(b, "home", asked, {}), []);
 });
 
 test("quiet endings are not shown, and match what is saved without them", async () => {
@@ -530,7 +548,7 @@ test("no cleanup touches a file this module did not make, whatever bots and chat
   cleaned("Stop");
   await write("q");
   for (const { b, chat } of all) await T.poll(b, chat, [], {});
-  pass(6000);
+  pass(6 * 60000); // (nothing says the turn was cut off: it could still be saved for a while)
   for (const { b, chat } of all) await T.poll(b, chat, [], {});
   cleaned("an idle poll");
   await write("r");

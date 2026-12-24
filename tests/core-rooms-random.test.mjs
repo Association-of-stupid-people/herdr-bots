@@ -17,7 +17,7 @@ const projects = () => join(fake.home, ".claude", "projects", "p");
 /** `sh` done here: the scripts a group needs, without starting a program for each. */
 function sh(args) {
   const script = String(args[1]), ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
-  if (script.includes('printf "%s\\n"')) { appendFileSync(args[4], `${args[3]}\n`); return ok(); }
+  if (script.includes('cat "$1" >> "$2"')) { appendFileSync(args[4], read(args[3])); rmSync(args[3]); return ok(); } // a message's row
   if (script.includes("api-request")) return ok(read(args.at(-1)).split("\n").filter(Boolean).slice(-400).join("\n"));
   if (script.includes('ls "$HOME"/.claude')) { const file = join(projects(), `${args.at(-1)}.jsonl`); return ok(existsSync(file) ? `${file.replaceAll("\\", "/")}\n` : ""); }
   if (script.includes("@@GROUP")) return ok(readdirSync(args[3]).map((id) => `\n@@GROUP\n${read(join(args[3], id, "group.json"))}`).join(""));

@@ -39,7 +39,7 @@ import { importPackage, chooseZip, clipboardImage } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
 const SECTION_ORDER = ["needs_you", "working", "waiting", "planned", "snoozed", "stale", "closed"];
 import { renderBot, CHAT_PAGE } from "./panel.js";
-import { reading, openReading, look, recheck, arrived, follow, keepOlder, older, newerFirst, GAP } from "./reading.js";
+import { reading, openReading, look, catchUp, recheck, arrived, follow, keepOlder, older, newerFirst, GAP } from "./reading.js";
 
 // What the right panel shows of one bot, before any of it is read (null: says so while it is read).
 const blankPanel = (workers = []) => ({ autos: [], runs: [], results: [], history: null, topics: [], offers: [], tools: [], skills: null,
@@ -60,6 +60,11 @@ const watched = (p) => slashed(p).replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\
 // What of a bot's folder is drawn, and what is known not to be: what Herdr writes itself or keeps for
 // the agent. Anything else reads everything again: a spare read is better than a missed change.
 const FOLLOW_GAP = 1000; // between two reads of the chat on screen while it is being written to
+// A session file may be written after its chat's status says idle, by how much is not known: the looks
+// for the reply go on for a while after a turn. In any case for the first LATE_SURE, then only while the
+// conversation doesn't end in a reply or one is still previewed.
+const LATE = 90000, LATE_SURE = 5500, LATE_SOON = 10000, SOON_GAP = 1500, LATE_GAP = 5000;
+const PREVIEW_GAP = 1000; // a reply being written draws the view no sooner than this after its last draw
 const DRAWN_OF_A_BOT = new Set(["bot.json", "soul.md", "memory.md", "tools.json", "avatar.png", "items", "automations", "workers", "memory", ".claude/skills",
   "requests", "outbox"]); // what it asked for leaves these when it is done, and the answer is kept elsewhere
 const NOT_DRAWN_OF_A_BOT = new Set(["claude.md", "agents.md", "bots.md", "projects.md", "items.md", "uploads", ".claude", ".claude/settings.json", ".claude/settings.local.json"]);
@@ -573,6 +578,7 @@ export default class Bots extends View {
       try { if (holds("outbox")) await Mail.deliverOutbox(b, this.bots); } catch {}
       try { await Mail.settleRequests(b, this.bots); } catch {}
       try { await Mail.flush(b); } catch {}
+      try { await Mail.tidy(b); } catch {}
       try { if (holds("workers")) await W.tickWorkers(b, projects); } catch {}
       // Items closed too early go back before the journal hears of them; waits nothing ends; finished chats.
       try {
@@ -644,9 +650,11 @@ export default class Bots extends View {
     cx.spawn(async (cx) => {
       const lock = `${S.stateDir(b)}/${kind}.lock`;
       const what = kind === "look" ? "Look around" : "Tidy-up";
+      let ours = false;
       try {
-        await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +20 -exec rmdir {} \; 2>/dev/null; true', "sh", S.stateDir(b), lock]);
-        if ((await exec("mkdir", [lock])).code !== 0) return; // another copy is at it
+        await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +20 -exec rmdir {} \\; 2>/dev/null; true', "sh", S.stateDir(b), lock]);
+        ours = (await exec("mkdir", [lock])).code === 0;
+        if (!ours) return; // another copy is at it
         if (kind === "look") {
           const r = await W.lookAround(b);
           if (r.added && b.notify?.needs !== false) notify({ title: `${b.name} has ${r.added === 1 ? "a suggestion" : `${r.added} suggestions`}`, action: { name: `bots.open-${b.slug}` } });
@@ -665,7 +673,7 @@ export default class Bots extends View {
         }
       }
       finally {
-        try { await exec("rmdir", [lock]); } catch {}
+        if (ours) { try { await exec("rmdir", [lock]); } catch {} }
         if (turn.mine()) { delete this.running[b.slug]; turn.done(); }
         if (this.role === "panel") await this.reloadPanel(cx);
         cx.notify();
@@ -1260,7 +1268,7 @@ export default class Bots extends View {
     this.swapped = 1; // 1 once the right panel's content has come in
     cx.timer.every(100, (cx) => this.quick(cx));
     cx.timer.every(1500, (cx) => this.slow(cx));
-    this.streamed = {}; // "slug/chat" -> the version of its reply being written that was drawn last
+    this.streamed = {}; // "slug/chat" -> its reply being written: { version, shows, since, due }
     cx.timer.every(200, (cx) => this.streamShown(cx));
     // Keys ("bots.new") and the answers of the confirm dialogs this copy opened.
     cx.spawn(async (cx) => {
@@ -1312,7 +1320,10 @@ export default class Bots extends View {
   quick(cx) {
     if (Date.now() - (this.publishedAt ?? 0) > 20000) this.publishView();
     if (this.noteText && !this.note) { this.noteText = null; cx.notify(); }
-    if (look(this.room ? this.roomAt : this.at)) cx.notify();
+    const at = this.room ? this.roomAt : this.at;
+    if (look(at)) cx.notify();
+    // A follower the layout left short of the end (the newest lines under the composer) is taken back.
+    if (catchUp(at)) cx.notify();
     const justOpened = this.inView && !this.wasOpen;
     if (this.inView) {
       const open = shared("bots.view") === true, f = focused();
@@ -1413,22 +1424,32 @@ export default class Bots extends View {
   // New lines are picked up as they are written: while the shown chat works, the folder of its
   // session file is watched, which starts no program until something is written there. (The read
   // every 1.5 s stays: a watch may miss.)
-  // Only the chat on screen, and only while it works: the first write after a quiet second is read at
-  // once, then at most one read a second while writes go on (the last of them when its second is up), and
-  // one as the turn ends.
+  // Only the chat on screen: while it works, the first write after a quiet second is read at once, then
+  // at most one read a second while writes go on (the last of them when its second is up). One as the turn
+  // ends, and then, while the reply may still be on its way (`awaits`), looks at a slow rhythm.
   followFile(cx) {
     const b = this.room ? null : this.bot;
     const shown = b && (!this.inView || viewOpen()) && S.driverOf(b) === "claude";
     const path = shown ? slashed(S.sessionPath(S.chatOf(b, this.chat).session) ?? "") : "";
-    const on = path && ["working", "starting", "blocked"].includes(S.statusOf(b, this.chat));
+    const busy = path && ["working", "starting", "blocked"].includes(S.statusOf(b, this.chat));
+    // The turns seen, by session file: `since` one ended (0: going on). One that ended while another
+    // chat was shown is taken to have ended when this one is back.
+    const turns = (this.turnsSeen ??= new Map());
+    let turn = turns.get(path);
+    if (busy) turns.set(path, (turn = { since: 0 }));
+    else if (turn && !turn.since) { turn.since = Date.now(); turn.ending = true; }
+    // Shown only now (just opened, the app just started): its turn may have ended a moment ago.
+    else if (!turn && path && path !== this.followPath && S.statusOf(b, this.chat) != null) turns.set(path, (turn = { since: Date.now(), opened: true }));
+    this.followPath = path;
+    if (!busy && turn && !turn.ending && !this.awaits(b, turn)) { turns.delete(path); turn = null; }
+    const on = busy || Boolean(turn);
     let w = this.followed;
     if (w && (w.path !== path || !on)) {
-      if (w.path === path && this.reads()) return; // the read for its end waits for the one going on
-      w.stopped = true; w.wait?.cancel?.(); this.followed = null;
-      if (w.path === path) this.loadChat(cx);
-      w = null;
+      w.stopped = true; w.wait?.cancel?.(); w = this.followed = null;
     }
     if (!on) return;
+    const late = () => { if (!this.reads() && Date.now() - (this.readAt ?? 0) >= (Date.now() - turn.since < LATE_SOON ? SOON_GAP : LATE_GAP)) this.loadChat(cx, true); };
+    if (!busy && turn.opened) return late(); // read for, not watched: nothing says its file is being written
     if (!w) {
       w = this.followed = { path, more: false };
       // (`sh` may name the file its own way: only the project folder's and the file's names are taken from it.)
@@ -1445,7 +1466,18 @@ export default class Bots extends View {
         } catch {} // the read every 1.5 s is still there
       });
     }
+    if (turn.ending) { if (!this.reads()) { turn.ending = false; this.loadChat(cx); } return; } // as the turn ends
+    if (!busy) late();
     this.readWritten(cx, w);
+  }
+  // Whether the reply to the turn that ended may still be on its way to the session file.
+  awaits(b, turn) {
+    const age = Date.now() - turn.since;
+    if (age < LATE_SURE) return true;
+    if (age >= LATE) return false;
+    const last = this.items.at(-1);
+    const answered = last && (["text", "limit", "error"].includes(last.kind) || (last.kind === "note" && last.text === "Interrupted"));
+    return !answered || partial(b, this.chat, this.items).length > 0;
   }
   readWritten(cx, w) {
     if (!w.more || this.reads() || Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) return;
@@ -1473,15 +1505,26 @@ export default class Bots extends View {
     if (S.driverOf(b) !== "claude") return;
     // A room's turn is not over until the room has posted its reply.
     const busy = ["working", "starting", "blocked"].includes(S.statusOf(b, chat)) || room?.since != null;
-    if (!busy && !partial(b, chat).length) return;
-    const key = `${b.slug}/${chat}`, turn = this.take(`stream-${key}`, HANG.read);
+    const key = `${b.slug}/${chat}`; // (`due`: what was let go is not yet off the screen)
+    if (!busy && !partial(b, chat).length && !this.streamed[key]?.due) return;
+    const turn = this.take(`stream-${key}`, HANG.read);
     if (!turn) return;
     cx.spawn(async (cx) => {
       try {
-        const version = await poll(b, chat, items, { busy, room });
-        if (version === this.streamed[key]) return;
-        this.streamed[key] = version;
-        if (partial(b, chat, items, room).length) this.newBelow(at); // a reader at the end goes with it
+        const version = await poll(b, chat, items, { busy, room, closed: S.statusOf(b, chat) == null });
+        const seen = (this.streamed[key] ??= {});
+        if (version !== seen.version) {
+          seen.version = version;
+          // Only what is drawn: the number also changes when nothing on screen does.
+          const list = partial(b, chat, items, room), shows = JSON.stringify(list.map((m) => [m.id, m.text, m.before]));
+          if (shows === seen.shows) return;
+          Object.assign(seen, { shows, since: Date.now(), due: true });
+          if (list.length) this.newBelow(at); // a reader at the end goes with it
+        }
+        if (!seen.due) return;
+        if (this.drewAt > seen.since) { seen.due = false; return; } // a draw since then has it
+        if (Date.now() - (this.drewAt ?? 0) < PREVIEW_GAP) return; // one of the next looks draws it
+        seen.due = false;
         cx.notify();
       } catch {} // no preview: the reply arrives whole
       finally { turn.done(); }
@@ -1494,7 +1537,7 @@ export default class Bots extends View {
     const said = [];
     for (let n = this.roomItems.length - 1; n >= 0 && said.length < 20; n--) {
       const m = this.roomItems[n];
-      if (m.author?.bot === slug) said.push({ text: m.text, at: m.at, ...(m.line ? { line: true } : {}) });
+      if (m.author?.bot === slug) said.push({ text: G.saidIn(m), at: m.at, ...(m.line ? { line: true } : {}), ...(m.partial ? { partial: true } : {}) });
     }
     return { said, since: open.length ? Math.min(...open) : null };
   }
@@ -1558,9 +1601,11 @@ export default class Bots extends View {
     if (this.loadedKey === key) this.unreadFrom = null;
     else if (this.unreadFrom?.key !== key) this.unreadFrom = { key, since: Date.now() };
     else if (this.readError?.key !== key && Date.now() - this.unreadFrom.since > HANG.load) { this.readError = { key, text: "Reading the conversation is taking long. Herdr keeps trying." }; cx.notify(); }
-    // (One just made for a write does for this one: only the time it has worked is drawn.)
-    if (this.followed && st === this.lastSt && !this.pending.length && Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) cx.notify();
-    else if (!this.reads() && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)) this.loadChat(cx);
+    // (A read just made for a write does for this one: only the time it has worked is drawn, and not
+    // right after the view was, which showed it.)
+    if (this.followed && ["working", "starting", "blocked"].includes(st) && st === this.lastSt && !this.pending.length && Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) {
+      if (Date.now() - (this.drewAt ?? 0) >= FOLLOW_GAP) cx.notify();
+    } else if (!this.reads() && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)) this.loadChat(cx);
   }
 
   // A sent message must not stay a faint bubble for ever: when its agent ended, or sits idle
@@ -1674,9 +1719,9 @@ export default class Bots extends View {
   }
   /** The shown conversation goes to its end and follows it again (a message sent, the pill). */
   toEnd(at = this.at) { follow(at); at.jump = true; at.y = 0; } // (not `look`ed at until the jump is drawn)
-  newBelow(at = this.at) { if (arrived(at)) at.jump = true; }
+  newBelow(at = this.at) { if (arrived(at) && !at.held) at.jump = true; } // (not from under their hand)
   /** After something was opened or shut in place, once it is laid out. */
-  recheckSoon(cx, at = this.at) { cx.timer.after(60, (cx) => { if (recheck(at)) cx.notify(); }); }
+  recheckSoon(cx, at = this.at) { at.checking = true; cx.timer.after(60, (cx) => { if (recheck(at)) cx.notify(); }); }
   // "Show earlier" and "Show newer", pressed: what is drawn moves over `list`, and the reader's place
   // is kept (ui.js holdPlace). The row under the button stays under it.
   showEarlier(at, cx, list, from, how) {
@@ -1932,7 +1977,8 @@ export default class Bots extends View {
       finally {
         if (seq === this.loadSeq) this.loading = 0;
         const moving = !quiet && (this.pending.length || ["working", "starting", "blocked"].includes(this.lastSt));
-        if (moving || drawn().some((x, n) => x !== was[n])) cx.notify();
+        // (While nothing changed, only the time it has worked is new: not so soon after a draw.)
+        if (drawn().some((x, n) => x !== was[n]) || (moving && Date.now() - (this.drewAt ?? 0) >= FOLLOW_GAP)) cx.notify();
       }
     });
   }
@@ -2471,6 +2517,7 @@ export default class Bots extends View {
   }
 
   render() {
+    this.drewAt = Date.now();
     const t = theme();
     if (this.role === "sidebar") return renderSidebar(this, t);
     if (DIALOGS.includes(this.role)) return renderDialog(this, t);

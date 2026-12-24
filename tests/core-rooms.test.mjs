@@ -1,7 +1,7 @@
 // Which words of a member's conversation are its answer to which of the group's messages.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, exec, idle } from "./support/harness.mjs";
@@ -281,4 +281,73 @@ test("words with a tool call after them when the turn ran to its end are still i
   await r.log(["asked", 0], ["said", "alpha answer"], ["tool"], ["asked", 1], ["said", "bravo answer"], ["tool"]);
   await r.settle();
   assert.deepEqual(await r.answers(), [["alpha question", "alpha answer"], ["bravo question", "bravo answer"]]);
+});
+
+// A second window, or a sidebar with its own copy of the mod, moves the room on too.
+test("Stop's hold on a turn is seen by another copy of the mod, and each bot is noted when its own interrupt ends", async (t) => {
+  const r = await pair();
+  const S = await mod("bots/store.js"), G = await mod("bots/groups.js");
+  const other = await import(new URL("../mods/bots/groups.js?second-copy", import.meta.url).href);
+  await r.post("@Scout @Clerk look at it");
+  // Both said a note on the way and called a tool; Claude logs no interrupt.
+  for (const b of await S.listBots()) {
+    const file = join(fake.home, ".claude", "projects", "p", `${b.rooms[0].session}.jsonl`);
+    mkdirSync(join(file, ".."), { recursive: true });
+    const at = (uuid) => ({ uuid, timestamp: new Date().toISOString() });
+    await writeFile(file, [
+      { type: "user", ...at("u1"), message: { content: r.sent[b.slug === "scout" ? "t1" : "t2"][0] } },
+      { type: "assistant", ...at("u2"), message: { content: [{ type: "text", text: "Let me check the files." }] } },
+      { type: "assistant", ...at("u3"), message: { content: [{ type: "tool_use", name: "Bash", input: { command: "ls" } }] } },
+    ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+  }
+  const g = (await G.listGroups())[0];
+  const file = join(G.groupsRoot(), g.id, "group.json");
+  const room = () => JSON.parse(readFileSync(file, "utf8"));
+  r.atWork(t, ["t2"]); // Clerk's interrupt lasts the test out
+  const typed = fake.commands.hc, heldThen = [];
+  fake.commands.hc = (args, options) => { if (args[0] === "interrupt") heldThen.push(Object.keys(room().noting ?? {}).sort()); return typed(args, options); };
+  r.stop().catch(() => {});
+  await until(() => room().cut?.length && !room().noting?.scout);
+  assert.deepEqual(heldThen, [["clerk", "scout"], ["clerk", "scout"]], "held in the room's file before any interrupt");
+  assert.equal(room().cut?.length, 1, "Scout is noted with its own interrupt ended");
+  const until60 = room().noting.clerk - Date.now();
+  assert.ok(until60 > 50000 && until60 <= 60000, `Clerk is still held, for a minute at most: ${until60}`);
+  // Both idle to whoever looks, and the second copy moves the turns on.
+  fake.terminals = fake.terminals.map((x) => ({ ...x, status: "idle" }));
+  const settle = async () => {
+    const path = join(G.groupsRoot(), g.id, "turns.json");
+    const turns = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify(turns.map((x) => ({ ...x, at: x.at - 60000 }))));
+    await other.tick((await other.listGroups())[0], await S.listBots());
+  };
+  const posts = async (name) => (await G.messages(g)).filter((m) => m.author !== "owner" && m.author.name === name && !m.line);
+  await settle();
+  assert.deepEqual((await posts("Scout")).map((m) => [m.text, m.partial]), [[soFar(STOPPED, "Let me check the files."), true]]);
+  assert.deepEqual(await posts("Clerk"), [], "nothing while its interrupt is still on its way");
+  // Should it never end, the hold is over when its time is.
+  await writeFile(file, JSON.stringify({ ...room(), noting: { clerk: Date.now() - 1 } }));
+  await settle();
+  assert.equal((await posts("Clerk")).length, 1);
+});
+
+test("a quoted line mentions nobody, also past a U+2028 or U+2029 in it", async () => {
+  const G = await mod("bots/groups.js");
+  const members = [{ slug: "clerk", name: "Clerk" }];
+  for (const sep of ["\u2028", "\u2029"]) {
+    assert.deepEqual(G.mentionsOf(`> someone wrote${sep}@Clerk look`, members).bots, []);
+    assert.deepEqual(G.mentionsOf(`as asked:\n  > someone wrote${sep}@Clerk look\n@Clerk`, members).bots, ["clerk"]);
+  }
+});
+
+// (A program's argument is cut short at about 8,000 characters on Windows: a row is not passed as one.)
+test("a long reply is kept in the room whole, quotes, backslashes and accents and all", async () => {
+  const r = await room(["alpha question"]);
+  const long = `ALPHA ${'a "word" \\ and ’ tiếng Việt\n'.repeat(500)}END`;
+  await r.log(["asked", 0], ["said", long]);
+  await r.settle();
+  assert.deepEqual(await r.replies(), [long]);
+  await r.post("bravo question");
+  await r.log(["asked", 0], ["said", long], ["asked", 1], ["said", "bravo answer"]);
+  await r.settle();
+  assert.deepEqual(await r.replies(), [long, "bravo answer"], "and the file goes on");
 });

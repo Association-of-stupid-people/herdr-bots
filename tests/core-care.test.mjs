@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, utimesSync, writeFileSyn
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, mount, makeBot, command, idle } from "./support/harness.mjs";
+import { view } from "./ui-helpers.mjs";
 
 const json = async (p) => JSON.parse(await readFile(p, "utf8"));
 const put = async (p, v) => { mkdirSync(join(p, ".."), { recursive: true }); await writeFile(p, typeof v === "string" ? v : JSON.stringify(v)); };
@@ -263,4 +264,27 @@ test("the view remembers each bot's chat, marks drafts and offers closed chats",
   assert.ok(fake.log.openOverlay.at(-1).props.items.some((i) => i[1] === "closed-asker"));
   command("reopen-asker~c2"); await idle();
   assert.ok(view.bot.chats.some((c) => c.id === "c2"));
+});
+
+test("a fact with U+2028 in it is still a fact", async () => {
+  const Mem = await mod("bots/memory.js");
+  const facts = Mem.parseFacts("- the shop opens\u2028at nine · from: owner\u2028note\n- plain\n");
+  assert.deepEqual(facts.map((f) => [f.text, f.from]), [["the shop opens\u2028at nine", "owner\u2028note"], ["plain", ""]]);
+});
+
+test("a tidy-up is not held up by a lock a killed run left, and leaves another copy's alone", async () => {
+  const { v, cx } = await view("view");
+  await makeBot("scout", { first: false });
+  const [b] = await (await mod("bots/store.js")).listBots();
+  v.bots = [b]; v.sel = "scout";
+  const lock = join(fake.home, ".herdr", "bots-state", "scout", "tidy.lock");
+  const run = async () => { v.said = null; v.background(b, "tidy", cx); await idle(); return v.said; };
+  mkdirSync(lock, { recursive: true });
+  assert.equal(await run(), null, "another copy is at it");
+  assert.equal(await run(), null, "and still is");
+  assert.ok(existsSync(lock), "its lock is left alone");
+  const old = new Date(Date.now() - 21 * 60000);
+  utimesSync(lock, old, old);
+  assert.match(String(await run()), /No new chats/);
+  assert.ok(!existsSync(lock), "its own lock is taken off");
 });
