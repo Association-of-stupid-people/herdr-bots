@@ -42,6 +42,12 @@ memory upkeep time, closing quiet chats, rechecking a bare wait, and the guard o
 - Anything that needs Orca's cloud: connectors, webhooks, event triggers, "Who can ask", share
   links, other computers, mobile, voice.
 
+## A reply while it is written
+
+`mods/bots/stream.js` collects it (Claude Code only; other agents' replies arrive whole). No view draws
+it yet: the view needs to call `poll` and draw `partial`, as the file's first lines say. A reply that
+repeats words already said in the same turn gets no preview, and neither does one whose hook runs late.
+
 ## Different on purpose
 
 - **Look around is switched off** (since 0.2.0), until its read-only guard has had another security check.

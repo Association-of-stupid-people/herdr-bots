@@ -18,6 +18,7 @@
 
 import { exec, find, argvOf, within, CMD_REFUSED, IS_WINDOWS } from "./win.js";
 import { need, noteAgents } from "./env.js";
+import { launchArgs, clear, sweep } from "./stream.js";
 import { home, readTextFile, writeTextFile, terminals } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 
@@ -115,6 +116,7 @@ let lastBots = [];
  * `listBots.problems`: [{ slug, error }] for the ones that can't be read ("" for the whole folder).
  */
 export async function listBots() {
+  sweep(); // what a chat left of a reply being written goes (stream.js); not waited for
   const dir = root(home());
   const r = await exec("sh", ["-c", 'for d in "$1"/*/; do [ -f "${d}bot.json" ] && basename "$d"; done; true', "sh", dir]);
   // A listing that failed is not an empty one: the bots seen last stay.
@@ -166,6 +168,7 @@ export async function joinRoom(b, id, title) {
 export async function leaveRoom(b, id) {
   if (!(b.rooms ?? []).some((r) => r.id === id)) return;
   await stop(b, id);
+  await clear(b, id);
   await saveMeta(b, (now) => ({ rooms: (now.rooms ?? []).filter((r) => r.id !== id) }));
 }
 
@@ -313,8 +316,10 @@ async function launchClaude(b, chat, prompt) {
   const resume = Boolean(await sessionFile(session));
   // Kept before the start: one given up on may still run, and its conversation must not be lost.
   await saveSession(b, chat, session);
-  const address = await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name),
+  // The reply is written to files as it comes, for the view to show (stream.js).
+  const argv = await launchArgs(b, chat, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name),
     ...(resume ? ["--resume", session] : ["--session-id", session]), ...(prompt ? ["--", prompt] : [])]);
+  const address = await start([`bot=${b.slug}`, `chat=${chat}`], b.home, argv);
   await saveSession(b, chat, session, { first: false });
   return address;
 }
@@ -680,6 +685,7 @@ export async function configure(b, patch) {
 /** Ends a chat's run and points it at a new, empty conversation. */
 export async function newChat(b, chat = HOME) {
   await stop(b, chat);
+  await clear(b, chat);
   const old = chatOf(b, chat);
   // The conversation it replaces stays in history, as a chat of its own.
   if (chat === HOME && old.session && (await sessionFile(old.session))) {
@@ -709,6 +715,7 @@ export async function addChat(b, title) {
 export async function removeChat(b, chat) {
   if (chat === HOME) return;
   await stop(b, chat);
+  await clear(b, chat);
   await saveMeta(b, (now) => ({ chats: (now.chats ?? []).filter((c) => c.id !== chat) }));
 }
 
@@ -719,6 +726,7 @@ export const closedChats = (b) => (Array.isArray(b.closed) ? b.closed : []).filt
 export async function closeChat(b, chat) {
   if (chat === HOME) return;
   await stop(b, chat);
+  await clear(b, chat);
   await saveMeta(b, (now) => {
     const c = (now.chats ?? []).find((x) => x.id === chat);
     return c ? { chats: now.chats.filter((x) => x !== c), closed: [...(now.closed ?? []).filter((x) => x.id !== chat), { ...c, agent: agentOf(b), closedAt: isoNow() }] } : {};
@@ -747,6 +755,7 @@ export async function removeBot(b) {
   await exec("mkdir", ["-p", removedDir()]);
   const r = await exec("mv", ["--", b.home, `${removedDir()}/${b.slug}-${isoNow().replace("T", "-").replace(/:/g, "")}`]);
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't move the folder.");
+  await clear(b);
 }
 
 // ---- conversations ----
