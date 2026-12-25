@@ -65,6 +65,7 @@ test("OpenCode's first message: its session is made first, with rules that ask",
   assert.deepEqual(effects(permissions, "*"), ["ask"]);
   assert.deepEqual(effects(permissions, "edit"), ["allow"]); // a bot never set otherwise accepts edits
   assert.deepEqual(effects(permissions, "execute"), ["deny"]);
+  assert.deepEqual(effects(permissions, "subagent"), ["deny"]);
 });
 
 test("OpenCode in Ask mode allows no edit, and what the person's own settings refuse stays refused", async () => {
@@ -114,8 +115,8 @@ test("an OpenCode older than 2 is named as that", async () => {
   assert.equal(runs.length, 0);
 });
 
-// omp asks with its sub-agent tool left out (core-rights says why)
-const OMP_ASK = ["--approval-mode", "always-ask", "--tools", "read,edit,write,bash,grep,glob,eval,wait,todo,web_search"];
+// omp asks with every way to a sub-agent left out (core-rights says why)
+const OMP_ASK = ["--approval-mode", "always-ask", "--tools", "read,edit,write,bash,grep,glob,wait,todo,web_search"];
 for (const [agent, permission, flags] of [
   ["codex", "", ["-a", "untrusted", "-s", "read-only"]],
   ["codex", "ask", ["-a", "untrusted", "-s", "read-only"]],

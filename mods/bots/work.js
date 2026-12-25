@@ -17,7 +17,7 @@
 import { exec, isAbsolute, argvOf, powershell, IS_WINDOWS } from "./win.js";
 import { need } from "./env.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
-import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
+import { put, readJsonDir, startAllowed, claudeHad, rightsNow, looser, onWorkerStopped, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
   isoNow, driverOf, listItems, patchItem, reassignItem, chatsOf, limitOf, claim, recover, update, failed, samePath, permissionOf, rightsLabel, HOME, STATUS_NAMES } from "./store.js";
 import { safeId } from "./rights.js";
 import { uuid, identity, MEMORY_CAP, LOOK_AROUND } from "./bot.js";
@@ -151,14 +151,15 @@ async function isWorktreeOf(repo, folder) {
 // Starts a worker: a new worktree of its project (Herdr's own place for them), and the bot's agent in it.
 // `keep(fields)` records where it runs before it starts, so a start cut short can be picked up.
 async function launchWorker(b, w, projects, keep) {
-  if (driverOf(b) !== "claude") throw new Error("Workers need a bot that runs on Claude Code.");
+  if (driverOf(await rightsNow(b)) !== "claude") throw new Error("Workers need a bot that runs on Claude Code.");
   const want = w.project.trim();
   const named = projects.find((p) => p.name.toLowerCase() === want.toLowerCase());
   const written = expand(named ? named.path : want);
   const project = named || isAbsolute(written) ? written : "";
   if (!project) throw new Error(`There is no project "${want}". Use a name from projects.md, or a folder's full path.`);
   // The bot names the folder, and its worker edits there without asking: only one its owner has open.
-  if (permissionOf(b)[0] !== "full" && !projects.some((p) => samePath(p.path, project))) throw new Error(`A worker starts only in a project that is open in Herdr, unless the bot has Full access. Open ${project} as a space, then set "status" to "requested" again.`);
+  const mayStart = (x) => { if (permissionOf(x)[0] !== "full" && !projects.some((p) => samePath(p.path, project))) throw new Error(`A worker starts only in a project that is open in Herdr, unless the bot has Full access. Open ${project} as a space, then set "status" to "requested" again.`); };
+  mayStart(b);
   await need("claude");
   if ((await exec("test", ["-d", project])).code !== 0) throw new Error(`There is no folder ${project}.`);
   let folder = project, branch = "", drift = "", own = true; // own: the project itself, or a worktree of it
@@ -188,7 +189,12 @@ async function launchWorker(b, w, projects, keep) {
   await update(madePath(b), (all) => ({ ...all, [w.n]: { folder, project, own, branch, session } }), {});
   const made = { folder, branch, session, started: Date.now() };
   await keep(made);
-  await start([`bot=${b.slug}`, `worker=${w.n}`, rightsLabel(b)], folder, [await resolve("claude"), ...claudeFlags(b, folder), "--session-id", session, "--", workerBrief(b, w, branch, drift)]);
+  const claude = await resolve("claude");
+  await startAllowed(b, async (x) => {
+    mayStart(x);
+    await markEnded(b, w.n, false);
+    return { labels: [`bot=${b.slug}`, `worker=${w.n}`], cwd: folder, argv: [claude, ...claudeFlags(x, folder), "--session-id", session, "--", workerBrief(x, w, branch, drift)] };
+  }, { had: () => claudeHad(session), what: "what it was asked, so it was not started again" });
   return made;
 }
 
@@ -227,6 +233,26 @@ export async function prOf(folder, branch) {
   return { number: d.number, url: d.url, state: d.isDraft ? "draft" : state, line: state === "open" ? `PR #${d.number}: ${ci}, ${review}` : `PR #${d.number} ${state}` };
 }
 
+const LOWERED = "Stopped: rights were lowered";
+const markEnded = (b, n, lowered) => update(madePath(b), (all) => (all[n] && Boolean(all[n].lowered) !== lowered ? { ...all, [n]: { ...all[n], lowered: lowered || undefined } } : undefined), {});
+// The mode was lowered under a worker at work (store.js ends it): its card says why, and so does the bot.
+onWorkerStopped(async (b, n) => {
+  const w = (await listWorkers(b)).find((x) => String(x.n) === String(n));
+  // One whose card still says it is starting: whoever starts it starts it again, or its card never
+  // learns why it went. It is noted where the bot does not write, and said when the card is looked at.
+  if (w?.status === "starting") {
+    await markEnded(b, n, true);
+    return async (failed) => { if (failed) await markEnded(b, n, false); };
+  }
+  if (!w || !["running", "asked"].includes(w.status)) return null;
+  const path = `${b.home}/workers/${w.file}`;
+  await patchNow(path, (d) => Object.assign(d, { status: "stopped", error: LOWERED }));
+  return async (failed) => {
+    if (failed) return patchNow(path, (d) => Object.assign(d, { status: w.status, error: `${failed.message}. It still runs with more rights than you allow now.` }));
+    await mail(b, `[Herdr worker #${w.n} stopped] ${LOWERED}. Its work so far is in ${w.folder}.${await hintFor(b, w, "stopped")}`);
+  };
+});
+
 /** How long a worker may stay "starting" (longer than making its worktree may take). */
 const STARTING_LIMIT = 15 * 60000;
 
@@ -254,7 +280,12 @@ async function tickWorker(b, w, projects) {
     } catch (e) {
       const why = String(e?.message ?? e);
       // Its terminal may still appear: it stays "starting", and is picked up or given up on later.
-      if (e?.unsure) { await patchNow(path, (d) => { d.error = why; }); return; }
+      if (e?.unsure && !e.lowered) { await patchNow(path, (d) => { d.error = why; }); return; }
+      if (e?.lowered) {
+        await patchNow(path, (d) => Object.assign(d, { status: "stopped", error: LOWERED }));
+        await mail(b, `[Herdr worker #${w.n} stopped] ${LOWERED}. It may already have started on its task, so it was not started again.`);
+        return;
+      }
       await patchNow(path, (d) => Object.assign(d, { status: "failed", error: why }));
       await mail(b, `[Herdr worker #${w.n} failed] It couldn't be started. ${why}`);
     }
@@ -266,7 +297,7 @@ async function tickWorker(b, w, projects) {
     if (!w.starting) await patch(path, w.raw, (d) => { d.starting = Date.now(); });
     else if (t && Date.now() - w.starting > 2 * 60000) await patch(path, w.raw, (d) => { d.status = "running"; });
     else if (!t && Date.now() - w.starting > STARTING_LIMIT) {
-      const why = 'Herdr closed while starting it. Set "status" to "requested" to try again.';
+      const why = (await workerMade(b, w.n))?.lowered ? LOWERED : 'Herdr closed while starting it. Set "status" to "requested" to try again.';
       if (await patch(path, w.raw, (d) => Object.assign(d, { status: "failed", error: why }))) await mail(b, `[Herdr worker #${w.n} failed] ${why}`);
     }
     return;
@@ -282,8 +313,15 @@ async function tickWorker(b, w, projects) {
   }
   // A follow-up from the bot: typed into the worker, or the worker is started again with it.
   if (w.message && w.session && w.folder) {
+    // One that couldn't be ended when the mode was lowered is given nothing more.
+    if (t && looser(t, await rightsNow(b))) {
+      const why = "Your message was not sent: this worker still runs with more rights than you allow now. Close its terminal.";
+      if (w.error !== why) await patch(path, w.raw, (d) => { d.error = why; });
+      return;
+    }
     const settled = t && ["idle", "done"].includes(statusAt(t));
     if (t && !settled) return; // it is working: the message waits its turn
+    await rightsNow(b);
     // It edits without asking: it is started again only in a project its owner has open.
     const project = t || permissionOf(b)[0] === "full" ? null : (await workerMade(b, w.n))?.project;
     if (project !== null && !projects.some((p) => samePath(p.path, project))) {
@@ -298,10 +336,24 @@ async function tickWorker(b, w, projects) {
         if (r.code !== 0) throw failed(r, "hc send failed");
       } else {
         await need("claude");
-        await start([`bot=${b.slug}`, `worker=${w.n}`, rightsLabel(b)], w.folder, [await resolve("claude"), ...claudeFlags(b, w.folder), "--resume", w.session, "--", w.message]);
+        const claude = await resolve("claude");
+        await startAllowed(b, async (x) => {
+          const from = permissionOf(x)[0] === "full" ? null : (await workerMade(b, w.n))?.project;
+          if (from !== null && !projects.some((p) => samePath(p.path, from))) throw new Error(`${from ?? "Its project"} is not open in Herdr.`);
+          await markEnded(b, w.n, false);
+          return { labels: [`bot=${b.slug}`, `worker=${w.n}`], cwd: w.folder, argv: [claude, ...claudeFlags(x, w.folder), "--resume", w.session, "--", w.message] };
+        }, { had: () => claudeHad(w.session) });
+        // (The lowering that restarted it may have marked it stopped meanwhile.)
+        await patchNow(path, (d) => { if (d.status === "stopped" && workerTerm(b, w.n)) Object.assign(d, { status: "running", error: null }); });
       }
       if (w.error) await patchNow(path, (d) => { d.error = null; });
     } catch (e) {
+      if (e?.lowered) {
+        await patchNow(path, (d) => Object.assign(d, { status: "stopped", error: LOWERED }));
+        await mail(b, `[Herdr worker #${w.n} stopped] ${LOWERED}. It may already have read your message, so it was not sent again.`);
+        return;
+      }
+      if (e?.stuck) { await patchNow(path, (d) => { d.error = e.message; }); return; }
       // It may have arrived: it is not sent again, and the bot is told.
       if (e?.unsure) {
         await patchNow(path, (d) => { d.error = `Your message may not have arrived: ${w.message.slice(0, 200)}`; });
@@ -320,6 +372,11 @@ async function tickWorker(b, w, projects) {
   }
   if (w.status !== "running") return;
   if (!t) {
+    if ((await workerMade(b, w.n))?.lowered) {
+      if (await patch(path, w.raw, (d) => Object.assign(d, { status: "stopped", error: LOWERED })))
+        await mail(b, `[Herdr worker #${w.n} stopped] ${LOWERED}. Its work so far is in ${w.folder}.${await hintFor(b, w, "stopped")}`);
+      return;
+    }
     if (Date.now() - Math.max(w.started, w.launched) < 20000) return; // its terminal is still coming up
     // Its agent is gone without a report (it was closed, or it never got past its first question).
     if (await patch(path, w.raw, (d) => { d.status = "ended"; }))

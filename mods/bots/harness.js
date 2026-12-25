@@ -48,8 +48,8 @@ const UNCHECKED = "Asks by its own settings; Bots has not checked this.";
 const WORDS = {
   codex: { ask: "Codex asks in its own terminal before it edits a file or runs a command it doesn’t trust." },
   opencode: {
-    ask: "OpenCode can’t ask you from this chat yet, so it only reads and searches: editing, commands and the web are refused.",
-    edits: "Edits files in its folder, but not the settings there that programs obey. Commands, the web and other folders are refused: OpenCode can’t ask you from this chat yet.",
+    ask: "OpenCode can’t ask you from this chat yet, so it only reads and searches: editing, commands and the web are refused. It has no sub-agents here.",
+    edits: "Edits files in its folder, but not the settings there that programs obey. Commands, the web and other folders are refused: OpenCode can’t ask you from this chat yet. It has no sub-agents here.",
   },
   omp: { ask: "omp asks in its own terminal before it writes a file or runs a command. It reads without asking, web pages too, and does what your own omp settings allow. It has no sub-agents here." },
   "command-code": { ask: UNCHECKED },
@@ -61,8 +61,9 @@ export const modeWords = (key, mode, name) => mode == null ? `Herdr can’t set 
 
 const FLAGS = {
   codex: { ask: ["-a", "untrusted", "-s", "read-only"], full: ["-a", "never", "-s", "danger-full-access"] },
-  // Ask: its built-in tools without "task": one yes to a sub-agent would cover all it runs (19.8.12).
-  omp: { ask: ["--approval-mode", "always-ask", "--tools", "read,edit,write,bash,grep,glob,eval,wait,todo,web_search"], full: ["--approval-mode", "yolo"] },
+  // Ask: its built-in tools without "task" and "eval" (whose agent() starts one too): one yes to a
+  // sub-agent would cover all it runs (19.8.12).
+  omp: { ask: ["--approval-mode", "always-ask", "--tools", "read,edit,write,bash,grep,glob,wait,todo,web_search"], full: ["--approval-mode", "yolo"] },
   "command-code": { ask: ["--permission-mode", "default"], full: ["--permission-mode", "yolo"] },
   gemini: { ask: ["--approval-mode", "default"], full: ["--approval-mode", "yolo"] },
 };
@@ -93,6 +94,8 @@ export function opencodeRules(mode, theirs = []) {
     ...theirs.filter((r) => r.effect !== "allow" || (r.action === "external_directory" && SCRATCH.test(r.resource))),
     // Denied, so last. What a program would obey in the folder is never edited.
     ...(mode === "edits" ? OPENCODE_GUARDED.map((r) => rule("edit", "deny", r)) : []),
+    // No sub-agents: one can be taken up again later, with the rules it had when it was made (2.0.16).
+    rule("subagent", "deny"),
     // Its code sandbox fetches from the web, and runs under "ask" without asking (2.0.16).
     rule("execute", "deny"),
     // No shell at all: it checks the commands it can name, and a PowerShell expression names none,

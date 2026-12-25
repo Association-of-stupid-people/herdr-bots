@@ -10,7 +10,7 @@ import { appHome, readTextFile, writeTextFile, terminals } from "herdr";
 import { exec, find } from "./win.js";
 import { held } from "./probe.js";
 import { uuid } from "./bot.js";
-import { put, start, readJsonDir, rightsLabel, stateDir } from "./store.js";
+import { put, startAllowed, readJsonDir, rightsLabel, rightsNow, stateDir } from "./store.js";
 
 /** What this way of driving an agent can do (the chat offers only that). */
 export const FLAGS = { stream: true, asks: true, steer: false, fork: false, meter: true, limits: false, terminal: false };
@@ -68,7 +68,7 @@ async function endTerms(b, chat) {
 export async function open(b, chat, spec) {
   const dir = bridgeDir(b, chat), program = await node(b);
   const was = await readJson(`${dir}/config.json`), state = await readJson(`${dir}/state.json`);
-  const rights = rightsLabel(b);
+  const rights = rightsLabel(await rightsNow(b));
   const session = spec.session === undefined ? state?.session ?? was?.session ?? null : spec.session;
   const want = { argv: spec.argv, cwd: spec.cwd ?? b.home, model: spec.model ?? "", env: spec.env ?? {}, idleMs: spec.idleMs, stopMs: spec.stopMs, rights, session };
   const what = (c) => JSON.stringify([c.argv, c.cwd, c.model, c.env, c.rights]);
@@ -81,7 +81,11 @@ export async function open(b, chat, spec) {
     await endTerms(b, chat);
   }
   await put(`${dir}/config.json`, JSON.stringify(want));
-  await start([`bot=${b.slug}`, `chat=${chat}`, rights, "bridge=1"], b.home, await held([program, `${appHome()}/mods/bots/bridge.cjs`, dir]));
+  await startAllowed(b, async (x) => {
+    // What it is told to run was made for these rights.
+    if (rightsLabel(x) !== rights) throw new Error(`Not sent: ${b.name}'s rights changed while this was starting. Send it again.`);
+    return { labels: [`bot=${b.slug}`, `chat=${chat}`, "bridge=1"], cwd: b.home, argv: await held([program, `${appHome()}/mods/bots/bridge.cjs`, dir]) };
+  });
 }
 
 /** Hands the bot a message. It stays in the inbox until the bridge takes it. */

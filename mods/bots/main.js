@@ -1319,7 +1319,8 @@ export default class Bots extends View {
         if (c === "deleteyes" && target) this.remove(target, cx);
         if (c === "stalecancel" && target) this.cancelStale(target, cx);
         if (c === "switchyes" && target && this.switchTo) { this.configure(target, { agent: this.switchTo, model: this.switchModel ?? "" }, cx); this.switchTo = null; }
-        if (["newchatyes", "deleteyes", "stalecancel", "switchyes"].includes(c)) this.confirmFor = null;
+        if (c === "loweryes" && target && this.lowering) { this.configure(target, this.lowering, cx, true); this.lowering = null; }
+        if (["newchatyes", "deleteyes", "stalecancel", "switchyes", "loweryes"].includes(c)) this.confirmFor = null;
         // What a menu on items chose, for the items it was opened on.
         const mb = this.bots.find((x) => x.slug === this.menuItems?.slug);
         const picked = mb ? (this.itemsBy[mb.slug] ?? []).filter((i) => this.menuItems.ns.includes(i.n)) : [];
@@ -2614,8 +2615,14 @@ export default class Bots extends View {
   }
 
   // The composer's agent, model and effort, and the settings' permission.
-  configure(b, patch, cx) {
+  configure(b, patch, cx, sure = false) {
     this.shutModels(); this.note = null;
+    // A stricter mode ends workers at work: the owner is told before it is saved.
+    const workers = sure || patch.permission === undefined ? 0 : S.workersToStop(b, patch.permission);
+    if (workers) {
+      this.lowering = patch;
+      return this.confirm(b, `${workers} worker${workers > 1 ? "s" : ""} will be stopped`, "They run with more rights than this mode gives. What they did so far stays in their folders.", "loweryes");
+    }
     const other = patch.agent && patch.agent !== S.agentOf(b), chat = this.chat;
     cx.spawn(async (cx) => {
       try {

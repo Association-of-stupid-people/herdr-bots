@@ -68,6 +68,8 @@ export function reset(options = {}) {
     timedOut: "reject",    // a program past its timeout: "reject", or "resolve" with code 124
     makeParents: true,     // whether writeTextFile creates missing folders (the real one is unknown)
     env: {},               // extra environment for programs
+    after: null,           // run after each program and each file read, before the caller goes on
+    tools: null,           // programs answered here, by name (inprocess.mjs)
     stubs: true,           // on Windows, where.exe names the fake hc and claude
     commands: {},          // name -> (args, options) => result, instead of spawning (also hc's)
     terminals: [], panes: [], spaces: [], agents: [], machines: [], knownAgents: [],
@@ -149,16 +151,20 @@ function wrapped(command_, args) {
   if (command_ === "sh" && args[1]?.startsWith("# herdr-probe")) return args.slice(4);
   return null;
 }
-const handlerOf = (command_) => fake.commands[command_] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
+/** What a program of `fake.tools` answers to have the real one run. */
+export const PASS = Symbol("run it");
+const handlerOf = (command_) => fake.commands[command_] ?? fake.tools?.[command_.split(/[\\/]/).at(-1).replace(/\.exe$/i, "")] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
 
 export function exec(command_, args = [], options = {}) {
   count("exec");
   fake.log.exec.push({ command: command_, args, options });
-  return tracked(async () => {
+  return tracked(() => fake.after ? Promise.resolve(run()).then(async (r) => { await fake.after(); return r; }) : run());
+  async function run() {
     const [program, ...rest] = wrapped(command_, args) ?? [];
     if (program && handlerOf(program)) return handlerOf(program)(rest, options);
     const handler = handlerOf(command_);
-    if (handler) return handler(args, options);
+    const said = handler ? handler(args, options) : PASS;
+    if (said !== PASS) return said;
     return new Promise((resolve, reject) => {
       const env = programEnv();
       const child = start(command_, args.map(String), { cwd: options.cwd ?? fake.home, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
@@ -184,14 +190,17 @@ export function exec(command_, args = [], options = {}) {
         else reject(new Error(`${command_}: timed out after ${options.timeout} ms`));
       });
     });
-  });
+  }
 }
 export const hc = (args, options) => { count("hc"); return fake.commands.hc ? Promise.resolve(fake.commands.hc(args, options ?? {})) : Promise.resolve(ok()); };
 
 export function readTextFile(path) {
   count("readTextFile");
   return tracked(async () => {
-    try { return await readFile(path, "utf8"); } catch (e) { if (e.code === "ENOENT" || e.code === "ENOTDIR") return null; throw e; }
+    let text = null;
+    try { text = await readFile(path, "utf8"); } catch (e) { if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw e; }
+    if (fake.after) await fake.after();
+    return text;
   });
 }
 // Throws when the file no longer holds `expected` (null: it should not exist yet).

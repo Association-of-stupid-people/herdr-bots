@@ -24,7 +24,9 @@ async function scout(meta = {}, opencode = () => ok()) {
   let [b] = await S.listBots();
   const runs = [], killed = [], api = [];
   programs("opencode", "codex", "omp");
-  fake.commands.opencode = (args, options) => { api.push(args); return opencode(args, options); };
+  // (OpenCode always says what is running and which shells it has, if only that there are none.)
+  const none = (path = "") => (path === "/api/session/active" ? '{"data":{}}' : path.startsWith("/api/shell?") ? '{"data":[]}' : null);
+  fake.commands.opencode = (args, options) => { api.push(args); const r = opencode(args, options); return args[1] === "get" && r.code === 0 && !r.stdout && none(args[2]) ? ok(none(args[2])) : r; };
   fake.commands.hc = (args) => {
     if (args[0] === "run") {
       const labels = Object.fromEntries(args.flatMap((a, i) => (args[i - 1] === "--label" ? [a.split("=")] : [])));
@@ -153,7 +155,7 @@ test("a harness that can't keep edits in the folder offers no Accept edits, and 
   const H = await mod("bots/harness.js");
   for (const key of ["codex", "omp", "command-code", "gemini"]) assert.deepEqual(H.modesOf(key), ["ask", "full"], key);
   for (const key of ["command-code", "gemini"]) assert.equal(H.modeWords(key, "ask", key), "Asks by its own settings; Bots has not checked this.", key);
-  for (const [agent, flags] of [["omp", ["--approval-mode", "always-ask", "--tools", "read,edit,write,bash,grep,glob,eval,wait,todo,web_search"]], ["codex", ["-a", "untrusted", "-s", "read-only"]]]) {
+  for (const [agent, flags] of [["omp", ["--approval-mode", "always-ask", "--tools", "read,edit,write,bash,grep,glob,wait,todo,web_search"]], ["codex", ["-a", "untrusted", "-s", "read-only"]]]) {
     reset();
     const { S, b, runs } = await scout({ agent });
     await S.send(b, "hello");
@@ -199,6 +201,79 @@ test("Stop and a stricter mode end OpenCode's running turn, not only the program
   api.length = 0;
   await S.configure(b, { permission: "ask" });
   assert.ok(api.some((a) => a[2] === "/api/session/ses_bot1/interrupt"));
+});
+
+// A sub-agent runs in a session of its own, which can go on after the chat's turn has ended.
+function family(fail = () => false) {
+  const kin = { ses_child: { parentID: "ses_bot1" }, ses_grand: { parentID: "ses_child" }, ses_other: {}, ses_theirs: { parentID: "ses_other" } };
+  return (args) => {
+    const [, method, path] = args;
+    if (fail(method, path)) return { code: 1, stdout: "", stderr: "connection refused" };
+    if (path === "/api/session/active") return ok(JSON.stringify({ data: Object.fromEntries(Object.keys(kin).map((id) => [id, { type: "running" }])) }));
+    const id = /^\/api\/session\/(ses_\w+)$/.exec(path)?.[1];
+    // A shell it started in the background goes on after its turn, with no session running.
+    if (method === "get" && path.startsWith("/api/shell?")) {
+      return ok(JSON.stringify({ data: [["sh_1", "ses_bot1"], ["sh_2", "ses_grand"], ["sh_3", "ses_other"], ["sh_4", undefined]].map(([id, sessionID]) => ({ id, status: "running", metadata: { sessionID } })) }));
+    }
+    return method === "get" && id ? ok(JSON.stringify({ data: { id, ...kin[id] } })) : ok();
+  };
+}
+const shellsEnded = (api) => api.filter((a) => a[1] === "delete" && a[2].startsWith("/api/shell/")).map((a) => a[2].split("?")[0].slice("/api/shell/".length)).sort();
+const done = (api) => api.filter((a) => a[0] === "api").map((a) => `${a[1]} ${a[2]}`);
+const OURS = ["ses_bot1", "ses_child", "ses_grand"], OTHERS = ["ses_other", "ses_theirs"];
+
+test("Stop ends OpenCode's sub-agent turns too, and nobody else's", async () => {
+  const { S, b, api } = await scout({ agent: "opencode", permission: "full", session: "ses_bot1" }, family());
+  await S.stop(b);
+  for (const id of OURS) assert.ok(done(api).includes(`post /api/session/${id}/interrupt`), `${id}: ${done(api).join(", ")}`);
+  for (const id of OTHERS) assert.ok(!done(api).includes(`post /api/session/${id}/interrupt`), id);
+  assert.ok(!done(api).some((x) => x.startsWith("patch")), "nothing about its rights changed");
+});
+
+test("a stricter mode ends OpenCode's sub-agent turns, and nothing goes on under the old rules", async () => {
+  const { S, b, api } = await scout({ agent: "opencode", permission: "full", session: "ses_bot1" }, family());
+  const H = await mod("bots/harness.js");
+  await S.configure(b, { permission: "ask" });
+  const did = done(api);
+  for (const id of OURS) {
+    const asks = did.indexOf(`patch /api/session/${id}`), ended = did.indexOf(`post /api/session/${id}/interrupt`);
+    assert.ok(asks >= 0 && ended > asks, `${id} is told to ask, then ended: ${did.join(", ")}`);
+  }
+  for (const id of OTHERS) assert.ok(!did.includes(`post /api/session/${id}/interrupt`) && !did.includes(`patch /api/session/${id}`), id);
+  for (const a of api.filter((x) => x[1] === "patch")) assert.deepEqual(JSON.parse(a[a.indexOf("--data") + 1]).permissions, H.opencodeRules("ask"));
+});
+
+test("a stricter mode is kept, and said, when the sub-agent turns can't be looked up or ended", async () => {
+  for (const broken of [(method, path) => path === "/api/session/active", (method, path) => path === "/api/session/ses_grand/interrupt", (method, path) => method === "patch" && path === "/api/session/ses_child", (method, path) => path?.startsWith("/api/shell?"), (method, path) => path?.startsWith("/api/shell/sh_2")]) {
+    reset();
+    const { S, b, again } = await scout({ agent: "opencode", permission: "full", session: "ses_bot1" }, family(broken));
+    const said = await S.configure(b, { permission: "ask" }).then(() => "nothing was said", (e) => e.message);
+    assert.match(said, /Saved.*may still be working/s, String(broken));
+    assert.equal((await again()).permission, "ask");
+  }
+});
+
+test("ending a chat or lowering a mode ends its background shells; the Stop key leaves them, as Claude Code's does", async () => {
+  for (const [name, act, ended] of [["stop", (S, b) => S.stop(b), ["sh_1", "sh_2"]], ["a stricter mode", (S, b) => S.configure(b, { permission: "ask" }), ["sh_1", "sh_2"]], ["interrupt", (S, b) => S.interrupt(b), []]]) {
+    reset();
+    const { S, b, api } = await scout({ agent: "opencode", permission: "full", session: "ses_bot1" }, family());
+    await act(S, b);
+    assert.deepEqual(shellsEnded(api), ended, name);
+    for (const a of api.filter((x) => String(x[2]).startsWith("/api/shell"))) assert.ok(a[2].includes(`location%5Bdirectory%5D=${encodeURIComponent(b.home)}`), a[2]);
+  }
+});
+
+// The app starts workers with the bot's rights, and they are not chats: they were left running.
+test("a stricter mode ends the bot's workers too; a looser one leaves them at work", async () => {
+  const { S, b, killed, again } = await scout({ permission: "full" });
+  const worker = (address, mode) => ({ address, state: "live", status: "working", labels: { bot: "scout", worker: "1", rights: `claude:${mode}` } });
+  fake.terminals = [worker("t4", "full")];
+  await S.configure(b, { permission: "ask" });
+  assert.deepEqual(killed, ["t4"]);
+  fake.terminals = [worker("t5", "ask")];
+  await S.configure(await again(), { permission: "full" });
+  await S.configure(await again(), { model: "opus" });
+  assert.deepEqual(killed, ["t4"]);
 });
 
 test("a terminal started with other rights is told apart from a current one", async () => {
@@ -407,6 +482,8 @@ test("omp below Full gets no sub-agents: one yes to them would cover all they ru
   await S.send(await again(), "hello");
   const tools = after(runs[0], "--tools").split(",");
   assert.ok(tools.includes("bash") && !tools.includes("task"), tools.join());
+  // and with the "eval" cell approved, its agent() did the same, "task" or no "task"
+  assert.ok(!tools.includes("eval"), tools.join());
 });
 
 // ---- review6d ----
@@ -423,7 +500,7 @@ test("OpenCode: whatever the person's own rules say, what the app denies comes l
   const lists = [...all.map((r) => [r]), ...Array.from({ length: 300 }, () => Array.from({ length: 6 }, next)), all];
   for (const mode of ["ask", "edits"]) {
     const own = H.opencodeRules(mode).filter((r) => r.effect === "deny");
-    for (const action of ["execute", "shell"]) assert.ok(own.some((r) => r.action === action && r.resource === "*"), `${mode} ${action}`);
+    for (const action of ["execute", "shell", "subagent"]) assert.ok(own.some((r) => r.action === action && r.resource === "*"), `${mode} ${action}`);
     assert.equal(own.some((r) => r.action === "edit" && r.resource === "bot.json*"), mode === "edits");
     for (const theirs of lists) {
       const rules = H.opencodeRules(mode, theirs);
