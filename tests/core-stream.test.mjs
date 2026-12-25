@@ -1,12 +1,14 @@
 // A reply while it is being written (stream.js): how Claude is started, what its hooks leave on disk
 // and for how long, and when the saved message takes the partial's place. The hooks are run from the
 // settings the mod writes, as Claude Code runs them.
-import test from "node:test";
+import { split } from "./support/parts.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fake, idle, mod, makeBot } from "./support/harness.mjs";
+
+const test = split(4); // in parts side by side
 
 const T = await mod("bots/stream.js"), S = await mod("bots/store.js"), W = await mod("bots/win.js");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -540,6 +542,8 @@ test("no cleanup touches a file this module did not make, whatever bots and chat
   };
 
   const all = bots.flatMap(({ b, chats }) => chats.map((chat) => ({ b, chat })));
+  // Eight at a time: each is a program to start, and no chat's hooks touch another's files.
+  const each = async (list, fn) => { for (let i = 0; i < list.length; i += 8) await Promise.all(list.slice(i, i + 8).map(fn)); };
   // Files of others, in the module's own folders too: beside, inside and below a chat's.
   for (const { b, chat } of all) {
     const { dir } = T.filesOf(b, chat);
@@ -549,11 +553,11 @@ test("no cleanup touches a file this module did not make, whatever bots and chat
   /** The module's own batch files that still hold a reply's words. */
   const words = () => all.flatMap(({ b }) => batches(b)).filter((f) => !theirs.has(f) && read(f).startsWith("{")).length;
   const write = async (prompt) => {
-    for (const one of all) {
+    await each(all, async (one) => {
       one.hooks ??= await started(one.b, one.chat);
       if (!existsSync(T.filesOf(one.b, one.chat).settings)) one.hooks = await started(one.b, one.chat);
-      run(one.hooks.show, shown("/s.jsonl", prompt, `m-${prompt}`, 0, "words\n"));
-    }
+      await running(one.hooks.show, shown("/s.jsonl", prompt, `m-${prompt}`, 0, "words\n"));
+    });
     assert.ok(words() >= all.length, "written");
   };
   /** A path of cleaning up has run: it took the module's text, and nothing of others'. */
@@ -565,7 +569,7 @@ test("no cleanup touches a file this module did not make, whatever bots and chat
   assert.deepEqual(all.flatMap(({ b }) => batches(b)).filter((f) => !theirs.has(f) && read(f).startsWith("{") && !f.endsWith("p2.0")), [], "only the newer turn's words are left");
   assert.ok(words() >= all.length, "the newer turn's words are there");
   unchanged("a newer turn");
-  await Promise.all(all.map((one) => running(one.hooks.stop, stopped("/s.jsonl", "p2"))));
+  await each(all, (one) => running(one.hooks.stop, stopped("/s.jsonl", "p2")));
   cleaned("Stop");
   await write("q");
   for (const { b, chat } of all) await T.poll(b, chat, [], {});
@@ -578,10 +582,10 @@ test("no cleanup touches a file this module did not make, whatever bots and chat
   await T.sweep();
   cleaned("a sweep");
   await write("s");
-  for (const { b, chat } of all) await started(b, chat);
+  await each(all, ({ b, chat }) => started(b, chat));
   cleaned("a chat's start");
   await write("t");
-  for (const { b, chat } of all) await T.clear(b, chat);
+  await each(all, ({ b, chat }) => T.clear(b, chat));
   cleaned("clear of each chat");
   await write("u");
   for (const { b } of bots) await T.clear(b);

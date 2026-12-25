@@ -5,6 +5,9 @@ import { existsSync, mkdirSync, utimesSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, mount, makeBot, idle } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const json = async (p) => JSON.parse(await readFile(p, "utf8"));
 const put = async (p, v) => { mkdirSync(join(p, ".."), { recursive: true }); await writeFile(p, typeof v === "string" ? v : JSON.stringify(v)); };

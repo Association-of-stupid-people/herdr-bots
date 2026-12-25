@@ -5,6 +5,9 @@ import assert from "node:assert/strict";
 import { fake, mod } from "./support/harness.mjs";
 import { term, idle } from "./ui-helpers.mjs";
 import { said, line, wrote, shown, textOf, times, live, sessionReads } from "./ui-stream-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 /** The watch on the session's folder says its file was written, if anything watches it. */
 const written = async (name) => {

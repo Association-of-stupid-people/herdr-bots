@@ -8,6 +8,12 @@ import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, idle } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+import { part } from "./support/parts.mjs";
+
+const { mine, of } = part(3); // the seeds, shared out among processes side by side
+
+quick();
 
 const SEEDS = Number(process.env.HB_ROOM_SEEDS) || 60;
 const random = (seed) => () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -153,8 +159,9 @@ async function run(seed) {
   return { answers: expected.length, lost, notes, stops, short: expected.filter((e) => e.partial).length };
 }
 
-test(`${SEEDS} random orders: each finished answer is posted once, a progress note never`, async () => {
+test(`${SEEDS} random orders, part ${mine + 1} of ${of}: each finished answer is posted once, a progress note never`, async () => {
   const total = { answers: 0, lost: 0, notes: 0, stops: 0, short: 0 };
-  for (let seed = 1; seed <= SEEDS; seed++) for (const [k, v] of Object.entries(await run(seed))) total[k] += v;
-  assert.ok(total.answers > SEEDS && total.lost > 0 && total.notes > SEEDS && total.stops > SEEDS / 2 && total.short > SEEDS / 2, `the orders reach what they are for: ${JSON.stringify(total)}`);
+  let ran = 0;
+  for (let seed = mine + 1; seed <= SEEDS; seed += of, ran++) for (const [k, v] of Object.entries(await run(seed))) total[k] += v;
+  assert.ok(total.answers > ran && total.lost > 0 && total.notes > ran && total.stops > ran / 2 && total.short > ran / 2, `the orders reach what they are for: ${JSON.stringify(total)}`);
 });

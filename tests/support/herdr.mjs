@@ -48,12 +48,21 @@ export async function idle(timeout = process.platform === "linux" ? 10000 : 3000
   }
 }
 
+let mods = null;
+function installed() {
+  if (mods) return mods;
+  mods = join(mkdtempSync(join(own(), "installed-")), "mods");
+  cpSync(fileURLToPath(new URL("../../mods/", import.meta.url)), mods, { recursive: true });
+  return mods;
+}
+
 export function reset(options = {}) {
   const temp = mkdtempSync(join(own(), "test-"));
   const home = join(temp, "home"), appHome = join(temp, "app"), bin = join(temp, "bin");
   for (const dir of [home, appHome, bin, join(temp, "tmp")]) mkdirSync(dir, { recursive: true });
-  // The installed mods, as the app has them (templates.json, outfits.json, look-hook.sh).
-  cpSync(fileURLToPath(new URL("../../mods/", import.meta.url)), join(appHome, "mods"), { recursive: true });
+  // The installed mods, as the app has them (templates.json, outfits.json, look-hook.sh): one copy a
+  // process, linked into each home (copying them took 120 ms of every test). No test writes into it.
+  symlinkSync(installed(), join(appHome, "mods"), "junction");
   for (const name of ["hc", "claude"]) {
     writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${join(temp, "programs.log")}"\n`);
     chmodSync(join(bin, name), 0o755);
@@ -69,6 +78,7 @@ export function reset(options = {}) {
     makeParents: true,     // whether writeTextFile creates missing folders (the real one is unknown)
     env: {},               // extra environment for programs
     stubs: true,           // on Windows, where.exe names the fake hc and claude
+    tools: null,           // programs answered here, by name (inprocess.mjs)
     commands: {},          // name -> (args, options) => result, instead of spawning (also hc's)
     terminals: [], panes: [], spaces: [], agents: [], machines: [], knownAgents: [],
     focused: null, layout: null, props: {}, checking: false, pickFolder: null,
@@ -80,8 +90,14 @@ export function reset(options = {}) {
     onRun: null,           // (name, args) => {}
     ...options,
   });
+  fake.tools ??= makeTools?.(fake) ?? null;
   return fake;
 }
+let makeTools = null;
+/** Every reset() from now on has these programs answered in this process, and so has the one going. */
+export function answerHere(make) { makeTools = make; fake.tools = make(fake); }
+/** What a program of `fake.tools` answers to have the real one run. */
+export const PASS = Symbol("run it");
 reset();
 
 const count = (name) => { fake.count[name] = (fake.count[name] ?? 0) + 1; };
@@ -146,8 +162,9 @@ export function exec(command_, args = [], options = {}) {
   count("exec");
   fake.log.exec.push({ command: command_, args, options });
   return tracked(async () => {
-    const handler = fake.commands[command_] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
-    if (handler) return handler(args, options);
+    const handler = fake.commands[command_] ?? fake.tools?.[command_.split(/[\\/]/).at(-1).replace(/\.exe$/i, "")] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
+    const answer = handler ? handler(args, options, command_) : PASS;
+    if (answer !== PASS) return answer;
     return new Promise((resolve, reject) => {
       const env = programEnv();
       const child = start(command_, args.map(String), { cwd: options.cwd ?? fake.home, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });

@@ -5,6 +5,9 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, mod, makeBot, idle , createContext } from "./support/harness.mjs";
 import { view } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const state = () => join(fake.home, ".herdr", "bots-state", "scout");
 const queued = () => { try { return readFileSync(join(state(), "mail-queue.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(JSON.parse); } catch { return []; } };

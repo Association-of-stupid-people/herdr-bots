@@ -5,6 +5,9 @@ import assert from "node:assert/strict";
 import { fake, mod, walk, fire, byId } from "./support/harness.mjs";
 import { view, bot, term, idle } from "./ui-helpers.mjs";
 import { said, line, sessions, wrote, shown, tick, textOf, times, live, sessionReads } from "./ui-stream-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 /** The markdown rows of the conversation, in order, with how the row holding each is styled. */
 const messages = (el) => walk(el).filter((e) => e.$kids.some((k) => k?.$tag === "markdown"))

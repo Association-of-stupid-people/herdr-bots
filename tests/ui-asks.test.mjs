@@ -6,6 +6,9 @@ import { fake, mod, mount, walk, texts, fire } from "./support/harness.mjs";
 import { world, asked, bash, within } from "./support/asks.mjs";
 
 import { idle } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 const textOf = (el) => texts(el).join("\n");
 const card = (el) => walk(el).find((e) => e.$calls.some(([n, a]) => n === "id" && a[0] === "ask-card"));
 const button = (el, start) => walk(el).find((e) => e.$calls.some(([n, a]) => n === "id" && String(a[0]).startsWith(start)));

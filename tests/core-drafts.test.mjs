@@ -4,6 +4,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const D = await mod("bots/drafts.js");
 const none = () => ({ attachments: [] });

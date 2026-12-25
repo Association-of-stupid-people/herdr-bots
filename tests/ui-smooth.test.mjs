@@ -6,6 +6,9 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fake, mod, makeBot, command, texts, byId, fire, walk, ScrollHandle } from "./support/harness.mjs";
 import { view, bot, term, idle, type } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 // ---- conversations the tests write, read back through the mod's own transcript reader ----
 

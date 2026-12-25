@@ -5,6 +5,9 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, exec, idle } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const ASKED = "Got another message while working. Before that it had said:", STOPPED = "Stopped. Before that it had said:";
 /** What the group shows of a turn that was cut short: under its post, and not as its reply. */
@@ -316,10 +319,14 @@ test("Stop's hold on a turn is seen by another copy of the mod, and each bot is 
   const typed = fake.commands.hc, heldThen = [];
   fake.commands.hc = (args, options) => { if (args[0] === "interrupt") heldThen.push(Object.keys(room().noting ?? {}).sort()); return typed(args, options); };
   r.stop().catch(() => {});
-  await until(() => room().cut?.length && !room().noting?.scout);
+  // A look that meets the file half written looks again: the fake host writes in place (the real one
+  // replaces a file whole).
+  let now = null;
+  const look = () => { try { return room(); } catch (e) { if (e instanceof SyntaxError) return null; throw e; } };
+  await until(() => (now = look())?.cut?.length && !now.noting?.scout);
   assert.deepEqual(heldThen, [["clerk", "scout"], ["clerk", "scout"]], "held in the room's file before any interrupt");
-  assert.equal(room().cut?.length, 1, "Scout is noted with its own interrupt ended");
-  const until60 = room().noting.clerk - Date.now();
+  assert.equal(now?.cut?.length, 1, "Scout is noted with its own interrupt ended");
+  const until60 = now.noting.clerk - Date.now();
   assert.ok(until60 > 50000 && until60 <= 60000, `Clerk is still held, for a minute at most: ${until60}`);
   // Both idle to whoever looks, and the second copy moves the turns on.
   fake.terminals = fake.terminals.map((x) => ({ ...x, status: "idle" }));

@@ -7,6 +7,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { fake, reset, mod, mount, texts } from "./support/harness.mjs";
 import { env, LAYOUT, bot, term, idle } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 /** A seeded random, so a failure can be run again. */
 const dice = (seed) => () => ((seed = (Math.imul(seed, 48271) >>> 0) % 2147483647 || 1) / 2147483647);
