@@ -304,12 +304,13 @@ async function look(b, t, requests) {
 export async function readAsks(b, items = [], before = []) {
   const claude = S.driverOf(b) === "claude";
   if (claude) await P.beat(); // whoever reads the asks shows them: hooks may wait for an answer
-  const terms = S.termsOf(b);
+  const looked = Date.now(), terms = S.termsOf(b);
   const asking = terms.filter((t) => (claude ? ["blocked", "starting"] : ["blocked"]).includes(S.statusAt(t)));
   const requests = claude ? await P.requests(b) : [];
-  // What no terminal is blocked on was answered there: its hook is let go.
+  // What no terminal is blocked on was answered there: its hook is let go. (As old as it was when they
+  // were looked at: on a loaded machine the listing comes much later, and by then one may be blocked.)
   const blocked = new Set(asking.filter((t) => !t.labels?.worker && !t.labels?.run).map((t) => safe(t.labels?.chat ?? S.HOME)));
-  for (const r of requests) if (!blocked.has(r.chat) && Date.now() - r.at > SETTLED) await P.forget(r);
+  for (const r of requests) if (!blocked.has(r.chat) && looked - r.at > SETTLED) await P.forget(r);
   const asked = await Promise.all(asking.map(async (t) => {
     if (!claude) return terminalAsk(b, t, { kind: "permission", msg: "" });
     const now = await look(b, t, requests);

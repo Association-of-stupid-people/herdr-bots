@@ -12,8 +12,11 @@ import { createContext } from "./gpui.mjs";
 export * from "./herdr.mjs";
 export * from "./gpui.mjs";
 
-/** A module of mods/, e.g. mod("bots/store.js"). */
-export const mod = (path) => import(new URL(`../../mods/${path}`, import.meta.url).href);
+/**
+ * A module of mods/, e.g. mod("bots/store.js"). `copy`: a number for another copy of the mod, with
+ * modules of its own over the same machine (mod("bots/main.js", 2) is a second window's).
+ */
+export const mod = (path, copy) => import(new URL(`../../mods/${path}${copy ? `?copy=${copy}` : ""}`, import.meta.url).href);
 
 /** Makes ~/.herdr/bots/<slug> in the fake home. `meta` goes into bot.json. */
 export async function makeBot(slug, meta = {}) {
@@ -37,7 +40,10 @@ export async function mount(View, props = {}) {
   fake.props = props;
   const cx = createContext(), view = new View();
   view.init?.(props, cx);
+  // In the app, what runs after a first wait may find another copy's props there.
+  fake.props = { role: "another-copy" };
   await idle();
+  fake.props = props;
   const draw = () => { fake.props = props; return view.render(cx); };
   if (cx.failures.length) throw cx.failures[0];
   return { view, cx, draw, el: draw() };
