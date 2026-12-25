@@ -95,7 +95,11 @@ function state(kind, options = {}) {
     $kind: kind, $options: options, focused: false,
     value: () => value,
     set_value: (v) => { value = String(v); },
-    on: (event, fn) => { on[event] = fn; },
+    // The app keeps one handler an event: a second replaces the first, and what the first did is lost.
+    on: (event, fn) => {
+      if (on[event] && on[event] !== fn) throw new Error(`a second on("${event}") on this ${kind} replaces the first handler`);
+      on[event] = fn;
+    },
     focus() { this.focused = true; },
     set_auto_grow() {},
     set_selected_range() {},
@@ -106,13 +110,15 @@ function state(kind, options = {}) {
 }
 export const InputState = { new: (options) => state("input", options) };
 export const TextareaState = { new: (options) => state("textarea", options) };
-// Where the area is (`y`, `view`, `content`, all zero before the first frame) is what a test says it is.
 // The host's window global: a plain screen. A test that needs another size sets its own.
 globalThis.window ??= { viewport_size: () => ({ width: 1280, height: 800 }), focus_next() {}, focus_prev() {} };
+// Where the area is (`y`, `view`, `content`, all zero before the first frame) is what a test says it is.
+// A released handle throws, as the app's does.
+const held = (handle) => { if (handle.released) throw new Error("scroll handle has been released"); return handle; };
 export const ScrollHandle = { new: () => ({ scrolled: [], y: 0, view: 0, content: 0, released: false,
-  offset() { return { x: 0, y: this.y }; }, viewport_size() { return { width: 600, height: this.view }; }, content_size() { return { width: 600, height: this.content }; },
+  offset() { return { x: 0, y: held(this).y }; }, viewport_size() { return { width: 600, height: held(this).view }; }, content_size() { return { width: 600, height: held(this).content }; },
   release() { this.released = true; return true; },
-  scroll_to_item(i) { this.scrolled.push(i); }, scroll_to_bottom() { this.scrolled.push("bottom"); } }) };
+  scroll_to_item(i) { held(this).scrolled.push(i); }, scroll_to_bottom() { held(this).scrolled.push("bottom"); } }) };
 
 export class View {}
 // The window's size, which gpui gives every script (a test may set another).
@@ -137,7 +143,7 @@ export function createContext() {
     tick(ms) {
       const due = cx.timers.filter((t) => ms === undefined || t.ms === ms);
       cx.timers = cx.timers.filter((t) => t.every || !due.includes(t));
-      for (const t of due) t.fn(cx);
+      for (const t of due) during([cx], t.fn); // its context too is good only while it runs
     },
     sleep: () => Promise.resolve(), // the host's pause (a test may hold it: a script cut there)
     stop_propagation() { cx.stopped++; },

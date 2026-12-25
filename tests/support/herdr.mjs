@@ -60,6 +60,8 @@ export function reset(options = {}) {
     writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${join(temp, "programs.log")}"\n`);
     chmodSync(join(bin, name), 0o755);
   }
+  // The mod copies through Windows' own clip.exe: the test's stands in front of it.
+  if (process.platform === "win32") writeFileSync(join(bin, "clip.exe"), '#!/bin/sh\ncat > "$HOME/clipboard"\n');
   if (!options.real) { writeFileSync(join(bin, "uname"), "#!/bin/sh\necho Linux\n"); chmodSync(join(bin, "uname"), 0o755); }
   for (const k of Object.keys(fake)) delete fake[k];
   Object.assign(fake, {

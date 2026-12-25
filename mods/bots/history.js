@@ -4,7 +4,7 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile } from "herdr";
-import { chatsOf, closedChats, chatOf, addChat, saveMeta, sessionFile, statusOf, driverOf, HOME } from "./store.js";
+import { chatsOf, closedChats, chatOf, addChat, saveMeta, sessionFile, statusOf, driverOf, HOME, STRETCH } from "./store.js";
 import { uuid } from "./bot.js";
 import { prepare, match, asked, fold } from "./find.js";
 import { claudeLine, REJECTED } from "./cards.js";
@@ -417,12 +417,20 @@ index($0, "\\"type\\":\\"tool_result\\"") {
 index($0, "\\"type\\":\\"user\\"") || index($0, "\\"type\\":\\"assistant\\"") || index($0, "\\"type\\":\\"queued_command\\"") { keep($0) }
 END { if (strange) { print "#unknown"; exit } if (cut) print "#cut"; for (i = head + 1; i <= tail; i++) print ring[i] }' "$1"`;
 const WHOLE = 20000, SHOWN = 4000;
-async function turns(path, most, timeout, whole = 0) {
+// A long one is read a stretch at a time where `pause` is given: Herdr ends a script that takes too long.
+async function turns(path, most, timeout, whole = 0, pause = null) {
   const r = await exec("sh", ["-c", TURNS, "sh", path, String(most), String(whole)], { timeout });
   if (r.code !== 0) throw new Error(r.stderr.trim() || "Couldn't read the conversation.");
   if (r.stdout.startsWith("#unknown")) throw new Error(`${UNREADABLE}.`);
   const results = new Map(), said = reader(results);
-  return { cut: r.stdout.startsWith("#cut"), said: r.stdout.split("\n").map((line) => (line ? said(line) : null)).filter(Boolean), results };
+  const all = [];
+  let chars = 0;
+  for (const line of r.stdout.split("\n")) {
+    const m = line ? said(line) : null;
+    if (m) all.push(m);
+    if (pause && (chars += line.length) >= STRETCH.chars) { await pause(); chars = 0; }
+  }
+  return { cut: r.stdout.startsWith("#cut"), said: all, results };
 }
 
 // How a call ended, in a word: all a copy says of it unless more is asked for.
@@ -466,16 +474,18 @@ const holds = (commands) => `${commands ? "It holds what was written, and the to
  * A chat as Markdown: { markdown, cut }. `cut`: the oldest messages were left out. `commands`: the
  * tools' commands and output are in it too.
  */
-export async function markdown(b, chat, { commands = false } = {}) {
+export async function markdown(b, chat, { commands = false, pause = null } = {}) {
   if (!claude(b)) throw new Error("Only a Claude Code chat can be exported.");
   const c = chatNamed(b, chat);
   const path = await sessionFile(c.session);
   if (!path) throw new Error("Nothing has been said in this chat.");
-  const { said, results, cut } = await turns(path, MOST, 60000, commands ? WHOLE : 0);
+  const { said, results, cut } = await turns(path, MOST, 60000, commands ? WHOLE : 0, pause);
   const out = [`# ${hide(c.title)}`, "", `${b.name} · exported ${stamp(Date.now())}`, "", `> ${WARNING}`, ">", `> ${holds(commands)}`, ""];
   if (cut) out.push("*Older messages are left out.*", "");
-  let who = null, listing = false;
+  let who = null, listing = false, chars = 0;
   for (const m of said) {
+    // (Looking for secrets in it takes its time too.)
+    if (pause && (chars += m.text.length) >= STRETCH.chars) { await pause(); chars = 0; }
     const name = author(b, m);
     if (name !== who) { out.push(`## ${name}${m.at ? ` · ${stamp(m.at)}` : ""}`, ""); who = name; listing = false; }
     if (m.text) { out.push(hide(m.text), ""); listing = false; }
@@ -489,8 +499,8 @@ export async function markdown(b, chat, { commands = false } = {}) {
 }
 
 /** Writes the chat as a .md file in `folder` without replacing one; returns { path, cut }. */
-export async function exportTo(b, chat, folder, { commands = false } = {}) {
-  const made = await markdown(b, chat, { commands });
+export async function exportTo(b, chat, folder, { commands = false, pause = null } = {}) {
+  const made = await markdown(b, chat, { commands, pause });
   const title = hide(chatNamed(b, chat).title);
   const stem = `${b.name} - ${title}`.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().replace(/\.+$/, "").slice(0, 80) || "chat";
   const dir = String(folder).replace(/\\/g, "/").replace(/\/+$/, "");

@@ -973,6 +973,14 @@ export function limitOf(text) {
   return { reset: d.getTime(), window };
 }
 
+// What of a line is never drawn and can be any size: pictures, and the whole of an edited file.
+// (awk rules: sed takes seconds over a few screenshots. The backslashes of its pattern are made here:
+// on Windows a script's doubled ones do not all reach Git's sh.)
+export const STRIP = String.raw`BEGIN { b = sprintf("%c%c", 92, 92); edited = "\"originalFile\":\"[^\"" b "]*(" b ".[^\"" b "]*)*\"" }
+length($0) > 1000 {
+  gsub(/"data":"[A-Za-z0-9+\/=]+"/, "\"data\":\"\""); gsub(/"base64":"[A-Za-z0-9+\/=]+"/, "\"base64\":\"\"")
+  if (index($0, "\"originalFile\":\"")) gsub(edited, "\"originalFile\":null")
+}`;
 // A session file only grows, so a read starts at the line the one before it ended on, and no earlier
 // line is read again. Claude's file also holds whole API requests (hundreds of KB a turn): only the
 // turns are kept, and the few other lines the step cards are made from (cards.js takes them from this
@@ -987,7 +995,11 @@ const READ = `exec < "$3" || exit 2; tail -c "+$(($1 + 1))" | LC_ALL=C awk -v BI
 NR == 1 { print "#first " length($0) " " substr($0, 1, 200) }
 { if (NR > 1) at += size + 1; size = length($0); start = substr($0, 1, 200)
   if (held != "") ring[n++ % N] = held
-  held = !index($0, "\\"type\\":\\"api-request") && (${KEPT.map((k) => `index($0, ${JSON.stringify(k)})`).join(" || ")}) ? $0 : "" }
+  held = "" }
+index($0, "\\"type\\":\\"api-request") || !(${KEPT.map((k) => `index($0, ${JSON.stringify(k)})`).join(" || ")}) { next }
+# (Its pictures stay in the file: a script that is given megabytes is ended before it is through them.)
+${STRIP}
+{ held = $0 }
 END { for (i = n > N ? n - N : 0; i < n; i++) print ring[i % N]
   if (held != "") print "+" held
   print "#last " at + 0 " " size + 0 " " start }'`;
@@ -1039,7 +1051,8 @@ async function sessionLines(path, last, strict, parsing) {
     let first = null, end = null, growing = "";
     // (The "s": JSON leaves U+2028 and U+2029 as they are, and a plain "." stops at them.)
     for (const line of r.stdout.split("\n")) {
-      const mark = /^#(first|last) (.*)$/s.exec(line);
+      // (The first character first: the app's engine tries a pattern at every place in a line.)
+      const mark = line[0] === "#" ? /^#(first|last) (.*)$/s.exec(line) : null;
       if (mark?.[1] === "first") first = /^(\d+) (.*)$/s.exec(mark[2]);
       else if (mark) end = /^(\d+) (\d+) (.*)$/s.exec(mark[2]);
       else if (line[0] === "+") growing = line.slice(1);
@@ -1062,7 +1075,10 @@ export async function claudeTranscript(session, last = 400, strict = false, pars
   const most = Number(last) || 400, read = (await textLines(path, most, parsing)) ?? (await sessionLines(path, most, strict, parsing));
   if (!read) return [];
   const lines = () => (read.growing ? [...read.lines, read.growing] : read.lines).slice(-most);
-  read.items ??= pause ? await inStretches(lines(), pause) : itemsOf(lines());
+  if (!read.items) {
+    const all = lines();
+    read.items = pause && isHeavy(all) ? await inStretches(all, pause) : itemsOf(all);
+  }
   return [...read.items];
 }
 
@@ -1088,13 +1104,16 @@ function itemsOf(lines) {
 
 // The same for a long read, with `pause` between stretches: Herdr ends a script at about 50 ms, and
 // nothing after that runs.
-const STRETCH = { lines: 100, ms: 15 };
+export const STRETCH = { lines: 100, chars: 1 << 20, ms: 15 };
+/** Too much to work through in one stretch of script. */
+export const isHeavy = (lines) => lines.length > 400 || lines.reduce((sum, l) => sum + l.length, 0) > STRETCH.chars;
 async function inStretches(lines, pause) {
   const read = itemReader();
-  let n = 0, began = Date.now();
+  let n = 0, chars = 0, began = Date.now();
   for (const line of lines) {
     read.line(line);
-    if (++n >= STRETCH.lines || Date.now() - began >= STRETCH.ms) { await pause(); n = 0; began = Date.now(); }
+    chars += line.length;
+    if (++n >= STRETCH.lines || chars >= STRETCH.chars || Date.now() - began >= STRETCH.ms) { await pause(); n = 0; chars = 0; began = Date.now(); }
   }
   return read.items;
 }

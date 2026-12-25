@@ -17,7 +17,7 @@
 
 import { exec } from "./win.js";
 import { quiet } from "./bot.js";
-import { CONTEXT } from "./store.js";
+import { CONTEXT, STRIP } from "./store.js";
 
 export const LIMITS = { label: 140, input: 4000, output: 4000, thinking: 4000, plan: 8000, text: 16000, diffLines: 400, diffLine: 500, files: 20, cards: 3000, full: 1000000 };
 
@@ -426,21 +426,14 @@ export function merge(items, deck) {
 
 // ---- reading the file ----
 
-// What of a line is never drawn and can be any size: pictures, and the whole of an edited file.
-// (awk rules: sed takes seconds over a few screenshots. The backslashes of its pattern are made here:
-// on Windows a script's doubled ones do not all reach Git's sh.)
-const STRIP = String.raw`BEGIN { b = sprintf("%c%c", 92, 92); edited = "\"originalFile\":\"[^\"" b "]*(" b ".[^\"" b "]*)*\"" }
-length($0) > 1000 {
-  gsub(/"data":"[A-Za-z0-9+\/=]+"/, "\"data\":\"\""); gsub(/"base64":"[A-Za-z0-9+\/=]+"/, "\"base64\":\"\"")
-  if (index($0, "\"originalFile\":\"")) gsub(edited, "\"originalFile\":null")
-}`;
 /**
  * Feeds a deck what store.js's read of the session holds, so that the file is read once for both.
  * `tail`: S.tailOf(path), just read. True when a card changed. Another `path`, and a file written anew,
  * start the deck anew. `live`: false when the chat's agent is not running, so nothing in it still is.
- * `agent`: the chat's terminal, when it has one.
+ * `agent`: the chat's terminal, when it has one. `most`: about how many characters this call takes;
+ * `deck.more` then says there are lines left, for another.
  */
-export function feedTail(deck, path, tail, { live = true, agent = null } = {}) {
+export function feedTail(deck, path, tail, { live = true, agent = null, most = Infinity } = {}) {
   if (!tail) return false;
   const before = deck.rev;
   if (deck.path !== path || deck.epoch !== tail.epoch || tail.total < deck.fed || tail.total - deck.fed > tail.lines.length) {
@@ -450,9 +443,14 @@ export function feedTail(deck, path, tail, { live = true, agent = null } = {}) {
     if (had) deck.rev++;
   }
   // (The file's last line was taken when it was whole already: it comes again once another follows.)
-  const fresh = tail.lines.slice(tail.lines.length - (tail.total - deck.fed)).filter((l) => l !== deck.part);
-  deck.fed = tail.total;
+  const from = tail.lines.length - (tail.total - deck.fed);
+  let to = from, size = 0;
+  while (to < tail.lines.length && (to === from || size + tail.lines[to].length <= most)) size += tail.lines[to++].length;
+  const fresh = tail.lines.slice(from, to).filter((l) => l !== deck.part);
+  deck.fed += to - from;
+  deck.more = to < tail.lines.length;
   deck.feed(fresh);
+  if (deck.more) return deck.rev !== before;
   if (tail.growing && tail.growing !== deck.part && whole(tail.growing)) { deck.part = tail.growing; deck.feed([tail.growing]); }
   if (live === false) deck.ended(agent ?? deck.agent);
   else deck.resumed(agent);

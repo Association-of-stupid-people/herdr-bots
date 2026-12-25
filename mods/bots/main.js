@@ -2215,14 +2215,17 @@ export default class Bots extends View {
     const was = drawn();
     cx.spawn(async (cx) => {
       try {
-        const items = await S.transcript(b, chat, { strict: true, parsing: (on) => { if (seq === this.loadSeq) this.parsing = on; } });
+        const parsing = (on) => { if (seq === this.loadSeq) this.parsing = on; };
+        // A heavy chat is worked through in stretches. Between two, the read is still going: no other starts.
+        const pause = async () => { parsing(false); await cx.sleep(1); parsing(true); };
+        const items = await S.transcript(b, chat, { strict: true, parsing, pause });
         const now = this.bot;
         if (seq !== this.loadSeq || !now || this.chatKey(now) !== key) return;
         // Its session changed under us (a first message, a new chat the bot asked for): another conversation.
         if (this.at.key !== key) { this.at = openReading(this.readings, key, () => ScrollHandle.new(), [this.at, this.roomAt]); this.turns = this.at.turns; this.chatLimit = this.at.limit; }
         // The cards of its steps are made from the lines just read, and are there with them.
         const at = this.at;
-        await this.readCards(at, b, chat);
+        await this.readCards(at, b, chat, pause, () => seq === this.loadSeq && this.at === at);
         if (seq !== this.loadSeq || this.at !== at) return;
         this.seeSent(items);
         for (const p of this.pending) if (p.after != null && seq > p.after) delete p.after;
@@ -2292,12 +2295,20 @@ export default class Bots extends View {
 
   // What a chat's steps did, kept with where its reader is (reading.js) and let go with it, out of
   // the transcript's own read of the session. Another agent's chat has none.
-  async readCards(at, b, chat) {
+  async readCards(at, b, chat, pause, current) {
     if (S.driverOf(b) !== "claude") return;
     const path = await S.sessionFile(S.chatOf(b, chat).session).catch(() => null); // known since the transcript
     if (!path) return;
     at.path = path;
-    feedTail((at.deck ??= new Deck()), path, S.tailOf(path), { live: isLive(S.statusOf(b, chat)), agent: S.term(b, chat)?.address });
+    const deck = (at.deck ??= new Deck()), tail = S.tailOf(path);
+    const how = { live: isLive(S.statusOf(b, chat)), agent: S.term(b, chat)?.address, most: S.STRETCH.chars };
+    if (tail && S.isHeavy(tail.lines)) await pause(); // the items were a stretch of their own
+    for (;;) {
+      if (!current()) return;
+      feedTail(deck, path, tail, how);
+      if (!deck.more) return;
+      await pause();
+    }
   }
 
   // Whether a read of the conversation is still going. What is done with its output is one stretch of

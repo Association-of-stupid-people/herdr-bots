@@ -56,8 +56,6 @@ jobs:
         with:
           node-version: 24
       - run: node --test tests/
-        env:
-          HERDR_TEST_CLIPBOARD: "1" # a throwaway machine: its clipboard is nobody's
 
   windows-install:
     runs-on: windows-latest
