@@ -183,7 +183,10 @@ test("a room's message never goes to a bot that was taken out, whatever a window
   assert.deepEqual(sent.filter((x) => /bots[\\/]bea|bot=bea/.test(x)), []);
   // And as the owner types it: the mention is refused before anything is sent.
   v.groups = [structuredClone(stale)]; v.group = v.groups[0];
+  v.showRoomBox(cx);
+  await idle(); // the room's box is read from disk
   v.roomMsg.set_value("@Bea status please");
+  v.roomMsg.fire("change", {}, cx);
   v.postRoom(cx); await idle();
   assert.deepEqual(sent.filter((x) => /bot=bea/.test(x)), []);
   assert.match(m.view(), /Couldn't post|unavailable or ambiguous/);

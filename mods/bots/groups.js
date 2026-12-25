@@ -14,7 +14,8 @@
 
 import { exec } from "./win.js";
 import { home, readTextFile, writeTextFile } from "herdr";
-import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir, sessionFile } from "./store.js";
+import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir, sessionFile, stateDir } from "./store.js";
+import { markGone } from "./drafts.js";
 import { uuid } from "./bot.js";
 
 export const groupsRoot = () => `${home()}/.herdr/bot-groups`;
@@ -86,9 +87,17 @@ export async function setMembers(g, name, members, bots) {
   });
 }
 
+/**
+ * What the room's message box is kept under (chatcomposer.js): no bot's own. Attached files go in the
+ * group's folder, the unsent draft in a state folder of the group ("~": no bot is named so).
+ */
+export const boxOfRoom = (g) => ({ slug: `room~${g.id}`, name: g.name, home: dirOf(g) });
+
 export async function removeGroup(g, bots) {
   for (const slug of g.members) { const b = bots.find((x) => x.slug === slug); if (b) await leaveRoom(b, roomChat(g)); }
-  if (g.id && !g.id.includes("/")) await exec("rm", ["-rf", "--", dirOf(g)]);
+  if (!g.id || g.id.includes("/")) return;
+  markGone([`${boxOfRoom(g).slug}/room`]); // no window writes its draft again
+  await exec("rm", ["-rf", "--", dirOf(g), stateDir(boxOfRoom(g))]);
 }
 /** A bot is being deleted: it leaves every group it is in. */
 export async function botLeft(b, bots) {

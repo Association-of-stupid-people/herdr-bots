@@ -597,25 +597,81 @@ function shows(lines, folder) {
  */
 export const trustAt = (address, folder) => locked(`keys-${address}`, () => pressTrust(address, folder));
 
+/** What a chat shows for the 'Continue' Herdr sent after a usage limit (keeper.js looks for it). */
+export const CONTINUED = "Continued after its usage limit reset";
+
+// ---- signs of life ----
+
+// The copies of the mod can't always see each other's memory (keeper.js), so each module of it says
+// in a file that it is there, and whoever waits on another watches that file change.
+export const MODULE = uuid();
+const GONE = 8000; // watched this long without a new sign: that module is gone
+const AWAY = 5000; // this long without a sign of my own: my timers stood still, and I judge nobody
+const stateRoot = () => `${home()}/.herdr/bots-state`;
+const watched = new Map(); // module -> { sign, since }
+let spoke = -Infinity, signs = 0;
+
+/** Says this module is there. keeper.js calls it on every tick of every copy. */
+export async function alive(now = Date.now()) {
+  if (Math.abs(now - spoke) < 1000) return;
+  if (Math.abs(now - spoke) > AWAY) watched.clear(); // asleep meanwhile: what was seen says nothing
+  spoke = now;
+  const path = `${stateRoot()}/alive-${MODULE}`, sign = `${now} ${++signs}`;
+  try { await put(path, sign); }
+  catch { try { await exec("mkdir", ["-p", stateRoot()]); await put(path, sign); } catch {} }
+}
+
+/** Is module `id` known to be gone? Only after watching it give no sign; never one that gave none at all. */
+export async function gone(id, now = Date.now()) {
+  if (!id || id === MODULE || Math.abs(now - spoke) > AWAY) return false;
+  const sign = await readTextFile(`${stateRoot()}/alive-${id}`);
+  if (sign == null) return false;
+  const seen = watched.get(id);
+  if (seen?.sign !== sign) { watched.set(id, { sign, since: now }); return false; }
+  return now - seen.since >= GONE;
+}
+
+// A lock is a folder, and in it one named by its holder's module. $1 the locks' folder, $2 the lock,
+// $3 the holder's folder in it: takes the lock when it is free (exit 0). One left for 3 minutes is
+// dropped first, but a holder that gives signs of life keeps its own for 15: it may only be slow. (One
+// whose signs have stopped goes within seconds, see `gone`.)
+const TAKE = `mkdir -p "$1"
+[ -d "$2" ] && {
+  m=3
+  for x in "$2"/by-*; do [ -f "$1/alive-\${x##*/by-}" ] && m=15; done
+  [ -n "$(find "$2" -maxdepth 0 -mmin +$m 2>/dev/null)" ] && { rmdir "$2"/by-* 2>/dev/null; rmdir "$2" 2>/dev/null; }
+}
+mkdir "$2" && { mkdir "$3"; exit 0; }
+exit 1`;
+
 /**
  * Runs `fn` while no other copy of the mod runs one under `name`; null (and nothing run) when one
- * does. A lock left behind expires. Throws, with `lock` set, when the lock can't be made at all.
+ * does. A lock whose holder is known to be gone is taken (a crash). Any other expires: after 15
+ * minutes when its holder gives signs of life, else after 3. Throws, with `lock` set, when the lock
+ * can't be made at all.
  */
-export async function locked(name, fn) {
-  const dir = `${home()}/.herdr/bots-state`, lock = `${dir}/${String(name).replace(/[^\w.-]/g, "_")}.lock`;
-  await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +3 -exec rmdir {} \\; 2>/dev/null; true', "sh", dir, lock]);
-  const there = async () => (await exec("test", ["-d", lock])).code === 0;
-  let r = await exec("mkdir", [lock]);
+export async function locked(name, fn, { now = Date.now() } = {}) {
+  const dir = stateRoot(), lock = `${dir}/${String(name).replace(/[^\w.-]/g, "_")}.lock`, mine = `${lock}/by-${MODULE}`;
+  // Null: not there. `by`: its holder's module, when it says.
+  const holder = async () => { const r = await exec("ls", [lock]); return r.code === 0 ? { by: /^by-([\w-]+)/m.exec(r.stdout)?.[1] } : null; };
+  let r = await exec("sh", ["-c", TAKE, "sh", dir, lock, mine]);
   if (r.code !== 0) {
-    if (await there()) return null;
+    const there = await holder();
+    if (there) {
+      if (!(await gone(there.by, now))) return null;
+      // Of all who see it gone, one removes its name, and that one takes the lock off.
+      if ((await exec("rmdir", [`${lock}/by-${there.by}`])).code !== 0) return null;
+      await exec("rmdir", [lock]);
+    }
     r = await exec("mkdir", [lock]); // whoever had it may have just finished
     if (r.code !== 0) {
-      if (await there()) return null;
+      if (await holder()) return null;
       throw Object.assign(new Error(`Herdr can't write in ${dir}: ${why(r, "mkdir failed")}`), { lock: true });
     }
+    await exec("mkdir", [mine]);
   }
   try { return await fn(); }
-  finally { await exec("rmdir", [lock]); }
+  finally { await exec("rmdir", [mine, lock]); } // (somebody else's, if ours was taken, is not empty and stays)
 }
 
 async function pressTrust(address, folder) {
@@ -640,27 +696,6 @@ async function pressTrust(address, folder) {
     await exec("sleep", ["0.3"]);
   }
   return false;
-}
-
-/**
- * What a blocked agent is asking on its screen (Claude Code's permission box): the lines
- * between the last rule and its key hints, or null when the screen shows no question.
- */
-export function promptOf(screen) {
-  const lines = String(screen ?? "").split("\n");
-  let from = -1;
-  for (let i = lines.length - 1; i >= 0; i--) if (/^[─━]{10,}/.test(lines[i])) { from = i; break; }
-  if (from < 0) return null;
-  const body = [];
-  for (const raw of lines.slice(from + 1)) {
-    const line = raw.replace(/^\s*[│|]\s?/, "").trimEnd();
-    if (/^\s*Esc to cancel/.test(line) || /^\[hc\]/.test(line)) break;
-    if (!line.trim() || /^\s*[╌─]{6,}\s*$/.test(line) || /^\s*Tip:/.test(line)) continue;
-    body.push(line.trim());
-  }
-  if (!body.some((l) => /Do you want|\b1\.\s*Yes\b/.test(l))) return null;
-  // What is asked, without the numbered answers: those become buttons.
-  return body.filter((l) => !/^(❯\s*)?\d\.\s/.test(l)).slice(0, 10).map((l) => (l.length > 220 ? `${l.slice(0, 219)}…` : l)).join("\n");
 }
 
 /** Answers that question for the owner who just pressed a button: yes is "1. Yes" (this once), no is Esc, which declines. */
@@ -823,7 +858,7 @@ function readOwner(id, raw, at) {
   const result = text.match(/^\[Herdr result: ([^\]]*)\]\s*([\s\S]*)$/);
   if (result) return { id, kind: "sched", text: result[1], body: result[2], result: true, at };
   if (text.startsWith("[Herdr group ")) return { id, kind: "note", text: "Asked in a group", at, ask: /(?:^|\n)Original human instruction \(room message [\w-]+, ask ([\w-]+)\):/.exec(text)?.[1] }; // `ask`: which of the group's askings
-  if (text.startsWith("[Herdr limit]")) return { id, kind: "note", text: "Continued after its usage limit reset", at };
+  if (text.startsWith("[Herdr limit]")) return { id, kind: "note", text: CONTINUED, at };
   if (text.startsWith("[Herdr handed over]")) return { id, kind: "note", text: `Handed over: ${clip(text.replace(/^\[Herdr handed over\]\s*/, "").split("\n")[0], 80)}`, at };
   const sched = text.match(/^\[Herdr schedule: ([^\]]*)\]\s*([\s\S]*)$/);
   const answer = text.match(/^\[Herdr item #(\d+) (answered|comment)\]\s*([\s\S]*)$/);
@@ -875,19 +910,28 @@ export function limitOf(text) {
 
 // A session file only grows, so a read starts at the line the one before it ended on, and no earlier
 // line is read again. Claude's file also holds whole API requests (hundreds of KB a turn): only the
-// turns are kept. A message sent while it works is no user line but a "queued_command" attachment.
+// turns are kept, and the few other lines the step cards are made from (cards.js takes them from this
+// read, so that the file is read once). A message sent while it works is no user line but a
+// "queued_command" attachment.
 // Printed: "#first <bytes> <start>" of the line the read began on, the turns (the newest N; one on the
 // file's last line, which may still be growing, is marked "+"), and "#last <offset> <bytes> <start>"
 // of that last line, its offset counted from where the read began.
+const KEPT = ['"type":"user"', '"type":"assistant"', '"type":"queued_command"',
+  '"type":"task_status"', '"subtype":"compact_boundary"', '"subtype":"api_error"', '"subtype":"turn_duration"'];
 const READ = `exec < "$3" || exit 2; tail -c "+$(($1 + 1))" | LC_ALL=C awk -v BINMODE=3 -v N="$2" '
 NR == 1 { print "#first " length($0) " " substr($0, 1, 200) }
 { if (NR > 1) at += size + 1; size = length($0); start = substr($0, 1, 200)
   if (held != "") ring[n++ % N] = held
-  held = !index($0, "\\"type\\":\\"api-request") && (index($0, "\\"type\\":\\"user\\"") || index($0, "\\"type\\":\\"assistant\\"") || index($0, "\\"type\\":\\"queued_command\\"")) ? $0 : "" }
+  held = !index($0, "\\"type\\":\\"api-request") && (${KEPT.map((k) => `index($0, ${JSON.stringify(k)})`).join(" || ")}) ? $0 : "" }
 END { for (i = n > N ? n - N : 0; i < n; i++) print ring[i % N]
   if (held != "") print "+" held
   print "#last " at + 0 " " size + 0 " " start }'`;
-const tails = new Map(), TAILS = 6; // the chats read last: { off or done, lines, growing, items }
+// The chats read last: { off or done, lines, growing, items, epoch, total }. `epoch` is the same while
+// lines are only added to what was read, and `total` counts them, for one who takes them as they come.
+const tails = new Map(), TAILS = 6;
+let epochs = 0;
+/** What the last read of a session's conversation left of its lines, or null. */
+export const tailOf = (path, last = 400) => tails.get(`${last}\n${path}`) ?? null;
 const keepTail = (key, next) => {
   tails.delete(key);
   tails.set(key, next);
@@ -895,7 +939,7 @@ const keepTail = (key, next) => {
   return next;
 };
 // The same lines READ keeps.
-const turnLine = (l) => !l.includes('"type":"api-request') && (l.includes('"type":"user"') || l.includes('"type":"assistant"') || l.includes('"type":"queued_command"'));
+const turnLine = (l) => !l.includes('"type":"api-request') && KEPT.some((k) => l.includes(k));
 
 // A file the app can read itself (up to 1 MiB) needs no program, and only what was added to it is
 // looked at again. Null: it can't be read that way (too big, not there, not readable).
@@ -911,7 +955,8 @@ async function textLines(path, last, parsing) {
   const fresh = text.slice(grown ? had.done.length : 0, end).split("\n").filter(turnLine);
   const lines = (grown ? had.lines.concat(fresh) : fresh).slice(-last);
   const rest = text.slice(end), growing = turnLine(rest) ? rest : "";
-  return keepTail(key, { done: text.slice(0, end), lines, growing, items: grown && !fresh.length && had.growing === growing ? had.items : null });
+  return keepTail(key, { done: text.slice(0, end), lines, growing, items: grown && !fresh.length && had.growing === growing ? had.items : null,
+    epoch: grown ? had.epoch : ++epochs, total: grown ? had.total + fresh.length : fresh.length });
 }
 
 async function sessionLines(path, last, strict, parsing) {
@@ -939,7 +984,8 @@ async function sessionLines(path, last, strict, parsing) {
     if (had?.off && !(first && Number(first[1]) >= had.size && first[2].startsWith(had.start))) { tails.delete(key); continue; }
     const lines = had?.off ? had.lines.concat(fresh).slice(-last) : fresh;
     const same = had && !fresh.length && had.growing === growing;
-    const next = { off: (had?.off ?? 0) + Number(end?.[1] ?? 0), size: Number(end?.[2] ?? 0), start: end?.[3] ?? "", lines, growing, items: same ? had.items : null };
+    const next = { off: (had?.off ?? 0) + Number(end?.[1] ?? 0), size: Number(end?.[2] ?? 0), start: end?.[3] ?? "", lines, growing, items: same ? had.items : null,
+      epoch: had?.off != null ? had.epoch : ++epochs, total: had?.off ? had.total + fresh.length : fresh.length };
     return keepTail(key, next);
   }
 }

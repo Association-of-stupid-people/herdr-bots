@@ -8,12 +8,13 @@
 //                         that read it is mailed back to the sender (Orca: bot-turn-answered-requests.ts).
 //
 // State, outside the bot's home: mail-queue.jsonl (held mail), requests.json (questions it has not answered yet).
-// In it: inbox/<file>.md, all of a message that could not be typed: removed once read (tidy).
+// In it: inbox/<file>.md, all of a message that could not be typed: removed once a session of the
+// bot holds every word of it (tidy).
 
 import { exec, IS_WINDOWS } from "./win.js";
 import { uuid } from "./bot.js";
 import { readTextFile, writeTextFile, shared, notify } from "herdr";
-import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, allChats, driverOf, listBots, HOME, setMailer } from "./store.js";
+import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, allChats, driverOf, listBots, locked, HOME, setMailer } from "./store.js";
 
 const queuePath = (b) => `${stateDir(b)}/mail-queue.jsonl`;
 /** The chat of this bot that stopped at a usage limit, if any: { chat, reset } (set by main.js when it sees one). */
@@ -47,12 +48,27 @@ async function asFile(b, text) {
   return { text: `${head ? `${head}\n` : ""}This message is too long to type here (${text.length} characters). All of it is in ${file}\nRead that whole file first, then act on it.${back}`, file };
 }
 
-// A kept message is removed once its bot has read it (some session of its has a tool call naming it, and
-// none of its chats is at work) and it is an hour old; any after a month; none that still waits here.
-const READ_AFTER = 3600000, KEPT_FOR = 30 * 24 * 3600000, TIDY_EVERY = 10 * 60000;
+// A kept message may be the only copy there is: a bot's outbox file is gone, a report is not made
+// again. So it is removed only once a session of the bot holds all of it, as the answer to a read
+// (a failed, partial or cut one doesn't), it is an hour old, it no longer waits here, and none of the
+// bot's chats is at work. Never by age alone.
+const READ_AFTER = 3600000, TIDY_EVERY = 10 * 60000;
 const tidied = new Map(); // bot -> when its inbox was last looked at
 const LIST = 'cd "$1" 2>/dev/null || exit 0; for f in mail-*.md; do [ -f "$f" ] && printf "%s\\n" "$f"; done; true';
-const OPENED = 'for s do for f in "$HOME"/.claude/projects/*/"$s".jsonl; do [ -f "$f" ] && grep -F "\\"tool_use\\"" "$f" | grep -oE "mail-[0-9]+-[0-9a-f]+\\.md"; done; done 2>/dev/null; true';
+// The lines of the bot's sessions ($2…) that answer a read of the file named $1.
+const ANSWERS = 'n=$1; shift; for s do for f in "$HOME"/.claude/projects/*/"$s".jsonl; do [ -f "$f" ] && grep -F "$n" "$f" | grep -F "\\"toolUseResult\\""; done; done 2>/dev/null; true';
+const plain = (s) => String(s ?? "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+async function holds(sessions, dir, name) {
+  const all = plain(await readTextFile(`${dir}/${name}`));
+  if (!all) return false;
+  const r = await exec("sh", ["-c", ANSWERS, "sh", name, ...sessions], { timeout: 30000 });
+  return r.stdout.split("\n").some((line) => {
+    try {
+      const read = JSON.parse(line).toolUseResult?.file;
+      return String(read?.filePath ?? "").replace(/\\/g, "/").endsWith(`/inbox/${name}`) && plain(read.content) === all;
+    } catch { return false; }
+  });
+}
 export async function tidy(b, now = Date.now()) {
   if (now - (tidied.get(b.slug) ?? 0) < TIDY_EVERY) return;
   tidied.set(b.slug, now);
@@ -60,15 +76,12 @@ export async function tidy(b, now = Date.now()) {
   const names = (await exec("sh", ["-c", LIST, "sh", dir])).stdout.split("\n").map((f) => f.trim()).filter(Boolean);
   if (!names.length) return;
   const waiting = (await rowsOf(b)).map((r) => String(r.file ?? ""));
-  const files = names.filter((f) => !waiting.some((path) => path.endsWith(`/${f}`)));
-  const age = (f) => now - Number(f.split("-")[1]);
-  const gone = files.filter((f) => age(f) >= KEPT_FOR);
-  const old = files.filter((f) => age(f) >= READ_AFTER && age(f) < KEPT_FOR);
-  if (old.length && !allChats(b).some((c) => ["working", "starting", "blocked"].includes(statusOf(b, c.id)))) {
-    const sessions = allChats(b).map((c) => c.session).filter((s) => /^[0-9A-Za-z_-]+$/.test(s ?? ""));
-    const read = new Set((sessions.length ? (await exec("sh", ["-c", OPENED, "sh", ...sessions], { timeout: 30000 })).stdout : "").split("\n").map((f) => f.trim()));
-    gone.push(...old.filter((f) => read.has(f)));
-  }
+  const old = names.filter((f) => !waiting.some((path) => path.endsWith(`/${f}`)) && now - Number(f.split("-")[1]) >= READ_AFTER);
+  if (!old.length || allChats(b).some((c) => ["working", "starting", "blocked"].includes(statusOf(b, c.id)))) return;
+  const sessions = [...allChats(b), ...(b.closed ?? [])].map((c) => c.session).filter((s) => /^[0-9A-Za-z_-]+$/.test(s ?? ""));
+  if (!sessions.length) return;
+  const gone = [];
+  for (const f of old) if (await holds(sessions, dir, f)) gone.push(f);
   if (gone.length) await exec("rm", ["-f", ...gone.map((f) => `${dir}/${f}`)]);
 }
 
@@ -204,8 +217,14 @@ function answerAfter(items, at) {
 /** Sends the answer to a request given up on, taking the notice back. */
 async function settleLate(b, bots) {
   const list = await late(b);
-  const due = list.filter((r) => Date.now() - (r.looked ?? 0) >= LATE_EVERY);
-  if (!due.length) return;
+  if (!list.some((r) => Date.now() - (r.looked ?? 0) >= LATE_EVERY)) return;
+  // Two copies can both lead for a moment: one at a time, and each answer comes off the list as soon
+  // as it is passed on, so that a copy that dies leaves the others to be told.
+  await locked(`late-${b.slug}`, () => tellLate(b, bots));
+}
+async function tellLate(b, bots) {
+  const due = (await late(b)).filter((r) => Date.now() - (r.looked ?? 0) >= LATE_EVERY);
+  const same = (x, y) => x.from === y.from && x.at === y.at && x.chat === y.chat && x.subject === y.subject;
   const done = [];
   for (const r of due) {
     const asker = bots.find((x) => x.slug === r.from), session = chatsOf(b).find((c) => c.id === r.chat)?.session;
@@ -217,9 +236,8 @@ async function settleLate(b, bots) {
     const said = answerAfter(items, at);
     if (!said) continue;
     await mail(asker, `[Herdr from ${b.name} · answer] This replaces Herdr's notice that there was no answer: here it is.\n${r.subject ? `Re: ${r.subject}\n` : ""}${said.text}`, HOME, { from: b.slug });
-    done.push(r);
+    await update(latePath(b), (now) => now.filter((x) => !same(x, r)));
   }
-  const same = (x, y) => x.from === y.from && x.at === y.at && x.chat === y.chat && x.subject === y.subject;
   await update(latePath(b), (now) => now.filter((x) => !done.some((r) => same(x, r))).map((x) => (due.some((r) => same(x, r)) ? { ...x, looked: Date.now() } : x)));
 }
 async function requests(b) { try { return JSON.parse((await readTextFile(requestsPath(b))) ?? "[]"); } catch { return []; } }

@@ -173,6 +173,18 @@ function inserted(before, after) {
   return { start, text: after.slice(start, after.length - end), rest: after.slice(0, start) + after.slice(after.length - end) };
 }
 
+/** The view's own change to the shown box (a name put in, a reply begun): kept as if typed. */
+export function rewrite(state, text, cx) {
+  const box = state.box;
+  if (!box) return;
+  box.note = "";
+  put(state, text);
+  box.text = text;
+  persist(state, box, cx);
+  state.area.focus();
+  cx.notify();
+}
+
 function changed(state, cx) {
   let value = state.area.value();
   if (value === state.value) return;
@@ -311,27 +323,41 @@ export const message = (state) => compose({ text: state.area.value(), attachment
 
 /**
  * Sends (or queues) what the box holds, to the chat it is in now: `deliver(text, { b, chat })`
- * resolves once it has gone, and throws when it did not. It waits for files still being copied. The
+ * resolves once it has gone, and throws when it did not. It waits for files still being copied, and
+ * for what was sent from this box before it, so that messages go in the order they were sent. The
  * box is empty at once; when nothing went, the words and attachments come back to that chat.
  */
 export function submit(state, cx, deliver) {
+  // (`stopped` throws once Stop was pressed: `deliver` asks again right before the words leave.)
   const box = state.box;
   if (!box?.loaded) return false;
   const words = state.area.value().replace(/\s+$/, ""), sheet = box.sheet;
   if (!words.trim() && !sheet.attachments.length && !sheet.busy) return false;
-  const mine = { seq: ++state.seq, text: words, sheet, seen: sheet.errors.length };
+  // Held: it can't go yet, which is said above the box.
+  const mine = { seq: ++state.seq, text: words, sheet, seen: sheet.errors.length, held: sheet.busy || box.going.size > 0 };
   box.going.add(mine);
+  const before = box.sending;
+  let over;
+  box.sending = new Promise((done) => { over = done; });
   Object.assign(box, { sheet: newSheet(), text: "", note: "", back: [] });
   put(state, "");
   Object.assign(state, { menu: null, preview: null, text: null, asked: state.asked + 1 });
   persist(state, box, cx);
+  // Now, not after the pause that typing gets: a crash while it is on its way loses nothing.
+  state.drafts.flush({ all: true });
   cx.notify();
   cx.spawn(async (cx) => {
     try {
       await sheet.work;
       if (sheet.errors.length > mine.seen) throw new Error(`${sheet.errors.slice(mine.seen).join(" ")} Nothing was sent.`);
       const text = compose({ text: mine.text, attachments: sheet.attachments });
-      if (text) await deliver(text, { b: box.b, chat: box.chat });
+      await before; // (it went, or came back to the box)
+      const stopped = () => { if (mine.stopped) throw new Error("Not sent: you pressed Stop."); };
+      stopped();
+      mine.delivering = true;
+      if (mine.held) cx.notify();
+      // (With this task's context: the pressed one's ended with the press.)
+      if (text) await deliver(text, { b: box.b, chat: box.chat }, cx, stopped);
       box.going.delete(mine);
       // Off the draft in the same step: a switch back to this chat reads the draft again.
       persist(state, box, cx);
@@ -340,13 +366,18 @@ export function submit(state, cx, deliver) {
       box.going.delete(mine);
       comeBack(state, box, mine.seq, lines(mine.text, ...sheet.lost), sheet.attachments);
       box.note = String(e?.message ?? e);
-    }
+    } finally { over(); }
     persist(state, box, cx);
     await state.drafts.flush({ all: true });
     thumbnails(state, cx);
     cx.notify();
   });
   return true;
+}
+
+/** Stop: what still waits here to be sent to that chat (for its files, or for the one before) isn't. */
+export function holdWaiting(state, slug, chat) {
+  for (const mine of state.boxes.get(`${slug}/${chat}`)?.going ?? []) mine.stopped = true;
 }
 
 // A message that didn't go is back in its box, before what was typed since; several, in the order sent.
@@ -410,7 +441,8 @@ async function entriesFor(state, trigger) {
 function suggest(state, cx) {
   const caret = state.area.selected_range().start, trigger = state.key ? triggerOf(state.value.slice(0, caret)) : null;
   state.asked++;
-  if (!trigger) { state.menu = null; state.closed = null; return; }
+  // (A room's box has no commands: `sources` says so.)
+  if (!trigger || (trigger.kind === "command" && state.sources?.().commands === false)) { state.menu = null; state.closed = null; return; }
   if (state.closed === `${trigger.kind}:${trigger.start}`) return;
   state.menu ??= { at: 0, entries: [], loading: true };
   state.menu.trigger = trigger;
@@ -419,7 +451,8 @@ function suggest(state, cx) {
     let got = null;
     try { got = await state.entries(trigger); } catch { got = { entries: [] }; }
     if (!got || asked !== state.asked || state.key !== key || !state.menu) return;
-    const same = state.menu.entries[state.menu.at]?.insert;
+    // What the arrows lit stays lit. Else the best match: not what headed the longer list before.
+    const same = state.menu.moved ? state.menu.entries[state.menu.at]?.insert : null;
     Object.assign(state.menu, { entries: got.entries, loading: Boolean(got.loading) });
     state.menu.at = Math.max(0, got.entries.findIndex((x) => x.insert === same));
     cx.notify();
@@ -451,7 +484,7 @@ export function menuKey(state, key, cx) {
   if (key === "escape") { state.closed = `${menu.trigger.kind}:${menu.trigger.start}`; state.menu = null; }
   // Still looking: the key waits with the menu, so that Enter sends no half-typed message.
   else if (!n) return;
-  else if (key === "up" || key === "down") menu.at = (menu.at + (key === "up" ? n - 1 : 1)) % n;
+  else if (key === "up" || key === "down") { menu.at = (menu.at + (key === "up" ? n - 1 : 1)) % n; menu.moved = true; }
   else return pick(state, menu.entries[menu.at], cx);
   cx.notify();
 }
@@ -502,6 +535,7 @@ export function composerView(t, state, { left = [], right = [], glow = false, la
   const chips = attachments(t, state.draft.attachments, { preview: state.preview, text: state.text, note: state.note || (adding ? "Adding…" : ""), quiet: !state.note, thumbs: state.thumbs, high, scroll: state.scroll, width: state.width }, {
     preview: (id, cx) => preview(state, id, cx), remove: (a, cx) => remove(state, a, cx),
   });
+  const held = [...(state.box?.going ?? [])].filter((m) => m.held && !m.delivering).length;
   return v_flex().id("chat-composer").w_full().min_w(0).flex_none().gap(K.SPACE.xs)
     .on_size_change((size, cx) => {
       const width = Math.round(size.width / (settings().zoom || 1));
@@ -509,5 +543,6 @@ export function composerView(t, state, { left = [], right = [], glow = false, la
     })
     .when(Boolean(state.menu), (x) => x.child(typeahead(t, state)))
     .when(Boolean(chips), (x) => x.child(chips))
+    .when(held > 0, (x) => x.child(div().px(K.SPACE.sm).child(small(t, held > 1 ? `Sending ${held} messages, in order…` : "Sending…", tone.sub))))
     .child(box);
 }

@@ -104,7 +104,7 @@ test("a write is read at once after a quiet second, then at most once a second, 
   const m = await shown("fay");
   const { v, cx } = m;
   const watch = () => fake.watchers.find((w) => w.path.includes(".claude/projects/") || w.path.includes(".claude\\projects\\"));
-  const reads = () => fake.log.exec.filter((x) => String(x.args[1]).includes("api-request")).length;
+  const reads = sessionReads;
   const look = async (ms) => { t.mock.timers.tick(ms); v.quick(cx); await idle(); }; // no 1.5 s timer runs
   await look(0);
   assert.ok(watch(), "watched");

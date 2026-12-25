@@ -182,6 +182,7 @@ test("typing in a room draws again when the mention or the Replies choice change
   const type = (value) => { const was = cx.notified; v.roomMsg.set_value(value); v.roomMsg.fire("change", {}, cx); if (cx.notified > was) draw(); return cx.notified - was; };
   assert.deepEqual([type("h"), type("hi"), type("hi all")], [1, 0, 0]);
   assert.equal(type("hi all @Bea"), 1, "another bot than the one that answers");
+  assert.equal(type("hi all @Bea "), 1, "the mention menu closes");
   assert.equal(type("hi all @Bea please"), 0);
   assert.equal(type("@Nobody hi"), 1, "a mention of no one");
 });

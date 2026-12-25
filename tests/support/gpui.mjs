@@ -50,10 +50,26 @@ export function walk(el, out = []) {
 export const texts = (el) => walk(el).flatMap((e) => [...(e.$tag === "markdown" ? [e.$args[1]] : []), ...e.$kids.filter((c) => !isElement(c)).map(String)]);
 /** The element given .id(id). */
 export const byId = (el, id) => walk(el).find((e) => e.$calls.some(([n, a]) => n === "id" && a[0] === id));
+// As the host does: the context a handler is given is good only while the handler runs. (What it
+// spawns gets the context itself, as a task's does.)
+const EXPIRES = new Set(["notify", "spawn", "timer", "stop_propagation", "focus_handle", "write_to_clipboard", "bind_keys"]);
+export function during(args, run) {
+  let live = true;
+  const given = args.map((a) => (a?.spawn && a?.notify ? new Proxy(a, { get: (cx, key) => {
+    if (!live && EXPIRES.has(key)) {
+      const e = new Error("cx is no longer valid: it was captured during an earlier call and used later.");
+      cx.failures.push(e); // caught or not, the test can see it
+      console.error(e.stack);
+      throw e;
+    }
+    return cx[key];
+  }, set: (cx, key, value) => { cx[key] = value; return true; } }) : a));
+  try { return run(...given); } finally { live = false; }
+}
 /** Calls a recorded handler: fire(el, "on_click", event, cx). */
 export function fire(el, name, ...args) {
   if (!el?.$on[name]) throw new Error(`no ${name} handler on ${el?.$tag}`);
-  return el.$on[name](...args);
+  return during(args, el.$on[name]);
 }
 
 export const div = () => element("div");
@@ -81,8 +97,9 @@ function state(kind, options = {}) {
     focus() { this.focused = true; },
     set_auto_grow() {},
     set_selected_range() {},
+    selected_range: () => ({ start: value.length, end: value.length }), // the caret at the end, where typing leaves it
     /** What a person does: fire("change" | "submit" | "blur" | ..., event, cx). */
-    fire: (event, ...args) => on[event]?.(...args),
+    fire: (event, ...args) => (on[event] ? during(args, on[event]) : undefined),
   };
 }
 export const InputState = { new: (options) => state("input", options) };
@@ -94,6 +111,8 @@ export const ScrollHandle = { new: () => ({ scrolled: [], y: 0, view: 0, content
   scroll_to_item(i) { this.scrolled.push(i); }, scroll_to_bottom() { this.scrolled.push("bottom"); } }) };
 
 export class View {}
+// The window's size, which gpui gives every script (a test may set another).
+globalThis.window ??= { viewport_size: () => ({ width: 1200, height: 900 }) };
 
 /** A view context. Timers run only when a test says so; spawned work starts at once. */
 const BOUND = [];

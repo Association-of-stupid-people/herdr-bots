@@ -17,6 +17,12 @@ const sessionFile = (name, lines) => {
   writeFileSync(path, lines.map((l) => `${l}\n`).join(""));
   return path.replaceAll("\\", "/");
 };
+// A read as the app makes it: the conversation's, and the cards fed from the lines it holds.
+async function read(deck, path, opts) {
+  const session = path.split("/").pop().replace(/\.jsonl$/, ""), at = await S.sessionFile(session);
+  await S.claudeTranscript(session, 400, true);
+  return C.feedTail(deck, at, S.tailOf(at), opts);
+}
 
 test("every kind of step is a card with a label, a status, its input and its output", () => {
   L.restart();
@@ -189,22 +195,22 @@ test("the file is read from where it was left, whole lines only; a step's whole 
   const long = "q".repeat(20000);
   const path = sessionFile("aaaa0000-0000-0000-0000-000000000002", [L.apiRequest(5000), L.user("go"), L.assistant([L.use("toolu_1", "Bash", { command: "cat big" })])]);
   const deck = new C.Deck();
-  assert.equal(await C.readDeck(deck, path), true);
+  assert.equal(await read(deck, path), true);
   assert.deepEqual(deck.cards.map((c) => c.kind), ["user", "command"]);
-  assert.equal(await C.readDeck(deck, path), false);
+  assert.equal(await read(deck, path), false);
   const answer = L.result("toolu_1", long, L.bashMeta(long));
   appendFileSync(path, answer.slice(0, 500)); // half written
-  assert.equal(await C.readDeck(deck, path), false);
+  assert.equal(await read(deck, path), false);
   assert.equal(deck.cards[1].status, "running");
   appendFileSync(path, `${answer.slice(500)}\n`);
-  assert.equal(await C.readDeck(deck, path), true);
+  assert.equal(await read(deck, path), true);
   assert.equal(deck.cards[1].status, "done");
   assert.equal(deck.broken, 0);
   const full = await C.fullOf(path, deck.cards[1]);
   assert.deepEqual([full.output.length, full.input.command, full.cut], [20000, "cat big", false]);
   assert.equal(await C.fullOf(path, { callId: "toolu_none" }), null);
   writeFileSync(path, `${L.user("anew")}\n`);
-  await C.readDeck(deck, path);
+  await read(deck, path);
   assert.deepEqual(deck.cards.map((c) => c.text), ["anew"]);
 });
 
@@ -222,11 +228,11 @@ test("timing: a 12 MB session is read once in a moment, and a new line costs lit
   const path = sessionFile("aaaa0000-0000-0000-0000-000000000003", lines);
   const deck = new C.Deck();
   let at = performance.now();
-  await C.readDeck(deck, path);
+  await read(deck, path);
   const first = performance.now() - at;
   appendFileSync(path, `${L.assistant([L.text("one more")])}\n`);
   at = performance.now();
-  await C.readDeck(deck, path);
+  await read(deck, path);
   const next = performance.now() - at;
   at = performance.now();
   const all = deckOf(lines);
@@ -249,12 +255,12 @@ test("F1: reads that overlap neither reset the deck nor mix it", async () => {
   L.restart();
   const path = sessionFile("f1", steps(0, 20));
   const deck = new C.Deck();
-  await C.readDeck(deck, path);
+  await read(deck, path);
   add(path, steps(20, 21));
-  await Promise.all([C.readDeck(deck, path), C.readDeck(deck, path), C.readDeck(deck, path)]);
+  await Promise.all([read(deck, path), read(deck, path), read(deck, path)]);
   assert.equal(deck.cards.length, 21);
   add(path, steps(21, 22));
-  await C.readDeck(deck, path);
+  await read(deck, path);
   assert.equal(deck.cards.length, 22);
 });
 
@@ -262,13 +268,13 @@ test("F2: another session file starts the deck anew, and its changes are still n
   L.restart();
   const one = sessionFile("f2a", steps(0, 3, "old.js")), two = sessionFile("f2b", steps(0, 30, "new.js"));
   const deck = new C.Deck();
-  await C.readDeck(deck, one);
+  await read(deck, one);
   const rev = deck.rev;
-  assert.equal(await C.readDeck(deck, two), true);
-  assert.deepEqual([deck.cards.filter((c) => c.target === "old.js").length, deck.cards.length, deck.path], [0, 30, two]);
+  assert.equal(await read(deck, two), true);
+  assert.deepEqual([deck.cards.filter((c) => c.target === "old.js").length, deck.cards.length, deck.path], [0, 30, await S.sessionFile("f2b")]);
   assert.ok(deck.rev > rev); // a view that compares it sees the change
   // A switch while a read of the old one is under way.
-  await Promise.all([C.readDeck(deck, one), C.readDeck(deck, two)]);
+  await Promise.all([read(deck, one), read(deck, two)]);
   assert.equal(deck.cards.length, 30);
 });
 
@@ -285,46 +291,11 @@ test("F3: screenshots and whole old files in a session hide no step", async () =
     L.result("toolu_big", "ok", L.editMeta("big.js", ["-a", "+b"], { originalFile: 'say "hi"\\n\n'.repeat(400000) }))];
   const path = sessionFile("f3", [...shots, ...edit]);
   const deck = new C.Deck();
-  await C.readDeck(deck, path);
+  await read(deck, path);
   whole(deck, 31);
   assert.equal(deck.cards[0].output, "[image]");
   assert.equal(deck.cards.at(-1).diff.added, 1);
   assert.ok((await C.fullOf(path, deck.cards[0])).output.includes("[image]"));
-});
-
-test("F3: much written since the last read, or ever, is read in parts", async () => {
-  L.restart();
-  const long = () => "line of output\n".repeat(20000); // 300 KB each
-  const path = sessionFile("f3b", steps(0, 2, "a.js"));
-  const deck = new C.Deck();
-  await C.readDeck(deck, path);
-  add(path, steps(2, 60, "a.js", long)); // 17 MB in one gap: more than one exec gives back
-  await C.readDeck(deck, path);
-  whole(deck, 60);
-  const fresh = new C.Deck();
-  fake.log.exec.length = 0;
-  await C.readDeck(fresh, path);
-  whole(fresh, 60);
-  assert.ok(fake.log.exec.length >= 4, `${fake.log.exec.length} reads`);
-  // One line that no exec could give back is still a step.
-  add(path, steps(60, 61, "a.js", () => "y ".repeat(5_000_000)));
-  await C.readDeck(deck, path);
-  whole(deck, 61);
-  assert.match(deck.cards.at(-1).output, /too large/);
-});
-
-test("F3: what lies before the first read is said, and can be read", async () => {
-  L.restart();
-  const path = sessionFile("f3c", [L.user("go"), ...steps(0, 40)]);
-  const deck = new C.Deck(undefined, { lines: 20 });
-  await C.readDeck(deck, path);
-  assert.deepEqual([deck.earlier, deck.cards.length], [true, 10]);
-  deck.more();
-  await C.readDeck(deck, path);
-  assert.deepEqual([deck.earlier, deck.cards.length], [true, 20]);
-  deck.more(); deck.more();
-  await C.readDeck(deck, path);
-  assert.deepEqual([deck.earlier, deck.cards.length], [false, 41]);
 });
 
 test("F12: colour codes are not shown, and nothing runs in a chat whose agent is gone", async () => {
@@ -335,11 +306,11 @@ test("F12: colour codes are not shown, and nothing runs in a chat whose agent is
     L.assistant([L.use("toolu_bg", "Bash", { command: "serve", run_in_background: true })]), L.result("toolu_bg", "on", L.bashMeta("", { backgroundTaskId: "b9" })),
   ]);
   const deck = new C.Deck();
-  await C.readDeck(deck, path);
+  await read(deck, path);
   assert.equal(byCall(deck, "toolu_c").output, "ok link");
   assert.equal((await C.fullOf(path, byCall(deck, "toolu_c"))).output, "ok link");
   assert.equal(byCall(deck, "toolu_bg").status, "running");
-  assert.equal(await C.readDeck(deck, path, { live: false }), true);
+  assert.equal(await read(deck, path, { live: false }), true);
   assert.equal(byCall(deck, "toolu_bg").status, "stopped");
 });
 
@@ -357,17 +328,47 @@ test("a user card holds what was said, not what was added on the way, and Herdr'
     ["user", "fix the tests", false], ["user", "and the docs", false], ["user", "hello", false], ["user", "[Herdr schedule: daily]\nreport", true]]);
 });
 
-test("readDeck can be started and left: it never rejects, and says on the deck what it is at", async () => {
+test("the conversation's read keeps what only the cards are made from, a long session's too", async () => {
+  L.restart();
+  const sys = (subtype, more) => JSON.stringify({ type: "system", subtype, uuid: `sys-${subtype}`, timestamp: "2026-01-01T10:00:00Z", ...more });
+  const status = JSON.stringify({ type: "attachment", uuid: "st", timestamp: "2026-01-01T10:00:00Z", attachment: { type: "task_status", taskId: "b1", status: "completed" } });
+  const lines = [L.user("go"), L.assistant([L.use("toolu_bg", "Bash", { command: "serve", run_in_background: true })]), L.result("toolu_bg", "on", L.bashMeta("", { backgroundTaskId: "b1" })),
+    L.assistant([L.use("toolu_left", "Bash", { command: "sleep 9" })]), sys("api_error", { error: { message: "overloaded" } }), sys("compact_boundary", { compactMetadata: { trigger: "auto" } }), sys("turn_duration", {}), status];
+  for (const [name, pad] of [["small", []], ["long", [L.apiRequest(1_200_000)]]]) {
+    const path = sessionFile(`kept-${name}`, [...pad, ...lines]);
+    const deck = new C.Deck();
+    await read(deck, path);
+    assert.deepEqual(deck.cards.map((c) => c.kind), ["user", "command", "command", "error", "compact"], name);
+    assert.deepEqual([byCall(deck, "toolu_bg").status, byCall(deck, "toolu_left").status], ["done", "stopped"], name);
+    assert.equal(await read(deck, path), false, "nothing new, nothing changed");
+  }
+});
+
+test("a step read before the agent counted as working runs again once it does", async () => {
+  L.restart();
+  // The first is from before the agent was ever seen working.
+  const path = sessionFile("late", [L.assistant([L.use("toolu_l", "Bash", { command: "sleep 9" })])]);
   const deck = new C.Deck();
-  const reading = C.readDeck(deck, `${fake.home}/nowhere.jsonl`.replaceAll("\\", "/"));
-  assert.equal(deck.loading, true);
-  assert.equal(await reading, false);
-  assert.equal(deck.loading, false);
-  assert.match(deck.error, /\S/);
-  const path = sessionFile("aaaa0000-0000-0000-0000-000000000009", [L.user("go")]);
-  const two = [C.readDeck(deck, path), C.readDeck(deck, path)];
-  await two[0];
-  assert.equal(deck.loading, true); // another read still runs
-  await two[1];
-  assert.deepEqual([deck.loading, deck.error, deck.cards.length], [false, null, 1]);
+  await read(deck, path, { live: false });
+  assert.equal(byCall(deck, "toolu_l").status, "stopped");
+  assert.equal(await read(deck, path), true, "a change, to be drawn");
+  assert.equal(byCall(deck, "toolu_l").status, "running");
+  assert.doesNotMatch(byCall(deck, "toolu_l").label, /Stopped/);
+  // Its result still ends it.
+  appendFileSync(path, `${L.result("toolu_l", "done", L.bashMeta("done"))}\n`);
+  await read(deck, path);
+  assert.equal(byCall(deck, "toolu_l").status, "done");
+});
+
+test("a step of a turn that is over stays stopped when the agent works again", async () => {
+  L.restart();
+  const path = sessionFile("over", [L.assistant([L.use("toolu_o", "Bash", { command: "sleep 9" })])]);
+  const deck = new C.Deck();
+  await read(deck, path);
+  await read(deck, path, { live: false }); // its agent is gone
+  // The new one is asked something else.
+  appendFileSync(path, `${L.user("and now this")}\n`);
+  await read(deck, path, { live: false });
+  await read(deck, path);
+  assert.equal(byCall(deck, "toolu_o").status, "stopped");
 });

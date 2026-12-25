@@ -288,7 +288,7 @@ test("a press means the card it was on: a request changed under it takes nothing
 test("a card is its own dialog's: not an answered one's, whatever the tool", async () => {
   const w = await world();
   const t = w.add("t1", { msg: "approve mcp__db__run: SELECT 1" });
-  await asked(w, "mcp__db__run", { sql: "SELECT 1", db: "main" });
+  const { request } = await asked(w, "mcp__db__run", { sql: "SELECT 1", db: "main" });
   assert.equal((await one(w.b)).how, "hook");
   // Answered in the terminal (its hook still waits); a helper's dialog of the same tool, with no hook.
   t.msg = "approve mcp__db__run: DROP TABLE users";
@@ -296,9 +296,9 @@ test("a card is its own dialog's: not an answered one's, whatever the tool", asy
   // hc names nothing: a request much older than this block belongs to an earlier dialog.
   t.msg = "approve mcp__db__run";
   assert.equal((await one(w.b)).how, "hook");
-  t.since = Date.now() + 10000;
+  t.since = request.at + 10000; // from the request, not the clock: a slow step must not age it
   assert.deepEqual([(await one(w.b)).how, (await one(w.b)).options], ["terminal", []]);
-  t.since = Date.now() + 500; // the status is noted a moment after the request is written
+  t.since = request.at + 500; // the status is noted a moment after the request is written
   assert.equal((await one(w.b)).how, "hook");
   // A question is compared by its words.
   const q = w.add("t2", { chat: "c2", kind: "question", msg: "answer: Which color? (Red · Blue)" });

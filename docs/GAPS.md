@@ -21,12 +21,10 @@ memory upkeep time, closing quiet chats, rechecking a bare wait, and the guard o
   to a terminal's input or to Herdr's palette.
 - **The bot's badge on a workspace in Spaces.** That list is Herdr's own mod.
 - **Groups:** threads, the group's items panel, automations that run in a room, members on other
-  computers. Approvals show in the room as a row with Allow once / Deny, not in a dock.
+  computers.
 - **Generated pictures.** They need an image-making agent (codex, grok or agy).
-- **Composer:** the `@` and `/` menus, image pills, the list of queued messages (Steer, Edit,
-  Delete, reorder), the context meter. A message sent while the bot works shows as a faint bubble
-  (**Stop** is beside **Send** all that while);
-  a dropped or pasted file is named in the message by its path.
+- **Composer:** a room's box has no queue and no `/` commands, and `@` there names members only.
+  A dropped or pasted file is named in the message by its path.
 - **Item comments:** image grid and viewer, file and skill pickers, Retry / Discard on a failed send
   (the text comes back to the box with a note).
 - **Live pull-request state** on link chips and worker rows needs `gh`; coded, never run.

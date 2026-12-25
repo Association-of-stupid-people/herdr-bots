@@ -150,6 +150,18 @@ export function holdPlace(rows, at) {
 }
 
 /**
+ * A conversation come back to (`at.place`, reading.js `turnTo`): a marker one view tall, laid where
+ * the reader was and taking no room, keeps the first frames from pulling them up, and is revealed
+ * should one have.
+ */
+export function holdOffset(rows, at) {
+  const p = at.place;
+  if (!p) return;
+  rows.unshift(div().id("held-offset").h(p.view).flex_none().mt(p.y).mb(-(p.y + p.view)));
+  if (Math.abs(at.handle.offset().y - p.y) > 1) at.handle.scroll_to_item(0);
+}
+
+/**
  * Tells `at` (reading.js) when the button is held over a conversation: its scrollbar, a selection
  * dragged. The scrollbar keeps a press on it to itself, but every press is told to an element it is
  * outside of, as one of no height always is: that one lies along the conversation's top edge.

@@ -145,28 +145,49 @@ function kept(b, age, id) {
   writeFileSync(join(dir, name), "all of it");
   return { name, path: join(dir, name), there: () => existsSync(join(dir, name)) };
 }
-/** The bot's session file says these files were opened (and one was only named to it). */
-function opened(b, session, files, named = []) {
+/**
+ * The bot's session file: it was told of each of `files`, asked to read them, and what came back was
+ * `gave(f)` (Claude Code's toolUseResult; a string: the read failed).
+ */
+function session(b, id, files, gave, named = []) {
   const dir = join(fake.home, ".claude", "projects", "p");
   mkdirSync(dir, { recursive: true });
   const said = (f) => JSON.stringify({ type: "user", message: { content: `All of it is in ${b.home}/inbox/${f.name}` } });
-  const read = (f) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: `${b.home}/inbox/${f.name}` } }] } });
-  writeFileSync(join(dir, `${session}.jsonl`), [...named.map(said), ...files.map(said), ...files.map(read)].join("\n") + "\n");
+  const asked = (f) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: f.name, name: "Read", input: { file_path: f.path } }] } });
+  const came = (f) => JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: f.name, content: "...", is_error: typeof gave(f) === "string" }] }, toolUseResult: gave(f) });
+  writeFileSync(join(dir, `${id}.jsonl`), [...named.map(said), ...files.flatMap((f) => [said(f), asked(f), came(f)])].join("\n") + "\n");
 }
+const whole = (f, content = "all of it") => ({ type: "text", file: { filePath: f.path, content, numLines: 1, startLine: 1, totalLines: 1 } });
 
-test("a kept message is removed once the bot has read it, and any in the end", async () => {
+// The file may be the only copy of the message: it goes once a session holds every word of it.
+test("a kept message is removed once a session of the bot holds all of it, and by nothing else", async () => {
   const { Mail, b } = await pair();
   b.session = "sess-1";
-  const read = kept(b, 2 * HOUR, "aaaaaaaa"), unread = kept(b, 2 * HOUR, "bbbbbbbb"), fresh = kept(b, 60000, "cccccccc"), old = kept(b, 31 * DAY, "dddddddd"), young = kept(b, 20 * DAY, "eeeeeeee");
-  opened(b, "sess-1", [read, fresh], [unread]);
+  const read = kept(b, 2 * HOUR, "aaaaaaaa"), unread = kept(b, 2 * HOUR, "bbbbbbbb"), fresh = kept(b, 60000, "cccccccc");
+  const failed = kept(b, 2 * HOUR, "dddddddd"), part = kept(b, 2 * HOUR, "eeeeeeee"), old = kept(b, 31 * DAY, "ffffffff");
+  session(b, "sess-1", [read, fresh, failed, part], (f) => (f === failed ? "Error: File content (60000 tokens) exceeds maximum allowed tokens" : whole(f, f === part ? "all of" : "all of it")), [unread]);
   // At work, it may be reading still.
   fake.terminals = [{ address: "t-scout", state: "live", status: "working", labels: { bot: "scout", chat: "home" } }];
   await Mail.tidy(b);
-  assert.deepEqual([read, unread, fresh, young].map((f) => f.there()), [true, true, true, true]);
-  assert.equal(old.there(), false, "too old to keep");
+  assert.deepEqual([read, unread, fresh, failed, part, old].map((f) => f.there()), [true, true, true, true, true, true]);
   fake.terminals = [{ ...fake.terminals[0], status: "idle" }];
   await Mail.tidy(b, Date.now() + 11 * 60000);
-  assert.deepEqual([read, unread, fresh, young].map((f) => f.there()), [false, true, true, true]);
+  assert.deepEqual([read, unread, fresh, failed, part, old].map((f) => f.there()), [false, true, true, true, true, true]);
+  await Mail.tidy(b, Date.now() + 90 * DAY);
+  assert.deepEqual([unread, failed, part, old].map((f) => f.there()), [true, true, true, true], "no age removes the only copy");
+});
+
+test("a message held past a month is still in its file after it is delivered", async () => {
+  const { Mail, b } = await pair();
+  b.paused = true;
+  await Mail.mail(b, `[Herdr from Clerk · handoff] Big\n${long(40000)}`);
+  const dir = join(b.home, "inbox"), [name] = readdirSync(dir);
+  b.paused = false;
+  fake.terminals = [{ address: "t-scout", state: "live", status: "idle", labels: { bot: "scout", chat: "home" } }];
+  fake.commands.hc = () => ({ code: 0, stdout: "", stderr: "" });
+  await Mail.flush(b);
+  await Mail.tidy(b, Date.now() + 40 * DAY);
+  assert.ok(existsSync(join(dir, name)));
 });
 
 test("a kept message still waiting to be delivered is not removed", async () => {

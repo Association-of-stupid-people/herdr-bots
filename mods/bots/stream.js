@@ -41,6 +41,7 @@
 import { home, readTextFile, writeTextFile } from "herdr";
 import { exec, find, IS_WINDOWS } from "./win.js";
 import { quiet } from "./bot.js";
+import { withPermits } from "./permits.js";
 
 const SINCE = [2, 1, 152]; // the first Claude Code with MessageDisplay; an older one warns about it at every start
 const GONE_AFTER = 5000; // idle this long and still not in the conversation: a message cut short was never saved
@@ -260,7 +261,9 @@ export async function launchArgs(b, chat, argv) {
     const { dir, settings: file } = filesOf(b, chat);
     const end = argv.indexOf("--") < 0 ? argv.length : argv.indexOf("--");
     const flags = argv.slice(0, end), rest = argv.slice(end);
-    let settings = settingsFor(sh, dir);
+    // Claude's permission questions come to the chat too (permits.js); a chat starts without them.
+    const own = settingsFor(sh, dir);
+    let settings = await withPermits(own, sh, b, chat).catch(() => own);
     const at = flags.findIndex((a) => a === "--settings" || a.startsWith("--settings="));
     if (at >= 0) {
       const joined = flags[at].includes("=");

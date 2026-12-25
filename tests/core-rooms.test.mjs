@@ -144,16 +144,20 @@ async function pair() {
   return { sent, log, settle, post, byClerk, stop, atWork };
 }
 
-/** The reads of a conversation wait until let go, at the latest when the test ends (`count`: only the first so many). */
+/**
+ * The reads of a conversation wait until let go, at the latest when the test ends (`count`: only the
+ * first so many). `.held()`: how many wait or have waited; a test that holds none tests nothing.
+ */
 function holdReads(t, count = Infinity) {
-  let letGo;
+  let letGo, held = 0;
   const gate = new Promise((done) => (letGo = done)), real = fake.commands;
   t.after(() => letGo()); // never left hanging: what waits on it would count as busy in the tests after
   fake.commands = new Proxy(real, { get: (all, name) => (!/(^|[\\/])sh(\.exe)?$/.test(String(name)) ? all[name] : (args, options) => {
     const run = () => { const held = fake.commands; fake.commands = real; const p = exec(name, args, options); fake.commands = held; return p; };
-    return String(args[1]).includes("api-request") && count-- > 0 ? gate.then(run) : run();
+    // (Finding the session's file, or reading a big one: a small one is read without a program.)
+    return /api-request|ls "\$HOME"\/\.claude\/projects/.test(String(args[1])) && count-- > 0 ? (held++, gate.then(run)) : run();
   }) });
-  return letGo;
+  return Object.assign(letGo, { held: () => held });
 }
 const soon = (promise, what, ms = 8000) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(`${what}: still waiting after ${ms} ms`)), ms).unref())]);
 const until = async (check, ms = 5000) => { for (const end = Date.now() + ms; !check() && Date.now() < end;) await new Promise((r) => setTimeout(r, 10)); };
@@ -163,10 +167,11 @@ test("Stop interrupts every bot at once: none waits for another's interrupt, or 
   await r.post("@Scout @Clerk look at it");
   await r.log("scout", "on it"); await r.log("clerk", "on it");
   const interrupted = r.atWork(t, ["t1"]);
-  holdReads(t); // one bot's interrupt does not end, and no conversation can be read
+  const reads = holdReads(t); // one bot's interrupt does not end, and no conversation can be read
   r.stop();
-  await until(() => interrupted.length === 2);
+  await until(() => interrupted.length === 2 && reads.held() > 0);
   assert.deepEqual(interrupted.sort(), ["t1", "t2"]);
+  assert.ok(reads.held() > 0, "a read was held");
 });
 
 test("Stop is done while the conversations are still being read", async (t) => {
@@ -174,9 +179,11 @@ test("Stop is done while the conversations are still being read", async (t) => {
   await r.post("@Scout @Clerk look at it");
   await r.log("scout", "on it"); await r.log("clerk", "on it");
   const interrupted = r.atWork(t);
-  holdReads(t);
+  const reads = holdReads(t);
   await soon(r.stop(), "Stop");
   assert.deepEqual(interrupted.sort(), ["t1", "t2"]);
+  await until(() => reads.held() > 0);
+  assert.ok(reads.held() > 0, "a read was held");
 });
 
 // Both asked; Scout's answer hands the same post to Clerk, who is still on its first turn for it.
@@ -260,6 +267,8 @@ test("the room read while Stop is still noting what a bot was on: nothing is sho
   await r.log(["asked", 0], ["said", "Let me check the files."], ["tool"]);
   const letGo = holdReads(t, 1); // Stop's own read hangs; the room's go through
   await r.stop("working", false);
+  await until(() => letGo.held() > 0);
+  assert.equal(letGo.held(), 1, "Stop's note is waiting for its read");
   await r.settle();
   assert.deepEqual(await r.answers(), []);
   letGo();

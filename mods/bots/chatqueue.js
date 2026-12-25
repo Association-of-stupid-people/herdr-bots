@@ -37,6 +37,12 @@ export function queueState(cx) {
   return state;
 }
 
+// Why a press did nothing, when nothing came with it (queue.js). "unsure": its row says it.
+const WHY = {
+  held: "It is being changed.", sending: "Another message is on its way: try this one again in a moment.", gone: "That chat is gone.",
+  blocked: "It is asking something: answer that first.", failed: "It wasn't sent: see the message.", empty: "That message is on its way, or gone.",
+};
+
 // One thing done to the queue: what fails is said in the strip. The view then reads the queue again.
 function act(state, on, cx, work, then) {
   state.error = "";
@@ -44,8 +50,8 @@ function act(state, on, cx, work, then) {
     let ok = false;
     try {
       const done = await work();
-      ok = done !== false && done?.why !== "failed";
-      if (!ok) state.error = String(done?.error?.message ?? (done?.why === "held" ? "It is being changed." : "That message is on its way, or gone."));
+      ok = done !== false && !done?.why;
+      if (!ok && done?.why !== "unsure") state.error = String(done?.error?.message ?? WHY[done?.why] ?? WHY.empty);
     } catch (e) { state.error = String(e?.message ?? e); }
     await then?.(ok, cx);
     await on.changed?.(cx);
@@ -153,7 +159,7 @@ export function queueStrip(t, queue, state, on, { high = 200 } = {}) {
   const tone = K.tones(t), small_ = high < HEAD + ROW, shown = !small_ || state.open;
   const head = h_flex().w_full().flex_none().items_center().gap(K.SPACE.sm).px(K.SPACE.sm)
     .child(div().flex_1().min_w(0).text_size(K.TEXT.xs).text_color(tone.sub)
-      .child(`${items.length} queued${queue?.paused ? " · paused" : " · sent one at a time when it is free"}`))
+      .child(`${items.length} queued${queue?.paused ? " · paused" : items.some((i) => i.state === "waiting" || i.state === "sending") ? " · sent one at a time when it is free" : " · waits for you"}`))
     .when(Boolean(queue?.paused) && items.length > 0, (x) => x.child(K.button("queue-resume", "Go on", t, (cx) => act(state, on, cx, () => on.resume()), { size: "sm" })))
     .when(small_ && items.length > 0, (x) => x.child(K.button("queue-show", state.open ? "Hide" : "Show", t, (cx) => { state.open = !state.open; cx.notify(); }, { size: "sm", kind: "ghost" })));
   return v_flex().id("queue-strip").w_full().min_w(0).flex_none().gap(K.SPACE.hair).py(K.SPACE.xs).rounded(K.RADIUS.lg).border_1().border_color(t.border).bg(t.surface)

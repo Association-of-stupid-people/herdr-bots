@@ -138,7 +138,7 @@ function layout(tool, input) {
 /**
  * What a card says of a tool's input: { blocks, description, descriptionCut, cut, size, full }.
  * `blocks`: [{ kind, text }] in the order to draw them: "code" (the tool's own words, and nothing of
- * Herdr's), "cut" (what is left out between two of them), "warning", "label" (the heading of the other
+ * Herdr's; `plan` on a plan's own, which the card styles by its lines), "cut" (what is left out between two of them), "warning", "label" (the heading of the other
  * fields). `description`: the bot's own words, their beginning. `full`: the blocks with nothing left out.
  */
 export function cardOf(tool, input) {
@@ -148,13 +148,14 @@ export function cardOf(tool, input) {
     const out = [];
     const note = (kind, text) => out.push({ kind, text });
     // Each part is cut apart from the others, so that none pushes another's end out.
-    const code = (text, most, rows) => {
+    const code = (text, most, rows, plan) => {
       if (!text) return;
       const { head, tail, left } = short ? ends(text, most, rows) : { head: text };
-      note("code", head);
-      if (left) { note("cut", left); note("code", tail); }
+      const put = (words) => out.push({ kind: "code", text: words, ...(plan ? { plan } : {}) });
+      put(head);
+      if (left) { note("cut", left); put(tail); }
     };
-    code(what, SHOWN, ROWS);
+    code(what, SHOWN, ROWS, tool === "ExitPlanMode");
     for (const w of flags.slice(0, short ? 12 : undefined)) note("warning", short ? w.slice(0, 200) : w);
     if (short && flags.length > 12) note("cut", `${flags.length - 12} more warnings not shown`);
     if (what && rest) note("label", "Also in this request");
@@ -256,9 +257,9 @@ export function terminalAsk(b, t, state, request = null) {
     return make("trust", "trust", ask, { title: "Trust this folder?", question: `Let ${base.who} work in its folder?`, detail: visible(folder), folder,
       options: [option(`${ask}#yes`, yes, "once", "allow"), option(`${ask}#no`, "No, exit", "no", "deny")] });
   }
-  const terminal = (title, question) => make("terminal", "terminal", words([title, question]), { title, question: clipped(visible(question), 1000, 12).text });
+  const terminal = (title, question, more) => make("terminal", "terminal", words([title, question]), { title, question: clipped(visible(question), 1000, 12).text, ...more });
   if (S.asksBypass(screen)) return terminal("Bypass Permissions warning", "Claude Code asks you to accept Bypass Permissions mode.");
-  if (state.kind === "question") return terminal("A question", state.msg ?? "");
+  if (state.kind === "question") return terminal("A question", state.msg ?? "", { isQuestion: true });
   if (state.kind === "permission") return terminal("Wants your approval", state.msg ?? "");
   return null;
 }
@@ -312,7 +313,9 @@ export async function readAsks(b, items = [], before = []) {
   const asked = await Promise.all(asking.map(async (t) => {
     if (!claude) return terminalAsk(b, t, { kind: "permission", msg: "" });
     const now = await look(b, t, requests);
-    return now === undefined ? before.find((a) => a.terminal === t.address) ?? null : now;
+    const ask = now === undefined ? before.find((a) => a.terminal === t.address) ?? null : now;
+    // Blocked on something hc has no words for: still said, with its terminal.
+    return ask ?? (S.statusAt(t) === "blocked" ? terminalAsk(b, t, { kind: "permission", msg: "" }) : null);
   }));
   return asked.filter(Boolean).concat(itemAsks(b, items));
 }

@@ -22,6 +22,8 @@ const SECTIONS = [["needs_you", "Needs you"], ["working", "In progress"], ["wait
 export const FOLDED = { planned: true, snoozed: true, stale: true, closed: true };
 const WORKER_NAME = { requested: "Starting", starting: "Starting", running: "Working", asked: "Asked a question", finished: "Finished", failed: "Failed", stopped: "Stopped", ended: "Ended", stop: "Stopping" };
 const closed = (i) => i.status === "done" || i.status === "canceled";
+// What a blocked terminal waits for (main.js `asksWhat`), in the words of its line.
+const waitsFor = (v, a) => (v.asks[a] === "trust" ? "asks to trust its folder" : v.asksWhat?.[a]?.question ? "has a question" : v.asksWhat?.[a]?.plan ? "has a plan" : "asks for permission");
 // Where an item belongs on Home: by its status, unless it is snoozed or stale.
 export const sectionOf = (i) => (closed(i) ? "closed" : i.snoozed ? "snoozed" : i.stale ? "stale" : i.status);
 const PAGE = { open: 5, needs: 20, closed: 50 };
@@ -149,7 +151,7 @@ function homeTab(v, b, t) {
         .on_click((_e, cx) => { v.narrowPanel = false; v.toEnd(); cx.notify(); })
         .child(glyph("needs_you", t))
         .child(div().flex_1().min_w(0).truncate().text_size(13)
-          .child(`${x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? "An automation run" : b.name} ${v.asks[x.address] === "trust" ? "asks to trust its folder" : "asks for permission"} (see the chat)`)));
+          .child(`${x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? "An automation run" : b.name} ${waitsFor(v, x.address)} (see the chat)`)));
       tall += 33;
     }
     // Needs you twenty at a time, Closed fifty, the others five.

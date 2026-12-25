@@ -29,7 +29,8 @@ export const reading = (handle, key = null) => ({ key, handle, following: true, 
   cards: 0, busy: 0, extra: null, // what the last draw held
   first: null, last: null, shown: [], cut: false, // what it drew: the ids of its ends, the items, and whether more come after them
   live: null, kept: {}, // the turn drawn as running: { id, step }; turns kept that way for a reader up in them
-  anchor: null }); // "Show earlier" and "Show newer": what to put back in place
+  anchor: null, // "Show earlier" and "Show newer": what to put back in place
+  left: null, place: null }); // where an up reader was when the conversation was left; that being put back
 
 /**
  * Takes in where the scroll area is now. Only the reader releases themselves: with the wheel (`wheel`),
@@ -38,7 +39,7 @@ export const reading = (handle, key = null) => ({ key, handle, following: true, 
  * out) does not: `catchUp` takes them back. True when following changed.
  */
 export function look(at) {
-  if (!laidOut(at)) return false;
+  if (!laidOut(at) || at.place) return false; // (what is measured while a place is put back says nothing)
   const was = at.following, y = at.handle.offset().y;
   // The foot of what is drawn is not the end while more come after it. And turned up, a scroll that was on
   // its way can still land at the end: that is not the reader coming back.
@@ -49,6 +50,7 @@ export function look(at) {
 }
 /** A turn of the wheel over the conversation: up, it ends following at once. True when it did. */
 export function wheel(at, e) {
+  at.place = null; // the reader's own hand: nothing is put back over it
   if (e?.delta?.y < 0) at.off = false;
   if (!(e?.delta?.y > 0) || !laidOut(at) || at.handle.content_size().height <= at.handle.viewport_size().height + SLACK) return false;
   const was = at.following;
@@ -56,7 +58,7 @@ export function wheel(at, e) {
   return was;
 }
 /** The button went down over the conversation. */
-export function press(at) { at.held = true; at.off = false; at.jump = false; if (laidOut(at)) at.y = at.handle.offset().y; }
+export function press(at) { at.place = null; at.held = true; at.off = false; at.jump = false; if (laidOut(at)) at.y = at.handle.offset().y; }
 /** And up again, wherever: what it moved meanwhile is the reader's. True when following changed. */
 export function release(at) {
   if (!at.held) return false;
@@ -66,8 +68,9 @@ export function release(at) {
 }
 /**
  * A reader who follows and was left short of the end by the layout is taken to it again (`at.end`: the
- * last row drawn). The next frame does it; true when the view must be drawn for one, as nothing else
- * would bring it. Given up when three times changed nothing.
+ * last row drawn). The next frame does it, and true says to draw one now: a request left waiting would
+ * be applied by the repaint of the reader's own wheel notch, over it. Given up when three times
+ * changed nothing.
  */
 export function catchUp(at) {
   if (!at.following || at.held || at.cut || at.checking || at.end == null || atEnd(at.handle)) { at.stuck = null; return false; }
@@ -76,7 +79,7 @@ export function catchUp(at) {
   at.stuck = now;
   if (at.tries > 2) return false;
   h.scroll_to_item(at.end);
-  return at.tries === 2;
+  return true;
 }
 
 const bare = (text) => String(text ?? "").replace(/\s+/g, "");
@@ -127,7 +130,27 @@ export function arrived(at) {
   if (!at.following) at.below = true;
   return at.following;
 }
-export function follow(at) { at.following = true; at.below = false; at.off = false; }
+export function follow(at) { at.following = true; at.below = false; at.off = false; at.place = null; }
+
+/**
+ * The conversation drawn changes from `was` to `at` (null: none is drawn). The one left keeps where
+ * its reader is. One come back to, whose reader was up in it, has that put back (`place`; ui.js
+ * holdOffset): its first frames are not laid out whole, and would pull them up to the end.
+ */
+export function turnTo(was, at) {
+  if (was === at) return;
+  if (was && !was.following && !was.place && laidOut(was)) was.left = { y: was.handle.offset().y, height: was.handle.content_size().height, view: was.handle.viewport_size().height };
+  if (at) at.place = !at.following && at.left ? { ...at.left, tries: 0 } : null;
+}
+/** What is put back is there again, or won't come: true when the marker that held it can go. */
+export function placed(at) {
+  const p = at.place;
+  if (!p || p.tries++ === 0) return false; // (drawn once at least)
+  if (at.handle.content_size().height < p.height - SLACK && p.tries < 20) return false;
+  at.place = null;
+  at.y = at.handle.offset().y;
+  return true;
+}
 
 // `line(x)`: takes a line of its own; `joined(x)`: drawn as one with what is before it (a turn's
 // parts). No more than six items are taken for a line.

@@ -59,4 +59,5 @@ export async function live(t, m, ms, each, step = 500) {
     each?.();
   }
 }
+// (The step cards are made from these reads: they have none of their own.)
 export const sessionReads = () => fake.log.exec.filter((x) => String(x.args[1]).includes("api-request")).length;

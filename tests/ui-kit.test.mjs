@@ -327,7 +327,7 @@ test("F5: a long menu stops at a height, scrolls, and follows the highlight", ()
 
 test("F6: a menu opens upward when told to, or when pressed near the window's foot", () => {
   const cx = createContext(), menu = K.menuState(cx);
-  const anchor = (opts) => calls(byId(K.dropdown("d", OPTS, "", t, () => {}, { menu, ...opts }), "d-popover"), "anchor")[0][0];
+  const anchor = (opts) => { menu.open = true; const at = calls(byId(K.dropdown("d", OPTS, "", t, () => {}, { menu, ...opts }), "d-popover"), "anchor")[0][0]; menu.open = false; return at; };
   const press = (y) => fire(byId(K.dropdown("d", OPTS, "", t, () => {}, { menu }), "d"), "on_mouse_down:left", { bounds: { x: 0, y, width: 80, height: 28 } }, cx);
   assert.equal(anchor(), "top_left");
   assert.equal(anchor({ anchor: "bottom_left" }), "bottom_left");
@@ -372,6 +372,50 @@ test("F8: rest, pointer and press all look different", () => {
     const el = byId(K.button(`k-${kind}`, "Save", th, () => {}, { kind }), `k-${kind}`);
     const looks = [calls(el, "bg")[0][0], bg(el.$styles.hover), bg(el.$styles.active)].map((c) => K.over(c, th.background));
     assert.equal(new Set(looks).size, 3, `${name} ${kind}: ${looks}`);
+  }
+});
+
+test("a filled button's hover and press change its ground, not its opacity", () => {
+  // (A style of opacity has the whole view built again on every frame of a spinner.)
+  for (const [name, th] of THEMES) for (const kind of ["primary", "destroy", "attention"]) {
+    const el = byId(K.button(`k-${kind}`, "Send", th, () => {}, { kind }), `k-${kind}`);
+    // At rest the halo's room is bare.
+    const looks = [th.background, bg(el.$styles.hover), bg(el.$styles.active)].map((c) => K.over(c, th.background));
+    for (const style of [el.$styles.hover, el.$styles.active]) assert.equal(calls(style, "opacity").length, 0, `${name} ${kind}`);
+    assert.equal(new Set(looks).size, 3, `${name} ${kind}: ${looks}`);
+  }
+});
+
+test("a shut menu mounts no popover, and a press on its control opens it", () => {
+  // (A popover that is only mounted has the whole view built again on every frame of a spinner.)
+  const cx = createContext(), menu = K.menuState(cx);
+  let opened = 0;
+  const draw = () => K.popMenu("pm", "Claude", t, { items: [{ key: "a", label: "A" }], menu, onPick: () => {}, onOpen: () => opened++ });
+  const shut = draw();
+  assert.equal(byId(shut, "pm-popover"), undefined);
+  assert.equal(shut, byId(shut, "pm"), "the control alone");
+  fire(shut, "on_click", {}, cx);
+  assert.deepEqual([menu.open, opened], [true, 1]);
+  assert.ok(byId(draw(), "pm-popover") && byId(draw(), "pm-menu"));
+  assert.ok(!byId(draw(), "pm").$on.on_click, "open, the popover takes the press");
+});
+
+test("a menu shut from the keyboard hands it back to its control", () => {
+  const cx = createContext(), menu = K.menuState(cx);
+  const draw = () => K.popMenu("pm", "Claude", t, { items: [{ key: "a", label: "A" }], menu, onPick: () => {} });
+  // (The popover that would give it back is gone with the list.)
+  const tracked = () => calls(byId(draw(), "pm"), "track_focus")[0][0];
+  assert.equal(tracked(), menu.trigger, "shut");
+  menu.open = true;
+  assert.equal(tracked(), menu.trigger, "open: the same handle, so it is one element to the host");
+  for (const shut of [() => fire(byId(draw(), "pm-menu"), "on_key_down", { key: "escape" }, cx), () => fire(byId(draw(), "pm-popover"), "on_open_change", false, cx), () => fire(byId(draw(), "pm-menu-0"), "on_click", {}, cx)]) {
+    menu.open = true; menu.trigger.focused = false; menu.focus.focused = true;
+    shut();
+    assert.deepEqual([menu.open, menu.trigger.focused], [false, true]);
+    // The keyboard had gone elsewhere (a press into a field): it stays there.
+    menu.open = true; menu.trigger.focused = false; menu.focus.focused = false;
+    shut();
+    assert.deepEqual([menu.open, menu.trigger.focused], [false, false]);
   }
 });
 
@@ -778,7 +822,7 @@ test("what destroys comes last in a menu, behind a rule of its own", () => {
   assert.deepEqual(items(K.menuList("m", MENU, t, { menu })).map((x) => calls(x, "accessibility_label")[0][0]), ["Rename", "New chat", "Delete"]);
   // The highlight a popMenu opens with follows the items as shown.
   const pop = K.popMenu("pm", "More", t, { items: [MENU[1], { key: "c", label: "New chat", checked: true }], menu, onPick: () => {} });
-  fire(byId(pop, "pm-popover"), "on_open_change", true, cx);
+  fire(byId(pop, "pm"), "on_click", {}, cx);
   assert.equal(menu.at, 0);
 });
 

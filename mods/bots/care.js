@@ -9,7 +9,7 @@
 
 import { exec, isAbsolute } from "./win.js";
 import { home, readTextFile, shared } from "herdr";
-import { put, update, stateDir, readJsonDir, listDirs, listItems, resolve, patchItem, chatsOf, closeChat, statusOf, term, driverOf, sessionFile, transcript, unanswered, isoNow, STATUS_NAMES } from "./store.js";
+import { put, update, stateDir, readJsonDir, listDirs, listItems, resolve, patchItem, chatsOf, closeChat, statusOf, term, driverOf, sessionFile, transcript, unanswered, isoNow, locked, STATUS_NAMES } from "./store.js";
 import { listWorkers, workerLive, prOf } from "./work.js";
 import { listAutomations } from "./runs.js";
 import { mail } from "./mail.js";
@@ -135,14 +135,26 @@ export async function checkBacks(b, items = [], workers = []) {
     if (workers.some((w) => w.item === i.n && workerLive(w))) continue;
     autos ??= await listAutomations(b);
     if (waitsFor(autos, i).length) continue;
-    e.told = true; due.push(i);
+    due.push(i);
   }
-  await keep(b, path, was, now);
-  for (const i of due) {
-    const text = `Waited 3 days${i.waiting_on ? ` on "${i.waiting_on}"` : ""} with nothing set to wake you.`;
-    await patchItem(b, i, (d) => { d.activity = [...(Array.isArray(d.activity) ? d.activity : []), { at: isoNow(), by: "herdr", text }]; });
-    await mail(b, `[Herdr from Herdr · status] Item ${i.n} "${i.title}": ${text} Check whether it has happened. Then take it up, set a wait or start a worker, or set it to Needs you.`, i.chat);
+  if (JSON.stringify(was ?? {}) !== JSON.stringify(now)) {
+    if (was == null) await exec("mkdir", ["-p", stateDir(b)]);
+    // As the file is now: what another copy has told since `was` was read stays told.
+    await update(path, (cur) => Object.fromEntries(Object.entries(now).map(([n, e]) => [n, cur[n]?.told && cur[n].note === e.note ? { ...e, told: true } : e])), {});
   }
+  if (!due.length) return;
+  // Two copies can both lead for a moment: one at a time. Told is written only once the mail is away
+  // (sent, or held on disk), so a copy that dies before that leaves it to the next one, which takes
+  // its lock when it is known to be gone.
+  await locked(`checkback-${b.slug}`, async () => {
+    for (const i of due) {
+      if ((await json(path, {}))?.[i.n]?.told) continue;
+      const text = `Waited 3 days${i.waiting_on ? ` on "${i.waiting_on}"` : ""} with nothing set to wake you.`;
+      await mail(b, `[Herdr from Herdr · status] Item ${i.n} "${i.title}": ${text} Check whether it has happened. Then take it up, set a wait or start a worker, or set it to Needs you.`, i.chat);
+      await update(path, (cur) => (cur[i.n] ? { ...cur, [i.n]: { ...cur[i.n], told: true } } : undefined), {});
+      await patchItem(b, i, (d) => { d.activity = [...(Array.isArray(d.activity) ? d.activity : []), { at: isoNow(), by: "herdr", text }]; });
+    }
+  });
 }
 
 // ---- side chats that are finished, or quiet ----
