@@ -83,7 +83,7 @@ test("Templates: a row picks, and using one or a blank bot is asked of the lasti
   const two = [TEMPLATE, { ...TEMPLATE, id: "bug", name: "Bug investigation" }];
   const { view, draw, cx } = await dialog({ role: "templates" }, { templates: two });
   press(draw(), "tpl-bug", cx);
-  assert.equal(view.at, "bug");
+  assert.equal(view.tplAt, "bug");
   press(draw(), "tpl-use", cx);
   press(draw(), "tpl-blank", cx);
   assert.deepEqual([ran(), fake.log.openOverlay], [["bots.newfrom-bug", "bots.new"], []]);

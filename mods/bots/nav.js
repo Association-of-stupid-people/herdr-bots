@@ -98,13 +98,13 @@ export const confirmDialog = (spec) => dialog({ mod: "bots", props: { role: "con
 // was cancelled or closed leaves nothing that a later Confirm could set off.
 /** Asks before something destructive. `asker`: the view that will act (`answered`). */
 export function sureDialog(asker, { title, detail }, what, id) {
-  asker.asking = Math.random().toString(36).slice(2, 10);
-  confirmDialog({ title, detail, command: { name: `bots.yes-${asker.asking}-${what}-${id}`, args: {} } });
+  asker.confirmWord = Math.random().toString(36).slice(2, 10);
+  confirmDialog({ title, detail, command: { name: `bots.yes-${asker.confirmWord}-${what}-${id}`, args: {} } });
 }
 /** `c` as the yes to what this copy asked: { what, id }; else null. */
 export function answered(asker, c) {
   const [, once, what, id] = /^yes-([a-z0-9]+)-([a-z]+)-(.+)$/.exec(c) ?? [];
-  if (!once || once !== asker.asking) return null;
-  asker.asking = null;
+  if (!once || once !== asker.confirmWord) return null;
+  asker.confirmWord = null;
   return { what, id };
 }
