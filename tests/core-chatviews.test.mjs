@@ -332,6 +332,38 @@ test("the queue strip changes, moves, sends and removes what waits", async () =>
   assert.deepEqual(done, [["resend", "a"], ["move", "b", 2], ["sendNow", "b"], ["remove", "c"], ["resume"], ["edit", "b", "second, changed"]]);
 });
 
+test("Send now says why when it did nothing", async () => {
+  const queue = { paused: false, items: [{ id: "a", state: "waiting", text: "first" }] };
+  const after = async (result) => {
+    const cx = createContext(), state = Queue.queueState(cx);
+    const on = { sendNow: async () => result, changed: async () => {} };
+    press(Queue.queueStrip(T, queue, state, on), "queued-a-now", cx);
+    await settle(cx);
+    return said(Queue.queueStrip(T, queue, state, on)).replace(said(Queue.queueStrip(T, queue, Queue.queueState(cx), on)), "").trim();
+  };
+  // What store.js `send` and queue.js `take` can answer, as they answer it.
+  assert.match(await after({ why: "held" }), /being changed/);
+  assert.match(await after({ why: "sending" }), /[Aa]nother message is on its way/);
+  assert.match(await after({ why: "empty" }), /on its way, or gone/);
+  assert.match(await after({ why: "gone" }), /chat is gone/);
+  assert.match(await after({ why: "blocked" }), /asking something/);
+  assert.match(await after({ why: "busy", error: new Error("Scout is being started by another window. Send this again in a moment.") }), /another window/);
+  assert.match(await after({ why: "failed", error: new Error("No room.") }), /No room\./);
+  assert.match(await after({ why: "failed" }), /wasn't sent/);
+  // Its row says so already; and a message that went needs no words.
+  assert.equal(await after({ why: "unsure" }), "");
+  assert.equal(await after({ sent: queue.items[0] }), "");
+});
+
+test("the strip does not say a message will go when only the person can send it", () => {
+  const cx = createContext(), state = Queue.queueState(cx);
+  const head = (...states) => said(Queue.queueStrip(T, { items: states.map((s, n) => ({ id: `q${n}`, state: s, text: `m${n}` })) }, state, {}));
+  assert.match(head("unsure"), /1 queued · waits for you/);
+  assert.match(head("failed"), /waits for you/);
+  assert.match(head("unsure", "waiting"), /sent one at a time when it is free/);
+  assert.match(head("sending"), /sent one at a time when it is free/);
+});
+
 // ---- the composer ----
 
 async function composer({ files = [] } = {}) {

@@ -1,7 +1,7 @@
 // A new bot's first start goes on by itself: after setup is mended, after a sign-in, and on "Try again".
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, utimes, writeFile } from "node:fs/promises";
+import { readFile, utimes, writeFile, rm } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, idle } from "./support/harness.mjs";
@@ -163,6 +163,7 @@ test("a lock folder that can't be written is said once", async () => {
   const { v, cx, b } = await shown("sidebar", { first: false });
   fake.commands.hc = (args) => ok(args[0] === "read" ? `${"─".repeat(40)}\n Trust this folder?\n\n ${b.home}\n\n Files here can run code without asking. Learn more\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel` : "{}");
   mkdirSync(join(fake.home, ".herdr"), { recursive: true });
+  await rm(state(), { recursive: true, force: true }); // the keeper has made it by now
   await writeFile(state(), "a file where the folder should be");
   fake.terminals = [{ ...at("t1"), cwd: b.home }];
   for (let i = 0; i < 3; i++) { v.trustNext = {}; v.autoTrust(cx); await idle(); }
@@ -206,6 +207,7 @@ test("a slash command is not handed back; a path that starts a message still is"
   const long = Date.now() - 3600000;
   v.pending = ["/compact", "/model opus", "/etc/hosts is wrong"].map((text) => ({ text, at: long, sent: long, seen: new Set() }));
   v.settleSent(v.bot, "idle", cx);
+  await idle();
   assert.equal(v.msg.value(), "/etc/hosts is wrong");
 });
 

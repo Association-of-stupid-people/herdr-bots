@@ -13,9 +13,9 @@ import { readTextFile, writeTextFile } from "herdr";
 import { put, stateDir } from "./store.js";
 import { uuid, MEMORY_CAP } from "./bot.js";
 
-const BULLET = /^(\s*[-*]\s+)(.*)$/;
+const BULLET = /^(\s*[-*]\s+)(.*)$/s; // "s": a fact may hold U+2028, which a plain "." stops at
 const DATE = /^(\d{4}-\d{2}-\d{2})\s+/;
-const FROM = /\s+·\s+from:\s+(.*)$/;
+const FROM = /\s+·\s+from:\s+(.*)$/s;
 /** How long a change stays in the history, and how many rows it keeps (Orca's limits). */
 const KEEP_DAYS = 90, KEEP_ROWS = 1000;
 

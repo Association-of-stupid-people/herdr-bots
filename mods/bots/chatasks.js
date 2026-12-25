@@ -89,14 +89,15 @@ function holds(state) {
 
 /**
  * Words typed for requests that wait no more: [{ ask, text }], each once, for the view to put in that
- * chat's message box. `asks`: all that wait now for the bot `bot` (its slug), in every chat of it;
- * other bots' requests are not judged by this list.
+ * chat's message box. `asks`: what waits now, as far as was looked, for the bot `bot` (its slug);
+ * `ended(ask)`: whether a request that isn't among them was looked for at all. What was given for one
+ * that was not (another chat's) stays with it.
  */
-export function askLeft(state, asks, bot) {
+export function askLeft(state, asks, bot, ended = () => true) {
   const waiting = new Set((asks ?? []).map(keyOf)), out = [];
   for (const [key, draft] of state.drafts) {
     // Those still on the card stay there until the person moves on.
-    if (waiting.has(key) || state.busy.has(key) || (bot !== undefined && draft.ask?.bot !== bot) || (key === state.shown && holds(state))) continue;
+    if (waiting.has(key) || state.busy.has(key) || (bot !== undefined && draft.ask?.bot !== bot) || (draft.ask && !ended(draft.ask)) || (key === state.shown && holds(state))) continue;
     const text = [...draft.words, draft.reply].map((w) => w.trim()).filter(Boolean).join("\n");
     if (text && draft.ask) out.push({ ask: draft.ask, text });
     for (const map of [state.drafts, state.picked, state.full, state.said]) map.delete(key);
@@ -141,6 +142,9 @@ export const isWhole = (state) => Boolean(state.shown) && state.open.has(state.s
 const LINE = 19, TICK = 150, QUIET = 40;
 const windowHigh = () => window.viewport_size().height / (settings().zoom || 1);
 
+// Heights are told in window pixels; the scrolled area counts in its own.
+const scripted = (px) => px / (settings().zoom || 1);
+
 function atEnd(state) {
   const view = state.scroll.viewport_size().height, content = state.scroll.content_size().height;
   // Not laid out yet, or "higher than the window": nothing is sure to be seen. An area that holds all of
@@ -151,24 +155,26 @@ function atEnd(state) {
 }
 
 // Looks where the area is until the end has been seen. It rests after a few quiet seconds; whatever
-// touches the card (a wheel, the pointer, a resize, a button) sets it looking again.
+// touches the card (a wheel, the pointer, a resize, a button) sets it looking again. Seen or not, a
+// look also says whether the text fits: a narrower or zoomed window needs the ways to its end back.
 function watch(state, cx) {
   state.quiet = 0;
   // (A reload can leave a timer that never runs: one not heard from is replaced.)
-  if ((state.watching && Date.now() - state.looked < 1000) || !state.view || state.ended.has(state.view)) return;
+  if ((state.watching && Date.now() - state.looked < 1000) || !state.view) return;
   const mine = (state.watching = state.turn + Math.random());
   state.looked = Date.now();
   const look = (cx) => {
     if (state.watching !== mine) return;
     state.looked = Date.now();
     state.fresh = false; // laid out since the text changed: where the area stands is about this text
-    if (state.view && !state.ended.has(state.view)) {
+    if (state.view) {
       const view = state.scroll.viewport_size().height;
       const over = state.virtual || (state.laid === state.view && state.scroll.content_size().height > view + 1);
       if (over !== state.over) { state.over = over; cx.notify(); }
       // Scrolled past what is drawn: draw what is there now.
       if (state.virtual && state.made && windowOf(state).key !== state.drawn) cx.notify();
-      if (atEnd(state)) { state.ended.add(state.view); cx.notify(); }
+      if (state.ended.has(state.view)) { /* that it was seen stays */ }
+      else if (atEnd(state)) { state.ended.add(state.view); cx.notify(); }
       else {
         const where = `${state.scroll.offset().y}/${view}/${state.laid}`;
         state.quiet = where === state.where ? state.quiet + 1 : 0;
@@ -227,7 +233,21 @@ function* runsOf(block) {
   } while (at < text.length || (at === text.length && text[at - 1] === "\n"));
 }
 
-function makeText(blocks, own) {
+// A plan is drawn as it is written, a line a row, like any tool's words: what is approved is on the card,
+// every character of it, and no renderer decides what of it shows. Only the lines' look says what they are.
+function planStyles(text) {
+  let fence = null;
+  return text.split("\n").map((line) => {
+    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) { if (mark?.[1].startsWith(fence)) fence = null; return "code"; }
+    if (mark) { fence = mark[1]; return "code"; }
+    if (/^ {0,3}#{1,6}(\s|$)/.test(line)) return "head";
+    if (/^\s*([-*+]|\d{1,9}[.)])\s/.test(line)) return "list";
+    return /^\s*\|/.test(line) ? "code" : ""; // (a table's columns line up)
+  });
+}
+
+function makeText(blocks, own, plan) {
   const source = (function* () {
     if (own) yield { own, rows: 1, chars: own.length };
     for (const block of blocks) {
@@ -235,7 +255,7 @@ function makeText(blocks, own) {
       else yield { said: block, rows: 1, chars: block.text.length };
     }
   })();
-  return { source, pieces: [], rows: 0, last: 1, gutter: 40, done: false };
+  return { source, pieces: [], rows: 0, last: 1, gutter: 40, done: false, plan };
 }
 function makeMore(made) {
   for (let n = 0; n < MAKE && !made.done; n++) {
@@ -277,17 +297,22 @@ function windowOf(state) {
 // One piece as its rows.
 function drawPiece(t, state, p, numbered) {
   const tone = K.tones(t);
-  if (p.own) return [div().id(`ask-line-own`).w_full().flex_none().pb(K.SPACE.xs).child(small(t, p.own))];
-  if (p.said) return [div().w_full().min_w(0).flex_none().py(K.SPACE.hair).child(said(t, p.said))];
+  // (In a plan every row's height is known: "Scroll down" adds them up.)
+  const sized = (el) => (state.made.plan ? el.on_size_change((size) => { state.tall.set(p.row, size.height); }) : el);
+  if (p.own) return [sized(div().id(`ask-line-own`).w_full().flex_none().pb(K.SPACE.xs).child(small(t, p.own)))];
+  if (p.said) return [sized(div().id(`ask-said-${p.row}`).w_full().min_w(0).flex_none().py(K.SPACE.hair).child(said(t, p.said)))];
+  const styles = p.block.plan ? (p.block.styles ??= planStyles(p.block.text)) : null;
   const rows = [];
   let n = p.row, line = p.first;
   p.block.text.slice(p.from, p.to).replace(p.to < p.block.text.length || !p.block.text.endsWith("\n") ? /\n$/ : /(?!)/, "").split("\n").forEach((words, i) => {
     for (let at = 0; at === 0 || at < words.length; at += PIECE, n++) {
-      const id = n;
-      rows.push(mono(h_flex().id(`ask-line-${id}`).w_full().min_w(0).flex_none().items_start().px(K.SPACE.sm).bg(t.raised).text_size(K.TEXT.sm).text_color(tone.ink))
-        .when(state.virtual, (x) => x.on_size_change((size) => { state.tall.set(id, size.height); }))
+      const id = n, kind = styles?.[line - 1];
+      const row = h_flex().id(`ask-line-${id}`).w_full().min_w(0).flex_none().items_start().px(K.SPACE.sm).bg(t.raised).text_size(K.TEXT.sm).text_color(tone.ink);
+      rows.push((styles && kind !== "code" ? row : mono(row))
+        .when(kind === "head", (x) => x.text_size(K.TEXT.md).font_semibold())
+        .when(state.virtual || state.made.plan, (x) => x.on_size_change((size) => { state.tall.set(id, size.height); }))
         .when(numbered, (x) => x.child(div().flex_none().w(state.made.gutter).text_color(tone.faint).child(at || (i === 0 && p.mid) ? "" : String(line))))
-        .child(div().flex_1().min_w(0).child(words.slice(at, at + PIECE) || " ")));
+        .child(div().flex_1().min_w(0).when(kind === "list", (x) => x.pl(K.SPACE.md)).child(words.slice(at, at + PIECE) || " ")));
     }
     line++;
   });
@@ -415,7 +440,7 @@ function approval(t, ask, state, on, note, most) {
   // A warning or two stay above the text; a long list of them scrolls with it.
   const flags = all.filter((b) => b.kind === "warning"), held = flags.length <= 3 ? flags : [];
   state.made ??= makeText(held.length ? all.filter((b) => b.kind !== "warning") : all,
-    ask.description && !opened ? `${ask.who}'s own note: ${ask.description}${ask.descriptionCut ? "…" : ""}` : null);
+    ask.description && !opened ? `${ask.who}'s own note: ${ask.description}${ask.descriptionCut ? "…" : ""}` : null, plan);
   if (!state.made.done) makeMore(state.made);
   const { pieces, done } = state.made, turn = state.turn;
   state.virtual = state.made.rows > ALL;
@@ -466,9 +491,18 @@ function approval(t, ask, state, on, note, most) {
   // wheel forgets the presses.
   const down = (cx) => {
     const view = state.scroll.viewport_size().height;
-    const at = rowAt(state.scroll.offset().y + view);
     state.fresh = false;
-    state.down = Math.min(rows.length - 1, (state.virtual ? at : Math.max(at, state.down)) + Math.max(2, Math.floor(view / LINE) - 1));
+    if (state.made.plan && !state.virtual) {
+      // A plan's lines wrap: the first row the bottom edge cuts, or that starts after it, is brought in
+      // whole, so that none is passed over (and on to the next one where that moved nothing).
+      const bottom = state.scroll.offset().y + view + 1;
+      let top = 0, at = 0;
+      for (const p of pieces) for (let n = p.row; n < p.row + p.rows && top <= bottom; n++) if ((top += scripted(state.tall.get(n) ?? 0) || LINE) <= bottom) at++;
+      state.down = Math.min(rows.length, at > state.down ? at : state.down + 1); // (past the last: the end's own mark)
+    } else {
+      const at = rowAt(state.scroll.offset().y + view);
+      state.down = Math.min(rows.length - 1, (state.virtual ? at : Math.max(at, state.down)) + Math.max(2, Math.floor(view / LINE) - 1));
+    }
     state.scroll.scroll_to_item(state.down);
     cx.notify();
     watch(state, cx);

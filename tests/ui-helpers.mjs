@@ -32,4 +32,10 @@ export async function view(role, options = {}) {
 export const bot = (slug, more = {}) => ({ slug, name: slug[0].toUpperCase() + slug.slice(1), home: `${fake.home}/.herdr/bots/${slug}`, agent: "claude", created: "2026-01-01T00:00:00", ...more });
 export const term = (slug, status, labels = {}, address = `t-${slug}-${labels.chat ?? labels.worker ?? "home"}`) => ({ address, state: "live", status, labels: { bot: slug, ...labels } });
 export const never = () => new Promise(() => {});
+/** What a person typing into the message box of the shown chat does. */
+export function type(v, cx, words) {
+  v.showBox(cx);
+  v.msg.set_value(words);
+  v.msg.fire("change", {}, cx);
+}
 export { idle };

@@ -128,6 +128,7 @@ test("a fork's draft is in its box when the chat is shown", async () => {
   v.bots = [bot("ann", { chats: [{ id: "c9", title: "Fork" }] })];
   fake.shared.set("bots.pick", { slug: "ann", chat: "c9", draft: "try it the other way", n: Date.now() });
   v.quick(cx);
+  await idle();
   assert.equal(v.msg.value(), "try it the other way");
 });
 

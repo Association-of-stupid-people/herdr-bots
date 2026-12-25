@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, utimesSync, writeFileSyn
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, mount, makeBot, command, idle } from "./support/harness.mjs";
+import { view } from "./ui-helpers.mjs";
 
 const json = async (p) => JSON.parse(await readFile(p, "utf8"));
 const put = async (p, v) => { mkdirSync(join(p, ".."), { recursive: true }); await writeFile(p, typeof v === "string" ? v : JSON.stringify(v)); };
@@ -275,4 +276,73 @@ test("the view remembers each bot's chat, marks drafts and offers closed chats",
   assert.ok(fake.log.openOverlay.at(-1).props.items.some((i) => i[1] === "closed-asker"));
   command("reopen-asker~c2"); await idle();
   assert.ok(view.bot.chats.some((c) => c.id === "c2"));
+});
+
+test("a fact with U+2028 in it is still a fact", async () => {
+  const Mem = await mod("bots/memory.js");
+  const facts = Mem.parseFacts("- the shop opens\u2028at nine · from: owner\u2028note\n- plain\n");
+  assert.deepEqual(facts.map((f) => [f.text, f.from]), [["the shop opens\u2028at nine", "owner\u2028note"], ["plain", ""]]);
+});
+
+test("a tidy-up is not held up by a lock a killed run left, and leaves another copy's alone", async () => {
+  const { v, cx } = await view("view");
+  await makeBot("scout", { first: false });
+  const [b] = await (await mod("bots/store.js")).listBots();
+  v.bots = [b]; v.sel = "scout";
+  const lock = join(fake.home, ".herdr", "bots-state", "scout", "tidy.lock");
+  const run = async () => { v.said = null; v.background(b, "tidy", cx); await idle(); return v.said; };
+  mkdirSync(lock, { recursive: true });
+  assert.equal(await run(), null, "another copy is at it");
+  assert.equal(await run(), null, "and still is");
+  assert.ok(existsSync(lock), "its lock is left alone");
+  const old = new Date(Date.now() - 21 * 60000);
+  utimesSync(lock, old, old);
+  assert.match(String(await run()), /No new chats/);
+  assert.ok(!existsSync(lock), "its own lock is taken off");
+});
+
+// ---- two copies lead at once, or one dies with the job (keeper.js) ----
+
+const waited = () => said().split("Waited 3 days").length - 1;
+async function overdue() {
+  const [S, b] = await bots("scout");
+  const C = await mod("bots/care.js");
+  await item(b, 1, { status: "waiting", waiting_on: "CI" });
+  age(join(b.home, "items", "1.json"), 24 * 4);
+  return { S, C, b, look: async () => C.checkBacks(b, await S.listItems(b), []) };
+}
+
+test("a wait is checked on once when two copies lead at once", async () => {
+  const { b, look } = await overdue();
+  await Promise.all([look(), look()]);
+  await look();
+  assert.equal(waited(), 1);
+  assert.equal((await itemAt(b, 1)).activity.length, 1);
+});
+
+test("a check-back is not lost when the copy that had it died before sending it", async () => {
+  const { b, look } = await overdue();
+  // Another copy holds it, and dies there: its lock is all that is left of it.
+  const lock = join(fake.home, ".herdr", "bots-state", "checkback-scout.lock");
+  mkdirSync(lock, { recursive: true });
+  mkdirSync(`${lock}.by-dead_1`);
+  await look();
+  assert.equal(waited(), 0);
+  assert.equal((await json(state(b, "waiting.json")))["1"].told, false, "not marked before it is away");
+  age(lock, 1);
+  await look();
+  assert.equal(waited(), 1);
+  assert.equal((await json(state(b, "waiting.json")))["1"].told, true);
+});
+
+test("a late answer is passed on once when two copies lead at once", async () => {
+  const [S, a, b] = await bots("asker", "doer");
+  const M = await mod("bots/mail.js");
+  await S.saveMeta(b, { session: "s-late" });
+  await session("s-late", [["user", `[Herdr from ${a.name} · question] one`, Date.now() - 500000], ["assistant", "here after all"]]);
+  await put(state(b, "requests-late.json"), [{ from: a.slug, fromName: a.name, type: "question", subject: "one", chat: "home", at: Date.now() - 600000, gaveUp: Date.now() - 100000, looked: 0 }]);
+  fake.terminals = [{ address: "t-a", state: "live", status: "working", labels: { bot: a.slug, chat: "home" } }];
+  await Promise.all([M.settleRequests(b, [a, b]), M.settleRequests(b, [a, b])]);
+  assert.equal(said().split("here after all").length - 1, 1);
+  assert.deepEqual(await json(state(b, "requests-late.json")), []);
 });

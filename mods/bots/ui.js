@@ -6,6 +6,7 @@ import { notify } from "herdr";
 import * as Win from "./win.js";
 import * as Env from "./env.js";
 import { button as kitButton } from "./kit.js";
+import { press, release } from "./reading.js";
 
 export const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 export const CLEAR = "#00000000";
@@ -148,6 +149,29 @@ export function holdPlace(rows, at) {
   rows.splice(index, 0, div().id("held-place").h(view).flex_none().mt(-down).mb(down - view));
   if (!anchor.asked) { anchor.asked = true; at.handle.scroll_to_item(index); }
 }
+
+/**
+ * A conversation come back to (`at.place`, reading.js `turnTo`): a marker one view tall, laid where
+ * the reader was and taking no room, keeps the first frames from pulling them up, and is revealed
+ * should one have.
+ */
+export function holdOffset(rows, at) {
+  const p = at.place;
+  if (!p) return;
+  rows.unshift(div().id("held-offset").h(p.view).flex_none().mt(p.y).mb(-(p.y + p.view)));
+  if (Math.abs(at.handle.offset().y - p.y) > 1) at.handle.scroll_to_item(0);
+}
+
+/**
+ * Tells `at` (reading.js) when the button is held over a conversation: its scrollbar, a selection
+ * dragged. The scrollbar keeps a press on it to itself, but every press is told to an element it is
+ * outside of, as one of no height always is: that one lies along the conversation's top edge.
+ */
+export const hand = (el, at) => el.on_window_mouse_up("left", (_e, cx) => { if (release(at)) cx.notify(); })
+  .child(div().id("press").absolute().top(0).left(0).right(0).h(0).on_mouse_down_out((e) => {
+    const box = e.bounds, p = e.position, tall = at.handle.viewport_size?.().height ?? 0;
+    if (e.button === "left" && box && p.x >= box.x && p.x <= box.x + box.width && p.y >= box.y && p.y <= box.y + tall) press(at);
+  }));
 
 /** Over the foot of a conversation the reader is up in: the way to its end. `asking`: something there waits for an answer. */
 export const latest = (id, asking, t, action) => h_flex().absolute().left(0).right(0).bottom(6).justify_center()

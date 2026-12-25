@@ -2,7 +2,7 @@
 // again, a reminder rewritten as it starts, passwords, the wording of a schedule, a bot's Undo.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, createContext, idle } from "./support/harness.mjs";
 
@@ -173,7 +173,8 @@ test("the last bot deleted is still put away, and what a closed app left is once
   assert.ok(!existsSync(join(botDir("scout"), "automations", `.deleted-${old}-gone.json`)), "made final once the bots are there");
   await T.deleteBot(b, old);
   listed = []; // the only one: there is no bot left to show
-  fake.shared.delete("bots.keeper");
+  const state = join(fake.home, ".herdr", "bots-state"); // (the first copy's job is let go)
+  for (const f of readdirSync(state)) if (f.startsWith("keeper-")) rmSync(join(state, f));
   const later = K.createKeeper({ me: "two", rank: 2, bots: () => listed });
   later.tick(cx);
   for (let i = 0; i < 4; i++) { await idle(); await Promise.all(cx.spawned); }
@@ -305,7 +306,7 @@ test("a folder brought back by hand is a living bot, also one that still has the
   // One moved before that was so.
   writeFileSync(join(botDir("scout"), "bot.json"), JSON.stringify({ ...json(join(botDir("scout"), "bot.json")), deletedAt: at }));
   assert.deepEqual((await S.listBots()).map((x) => x.slug), ["scout"]);
-  assert.equal(await S.gone((await S.listBots())[0]), false);
+  assert.equal(await S.isDeleted((await S.listBots())[0]), false);
   await T.sweep(await S.listBots(), { now: at + 10 * T.KEEP });
   assert.ok(existsSync(join(botDir("scout"), "bot.json")), "and no sweep takes it away again");
 });

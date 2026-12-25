@@ -19,7 +19,7 @@ import { exec } from "./win.js";
 import { quiet } from "./bot.js";
 import { CONTEXT } from "./store.js";
 
-export const LIMITS = { label: 140, input: 4000, output: 4000, thinking: 4000, plan: 8000, text: 16000, diffLines: 400, diffLine: 500, files: 20, cards: 3000, lines: 2000, full: 1000000 };
+export const LIMITS = { label: 140, input: 4000, output: 4000, thinking: 4000, plan: 8000, text: 16000, diffLines: 400, diffLine: 500, files: 20, cards: 3000, full: 1000000 };
 
 const STEPS = new Set(["command", "diff", "task", "tool", "ask", "plan", "todos"]);
 export const isStep = (card) => STEPS.has(card?.kind);
@@ -128,22 +128,32 @@ const plain = (s) => String(s ?? "").replace(ANSI, "");
 export const REJECTED = /^(The user doesn't want to proceed with this tool use|The user doesn't want to take this action|Permission to use .{1,80} has been denied)/;
 
 export class Deck {
-  /** `lines`: how many of a session's last lines a first read takes. `cards`: the most it holds. */
-  constructor(read = claudeLine, { lines = LIMITS.lines, cards = LIMITS.cards } = {}) {
-    this.read = read; this.lines = lines; this.capacity = cards; this.path = null; this.chain = Promise.resolve(); this.reads = 0; this.error = null;
+  /** `cards`: the most it holds. */
+  constructor(read = claudeLine, { cards = LIMITS.cards } = {}) {
+    this.read = read; this.capacity = cards; this.path = null;
     this.reset();
   }
   /** Empties it. `rev` only ever grows, so that a view can tell one state from another. */
   reset() {
     this.rev ??= 0;
-    this.cards = []; this.offset = 0; this.broken = 0; this.dropped = 0; this.earlier = false; this.again = false;
+    this.cards = []; this.broken = 0; this.dropped = 0; this.earlier = false; this.epoch = null; this.fed = 0; this.part = null;
     this.byId = new Map(); this.byCall = new Map(); this.running = new Set(); this.heard = new Set(); this.lastAt = 0;
+    this.halted = new Map(); // stopped because no agent was seen running (`ended`): card -> its terminal
   }
-  /** While `earlier` says the session began before the first card: the next read takes twice as far back. */
-  more() { this.lines *= 2; this.capacity *= 2; this.again = true; }
   /** The agent is gone: nothing still runs, in the background either. */
-  ended() {
-    for (const card of [...this.running]) { card.status = "stopped"; this.touch(card); }
+  ended(agent) {
+    for (const card of [...this.running]) {
+      card.status = "stopped"; this.touch(card);
+      if (!card.doneAt && !card.background && agent) this.halted.set(card, agent);
+    }
+  }
+  /**
+   * It runs after all (its status is noted after its first lines): what has no result yet, of the turn
+   * that still lasts, runs. In the same terminal only: what a killed agent left never runs under another.
+   */
+  resumed(agent) {
+    for (const [card, by] of this.halted) if (by === agent && card.status === "stopped" && !card.doneAt) { card.status = "running"; this.touch(card); }
+    this.halted.clear();
   }
   get(id) { return this.byId.get(id) ?? null; }
   /** Takes in more of the session: whole lines, as text or a list. True when a card changed. */
@@ -173,10 +183,9 @@ export class Deck {
     const over = this.cards.length - this.capacity;
     if (over <= 0) return;
     this.earlier = true;
-    for (const c of this.cards.splice(0, over)) { this.byId.delete(c.id); if (c.callId) this.byCall.delete(c.callId); this.running.delete(c); }
+    for (const c of this.cards.splice(0, over)) { this.byId.delete(c.id); if (c.callId) this.byCall.delete(c.callId); this.running.delete(c); this.halted.delete(c); }
     this.dropped += over;
   }
-  get loading() { return this.reads > 0; }
   say(id, text, at) { const b = bound(text, LIMITS.text); this.add({ id, kind: "text", at, text: b.text, cut: b.cut }); }
   user(id, text, at, more = {}) { const b = bound(text, LIMITS.text); this.add({ id, kind: "user", at, text: b.text, cut: b.cut, ...more }); }
   think(id, text, at) {
@@ -255,6 +264,7 @@ export class Deck {
   }
   /** The turn is over: what still ran without a result never got one. */
   endTurn() {
+    this.halted.clear();
     for (const card of [...this.running]) {
       if (card.background) continue;
       card.status = "stopped";
@@ -389,7 +399,7 @@ export function group(cards, kept = null) {
   return out;
 }
 
-/** Is a chat's agent running, so that what runs in its session still is? (`readDeck`'s `live`.) */
+/** Is a chat's agent running, so that what runs in its session still is? (`feedTail`'s `live`.) */
 export const isLive = (status) => ["working", "starting", "blocked"].includes(status);
 
 // What only a deck knows about, and is put among store.js's items.
@@ -424,98 +434,32 @@ length($0) > 1000 {
   gsub(/"data":"[A-Za-z0-9+\/=]+"/, "\"data\":\"\""); gsub(/"base64":"[A-Za-z0-9+\/=]+"/, "\"base64\":\"\"")
   if (index($0, "\"originalFile\":\"")) gsub(edited, "\"originalFile\":null")
 }`;
-const TURN = '"type":"(user|assistant|system|queued_command|task_status)"';
-
-// $1 the file, $2 the byte read up to, $3 how many lines a read from the start takes (0: all), $4 the
-// lines of this range given already, $5 the range's end ("" to find it). Prints "<from> <to> <1 when
-// lines were left out before>", then the range's turn lines (a whole API request is hundreds of KB and
-// is none), as many as one exec may give back, then "\001<lines given>" when there is more. Only
-// finished lines are taken. A line still too large says only which steps it is about.
-const SINCE = String.raw`f=$1 off=$2 n=$3 skip=$4 end=$5
-size=$(($(wc -c < "$f"))) || exit 2
-[ "$size" -ge "$off" ] || off=0
-if [ -z "$end" ]; then
-  part() { tail -c +$((off + 1)) "$f" | head -c $((size - off)); }
-  end=$size
-  [ "$size" -eq "$off" ] || [ -z "$(part | tail -c 1)" ] || end=$((size - $(part | tail -n 1 | wc -c)))
-fi
-earlier=0
-if [ "$off" -eq 0 ] && [ "$n" -gt 0 ]; then
-  starts=$(head -c "$end" "$f" | grep -b -E "$6" | grep -v '"type":"api-request' | cut -d: -f1 | tail -n $((n + 1)))
-  if [ "$(printf '%s\n' "$starts" | wc -l)" -gt "$n" ]; then
-    off=$(printf '%s\n' "$starts" | sed -n 2p)
-    earlier=1
-  fi
-fi
-printf '%s %s %s\n' "$off" "$end" "$earlier"
-tail -c +$((off + 1)) "$f" | head -c $((end - off)) | grep -v '"type":"api-request' | grep -E "$6" | LC_ALL=C awk -v skip="$skip" '
-${STRIP}
-function field(line, key) { return match(line, "\"" key "\":\"[^\"]*\"") ? substr(line, RSTART + length(key) + 4, RLENGTH - length(key) - 5) : "" }
-NR <= skip { next }
-{
-  len = length($0)
-  if (out > 0 && out + len > 4000000) { printf "\001%d\n", NR - 1; exit }
-  if (len <= 6000000) { print; out += len + 1; next }
-  head = "\"uuid\":\"" field($0, "uuid") "\",\"timestamp\":\"" field($0, "timestamp") "\""
-  rest = $0
-  while (match(rest, /"tool_use_id":"[^"]+"/)) {
-    id = substr(rest, RSTART + 15, RLENGTH - 16); rest = substr(rest, RSTART + RLENGTH)
-    printf "{\"type\":\"user\",%s,\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"%s\",\"content\":\"(too large to show here)\"%s}]}}\n", head, id, index($0, "\"is_error\":true") ? ",\"is_error\":true" : ""
-  }
-  rest = $0
-  while (match(rest, /"type":"tool_use","id":"[^"]+","name":"[^"]+"/)) {
-    call = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
-    path = match(rest, /"file_path":"[^"]*"/) ? substr(rest, RSTART, RLENGTH) : ""
-    printf "{\"type\":\"assistant\",%s,\"message\":{\"content\":[{%s,\"input\":{%s}}]}}\n", head, call, path
-  }
-}'
-true`;
-
 /**
- * Feeds a deck what the session file has gained since it was last read, however much that is. True
- * when a card changed. Another `path` starts the deck anew. `live`: false when the chat's agent is not
- * running, so nothing in it still is. Reads of one deck go one after another.
- *
- * Nothing has to wait for it (a first read of a long session takes seconds): it never rejects,
- * `deck.loading` is true while a read runs, and `deck.error` says why the last one failed, or null.
+ * Feeds a deck what store.js's read of the session holds, so that the file is read once for both.
+ * `tail`: S.tailOf(path), just read. True when a card changed. Another `path`, and a file written anew,
+ * start the deck anew. `live`: false when the chat's agent is not running, so nothing in it still is.
+ * `agent`: the chat's terminal, when it has one.
  */
-export function readDeck(deck, path, opts = {}) {
-  deck.reads++;
-  const run = deck.chain.then(() => readNow(deck, path, opts)).then(
-    (changed) => { deck.error = null; return changed; },
-    (e) => { deck.error = String(e?.message ?? e) || "Couldn't read the session."; return false; })
-    .finally(() => { deck.reads--; });
-  deck.chain = run;
-  return run;
-}
-
-async function readNow(deck, path, { live = true } = {}) {
-  if (!path) return false;
+export function feedTail(deck, path, tail, { live = true, agent = null } = {}) {
+  if (!tail) return false;
   const before = deck.rev;
-  if (deck.path !== path || deck.again) {
+  if (deck.path !== path || deck.epoch !== tail.epoch || tail.total < deck.fed || tail.total - deck.fed > tail.lines.length) {
     const had = deck.cards.length > 0;
     deck.reset();
-    deck.path = path;
+    deck.path = path; deck.epoch = tail.epoch; deck.fed = tail.total - tail.lines.length;
     if (had) deck.rev++;
   }
-  let off = deck.offset, window = deck.lines, skip = 0, end = "";
-  for (;;) {
-    const r = await exec("sh", ["-c", SINCE, "sh", path, String(off), String(window), String(skip), end, TURN], { timeout: 120000 });
-    if (r.code !== 0) throw new Error(r.stderr.trim() || `reading ${path} failed (${r.code})`);
-    const at = r.stdout.indexOf("\n"), [from, to, earlier] = r.stdout.slice(0, at).split(" ").map(Number);
-    if (!(to >= from)) throw new Error(`reading ${path} failed`);
-    if (!end && from < deck.offset) { deck.reset(); deck.path = path; deck.rev++; } // the file was written anew
-    if (earlier) deck.earlier = true;
-    let body = r.stdout.slice(at + 1);
-    const more = /\x01(\d+)\n$/.exec(body);
-    if (more) body = body.slice(0, more.index);
-    deck.feed(body);
-    if (!more) { deck.offset = to; break; }
-    off = from; window = 0; end = String(to); skip = Number(more[1]);
-  }
-  if (live === false) deck.ended();
+  // (The file's last line was taken when it was whole already: it comes again once another follows.)
+  const fresh = tail.lines.slice(tail.lines.length - (tail.total - deck.fed)).filter((l) => l !== deck.part);
+  deck.fed = tail.total;
+  deck.feed(fresh);
+  if (tail.growing && tail.growing !== deck.part && whole(tail.growing)) { deck.part = tail.growing; deck.feed([tail.growing]); }
+  if (live === false) deck.ended(agent ?? deck.agent);
+  else deck.resumed(agent);
+  if (agent) deck.agent = agent;
   return deck.rev !== before;
 }
+const whole = (line) => { try { JSON.parse(line); return true; } catch { return false; } };
 
 // Each at most 3.5 MB, so that both come back in one exec.
 const ONE = String.raw`for k in "\"id\":\"$2\"" "\"tool_use_id\":\"$2\""; do

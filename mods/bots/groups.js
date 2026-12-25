@@ -1,6 +1,6 @@
 // Groups: several bots in one shared room (Orca: bot-group-*.ts, the parts that run on one computer).
 //
-//   ~/.herdr/bot-groups/<id>/group.json    { id, name, created, members: [slug], reply, latest, seq, stopped: { slug: seq } }
+//   ~/.herdr/bot-groups/<id>/group.json    { id, name, created, members: [slug], reply, latest, seq, stopped: { slug: seq }, cut: [ask], noting: { slug: until } }
 //                            messages.jsonl  one row per message, oldest first:
 //                              { id, seq, at, author: "owner" | { bot, name }, text, root?, line? }
 //                              root: the owner post a bot's reply or a line belongs to; line: true for
@@ -14,11 +14,14 @@
 
 import { exec } from "./win.js";
 import { home, readTextFile, writeTextFile } from "herdr";
-import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir, sessionFile, gone } from "./store.js";
+import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir, sessionFile, stateDir, isDeleted } from "./store.js";
+import { markGone } from "./drafts.js";
 import { uuid } from "./bot.js";
 
 export const groupsRoot = () => `${home()}/.herdr/bot-groups`;
 const dirOf = (g) => `${groupsRoot()}/${g.id}`;
+/** The words of a post: of one cut short, what stood quoted under its heading. */
+export const saidIn = (m) => (m.partial ? String(m.text).replace(/^[^\n]*\n\n/, "").replace(/^> ?/gm, "") : m.text);
 export const roomChat = (g) => `g-${g.id}`;
 /** What a member's context holds of the room (Orca's limits): the newest messages, up to this many characters of JSON. */
 const CONTEXT = { messages: 40, chars: 24000, reply: 16000 };
@@ -84,9 +87,17 @@ export async function setMembers(g, name, members, bots) {
   });
 }
 
+/**
+ * What the room's message box is kept under (chatcomposer.js): no bot's own. Attached files go in the
+ * group's folder, the unsent draft in a state folder of the group ("~": no bot is named so).
+ */
+export const boxOfRoom = (g) => ({ slug: `room~${g.id}`, name: g.name, home: dirOf(g) });
+
 export async function removeGroup(g, bots) {
   for (const slug of g.members) { const b = bots.find((x) => x.slug === slug); if (b) await leaveRoom(b, roomChat(g)); }
-  if (g.id && !g.id.includes("/")) await exec("rm", ["-rf", "--", dirOf(g)]);
+  if (!g.id || g.id.includes("/")) return;
+  markGone([`${boxOfRoom(g).slug}/room`]); // no window writes its draft again
+  await exec("rm", ["-rf", "--", dirOf(g), stateDir(boxOfRoom(g))]);
 }
 /** A bot is being deleted: it leaves every group it is in. */
 export async function botLeft(b, bots) {
@@ -113,22 +124,26 @@ async function append(g, message) {
     if (!message.line) d.latest = { author: message.author === "owner" ? "" : message.author.name, text: String(message.text).replace(/\s+/g, " ").slice(0, 500), at: Date.now() };
   });
   const row = { id: uuid().slice(0, 8), seq, at: Date.now(), ...message };
-  await exec("sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "sh", JSON.stringify(row), `${dirOf(g)}/messages.jsonl`]);
+  // Not passed to a program: an argument is cut short at about 8,000 characters on Windows.
+  const own = `${dirOf(g)}/.row-${row.id}`;
+  await writeTextFile(own, `${JSON.stringify(row)}\n`);
+  await exec("sh", ["-c", 'cat "$1" >> "$2" && rm -f "$1"', "sh", own, `${dirOf(g)}/messages.jsonl`]);
   return row;
 }
 
 const turnsPath = (g) => `${dirOf(g)}/turns.json`;
 /** The turns going on in the room: [{ bot, root, ask, at, by? }] (`ask`: this asking's own id, written in its prompt). */
 export async function turns(g) { try { return JSON.parse((await readTextFile(turnsPath(g))) ?? "[]"); } catch { return []; } }
-// Bots Stop caught at work whose asking is not noted yet ("group/bot" -> until when): settling their
-// turns now could show a note on the way as the reply. Let go after a while, should a read never end.
-const noting = new Map(), NOTING = 60000;
+// A bot Stop caught at work is held in group.json ("noting": slug -> until when) till its asking is
+// noted: settling its turn before could show a note on the way as the reply. Every copy of the mod
+// sees it there. Let go after a while, should an interrupt or a read never end.
+const NOTING = 60000;
 let noted = Promise.resolve(); // their notes go into the group's file one after another, or one would undo another
 
 // ---- who a message is for ----
 
 // A text without what never counts as a mention: code, quoted lines, quoted strings, file paths.
-const bare = (text) => String(text).replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ").replace(/^\s*>.*$/gm, " ").replace(/"[^"\n]*"/g, " ").replace(/@\/\S*/g, " ");
+const bare = (text) => String(text).replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ").replace(/(^|\n)\s*>[^\n]*/g, "$1 ").replace(/"[^"\n]*"/g, " ").replace(/@\/\S*/g, " ");
 
 /**
  * The members a text @-mentions (the longest name that fits, any case), `everyone` for @everyone,
@@ -270,7 +285,7 @@ export async function post(g, text, bots) {
   // Every bot it is for takes its turn at once.
   await Promise.all(to.bots.map(async (slug) => {
     const b = bots.find((x) => x.slug === slug);
-    if (!b || b.paused || (await gone(b))) return;
+    if (!b || b.paused || (await isDeleted(b))) return;
     if (!roomsOf(b).some((r) => r.id === roomChat(g))) await joinRoom(b, roomChat(g), g.name);
     try { const ask = await deliver(g, b, message, all); started.push({ bot: slug, root: message.seq, ask, at: Date.now() }); }
     catch (e) { await append(g, { author: { bot: slug, name: b.name }, text: `Not started: ${e?.message ?? e}`, root: message.seq, line: true }); }
@@ -291,14 +306,16 @@ export async function tick(g, bots) {
   try { list = JSON.parse(raw ?? "[]"); } catch {}
   if (!list.length) return false;
   const chat = roomChat(g);
-  const over = [], left = [];
+  const over = [], left = [], seen = [];
   for (const t of list) {
     const b = bots.find((x) => x.slug === t.bot);
     if (!b || !g.members.includes(t.bot)) continue; // it left: its turn is dropped
-    if (await gone(b)) { left.push(t); continue; } // deleted: its turn waits for an Undo
-    const st = statusOf(b, chat);
-    if (busy(st) || Date.now() - t.at < 8000 || noting.get(`${g.id}/${t.bot}`) > Date.now()) left.push(t); else over.push({ t, b });
+    if (await isDeleted(b)) { left.push(t); continue; } // deleted: its turn waits for an Undo
+    seen.push({ t, b, on: busy(statusOf(b, chat)) || Date.now() - t.at < 8000 });
   }
+  // Read after the bots were looked at: one that an interrupt has ended has its hold there already.
+  const held = seen.every((x) => x.on) ? {} : (await readGroup(g)).noting ?? {};
+  for (const { t, b, on } of seen) if (on || held[t.bot] > Date.now()) left.push(t); else over.push({ t, b });
   if (!over.length) return false;
   try { await writeTextFile(turnsPath(g), JSON.stringify(left), raw); } catch { return false; }
   const members = g.members.map((s) => bots.find((b) => b.slug === s)).filter(Boolean);
@@ -364,7 +381,7 @@ async function settleTurn(g, bots, members, t, b, pending) {
   for (const slug of mentionsOf(said, members).everyone ? [] : asked) {
     const target = members.find((m) => m.slug === slug);
     const fresh = await readGroup(g);
-    if (!target || target.paused || (await gone(target)) || ((fresh.stopped ?? {})[slug] ?? 0) >= t.root || ((fresh.stopped ?? {})[b.slug] ?? 0) >= t.root) continue;
+    if (!target || target.paused || (await isDeleted(target)) || ((fresh.stopped ?? {})[slug] ?? 0) >= t.root || ((fresh.stopped ?? {})[b.slug] ?? 0) >= t.root) continue;
     await line(`${b.name} asked ${target.name}`);
     try { const ask = await deliver(g, target, rootPost, await messages(g, CONTEXT.messages + 5), b); next.push({ bot: slug, root: t.root, ask, at: Date.now(), by: b.slug }); }
     catch (e) { await append(g, { author: { bot: slug, name: target.name }, text: `Not started: ${e?.message ?? e}`, root: t.root, line: true }); }
@@ -381,25 +398,33 @@ export async function stop(g, bots, only) {
   const who = (only ? [only] : g.members).map((s) => bots.find((b) => b.slug === s)).filter(Boolean);
   // Seen before anything ends them: who is at work, and the askings they could be on.
   const atWork = who.filter((b) => busy(statusOf(b, roomChat(g)))), open = await turns(g);
-  for (const b of atWork) noting.set(`${g.id}/${b.slug}`, Date.now() + NOTING);
-  await patchGroup(g, (d) => { d.stopped = { ...(d.stopped ?? {}) }; for (const b of who) d.stopped[b.slug] = d.seq ?? 0; });
-  const ended = await Promise.allSettled(who.map((b) => interrupt(b, roomChat(g)))); // all at once
-  for (const b of atWork) noteCut(g, b, open); // not waited for: reading may be slow, or never end
+  const until = Date.now() + NOTING;
+  // Written before any interrupt, so no copy can find a bot ended and not held.
+  await patchGroup(g, (d) => {
+    d.stopped = { ...(d.stopped ?? {}) };
+    for (const b of who) d.stopped[b.slug] = d.seq ?? 0;
+    for (const b of atWork) d.noting = { ...d.noting, [b.slug]: until };
+  });
+  const ended = await Promise.allSettled(who.map(async (b) => { // all at once, each noted when its own ends
+    try { await interrupt(b, roomChat(g)); }
+    finally { if (atWork.includes(b)) noteCut(g, b, open, until); } // not waited for: reading may be slow, or never end
+  }));
   const failed = ended.findIndex((r) => r.status === "rejected"); // every member is tried, then the trouble is told
   if (failed >= 0) throw new Error(`${who[failed].name}: ${ended[failed].reason?.message ?? ended[failed].reason}`);
 }
 // Notes the asking a bot was on when Stop caught it: that turn is the one cut off, also where its
 // conversation won't say so. One whose turn had ended keeps its answer as its reply.
-async function noteCut(g, b, open) {
+async function noteCut(g, b, open, until) {
+  let ask;
   try {
     const asks = new Set(open.filter((t) => t.bot === b.slug && t.ask).map((t) => t.ask)); // not one posted since
-    const on = (await transcript(b, roomChat(g))).reverse().find((i) => asks.has(i.ask));
-    if (!on) return;
-    const write = noted.then(() => patchGroup(g, (d) => { d.cut = [...(d.cut ?? []), on.ask].slice(-50); })); // more than one Stop can come before the room reads them
-    noted = write.catch(() => {});
-    await write;
+    ask = (await transcript(b, roomChat(g))).reverse().find((i) => asks.has(i.ask))?.ask;
   } catch {} // unread: only what Claude says itself then tells that it was cut off
-  finally { noting.delete(`${g.id}/${b.slug}`); }
+  // The note and the end of the hold in one patch: nobody sees the one without the other.
+  noted = noted.then(() => patchGroup(g, (d) => {
+    if (ask) d.cut = [...(d.cut ?? []), ask].slice(-50); // more than one Stop can come before the room reads them
+    if (d.noting?.[b.slug] === until) delete d.noting[b.slug]; // (a later Stop's hold stays)
+  })).catch(() => {});
 }
 
 export { readJsonDir };

@@ -12,7 +12,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, Textarea, Button, Popover, Popup, ScrollHandle } from "gpui-base";
-import { settings } from "herdr";
+import { settings, checking } from "herdr";
 import { ORANGE, CLEAR, ic, spinner } from "./ui.js";
 import { over, contrast, readable, deeper, mix } from "./color.js";
 
@@ -221,7 +221,7 @@ export function hangState(cx, spare) {
   const h = { spare, menu: menuState(cx), back: cx.focus_handle(), open: false, owner: null, chain: null, drawn: false, seen: false, had: false, list: null, rows: [], order: null,
     later: (fn) => cx.timer.after(30, fn) };
   // gpui lets go of the keyboard the moment its element goes, so whether it was there is noted beforehand.
-  cx.timer.every(200, (cx) => {
+  if (!checking()) cx.timer.every(200, (cx) => {
     if (h.seen) h.had = h.back.is_focused();
     else if (h.had) {
       h.had = false;
@@ -459,15 +459,18 @@ const lookFor = (kind, t) => once(t, kind, () => makeLook(kind, t));
 function makeLook(kind, t) {
   const p = palette(t), ink = t.foreground, ring = (s) => s.border_color(p.accent);
   const wash = (base) => ({ hover: (s) => s.bg(base ? over(t.hover, base) : t.hover), active: (s) => s.bg(base ? over(p.press, base) : p.press), focus: ring });
-  const solid = { filled: true, hover: (s) => s.opacity(0.9), active: (s) => s.opacity(0.8), focus: ring };
+  // (A filled button lies inside the room of its ring (ringAround), so what changes under the pointer
+  // is a halo of its color there. Dimming the whole button reads the same, but a style of opacity has
+  // the whole view built again on every frame of a spinner.)
+  const solid = (ground) => ({ filled: true, hover: (s) => s.bg(mix(ground, t.background, 0.7)), active: (s) => s.bg(mix(ground, t.background, 0.45)), focus: ring });
   return {
-    primary: () => ({ ...solid, bg: t.solid, line: t.solid, ink: t.solid_foreground }),
+    primary: () => ({ ...solid(t.solid), bg: t.solid, line: t.solid, ink: t.solid_foreground }),
     secondary: () => ({ ...wash(over(t.raised, t.background)), bg: t.raised, line: t.input, ink }),
     ghost: () => ({ ...wash(), bg: CLEAR, line: CLEAR, ink: p.sub }),
     // `danger` opens a destructive step; `destroy` is the button that does it.
     danger: () => ({ ...wash(), bg: CLEAR, line: p.danger, ink: p.danger }),
-    destroy: () => ({ ...solid, bg: t.ansi1, line: t.ansi1, ink: t.background }),
-    attention: () => ({ ...solid, bg: ORANGE, line: ORANGE, ink: p.onOrange }),
+    destroy: () => ({ ...solid(t.ansi1), bg: t.ansi1, line: t.ansi1, ink: t.background }),
+    attention: () => ({ ...solid(ORANGE), bg: ORANGE, line: ORANGE, ink: p.onOrange }),
   }[kind]();
 }
 
@@ -652,11 +655,12 @@ export const count = (n, t, loud = false) => h_flex().h(16).min_w(16).px(SPACE.x
  */
 export function menuState(cx, { resizes = true } = {}) {
   bindKeys(cx);
-  const menu = { open: false, at: -1, keys: false, up: false, focus: cx.focus_handle(), scroll: ScrollHandle.new() };
+  const menu = { open: false, at: -1, keys: false, up: false, focus: cx.focus_handle(), trigger: cx.focus_handle(), scroll: ScrollHandle.new() };
   // gpui redraws a window that changed size without running the view again, so a list on screen keeps
   // the height it was built with. `drawn` is the window it was built for. Not in a popup (`resizes:
   // false`): it is sized for its list, and a timer still running when it closes is left stranded.
-  if (resizes) cx.timer.every(200, (cx) => {
+  // (A check of the mod only loads it.)
+  if (resizes && !checking()) cx.timer.every(200, (cx) => {
     if (menu.drawn === undefined || menu.drawn === windowKey()) return;
     menu.drawn = undefined;
     if (menu.at >= 0) menu.scroll.scroll_to_item(menu.at); // the lit item stays on screen in the new height
@@ -801,7 +805,11 @@ export function popMenu(id, label, t, opts) {
     // A long list stops at the window's edge on the side it opens to.
     menu.room = Math.max(96, ((anchor ? anchor.startsWith("bottom") : menu.up) ? top : below) - SPACE.md);
   };
+  // The keyboard goes back to the control, unless it has already gone elsewhere.
+  const back = () => { if (menu.focus.is_focused()) menu.trigger.focus(); };
   const show = (open, cx) => {
+    if (open) opts.onOpen?.(cx);
+    else back();
     menu.open = open;
     menu.at = open ? items.findIndex((x) => x.checked) : -1;
     menu.keys = true;
@@ -810,14 +818,16 @@ export function popMenu(id, label, t, opts) {
   };
   // A Popover opens on Enter and Space by a binding of its own, before any key_down: this one is deeper.
   if (!disabled) trigger.key_context("BotsTrigger").on_action(OPEN, (_e, cx) => { if (marked(id, cx)) show(!menu.open, cx); });
-  const control = react(trigger, look, { id, disabled, show: opts.show, press: place });
+  const control = react(trigger.track_focus(menu.trigger), look, { id, disabled, show: opts.show, press: place });
   if (disabled) return control;
-  const shut = (cx) => { menu.open = false; cx.notify(); };
+  const shut = (cx) => { back(); menu.open = false; cx.notify(); };
+  // Shut, it is the control alone: a Popover that is only mounted has the whole view built again on
+  // every frame of a spinner.
+  if (!menu.open) return control.on_click((_e, cx) => show(true, cx));
   return Popover.new(`${id}-popover`).anchor(anchor ?? (menu.up ? "bottom_left" : "top_left")).open(menu.open).track_focus(menu.focus)
     .on_open_change(show)
     .trigger(control)
-    // Built only while open.
-    .content(menu.open ? menuList(`${id}-menu`, items, t, { menu, width, maxHeight: Math.min(maxHeight ?? MENU_MAX, menu.room ?? Infinity), onClose: shut, onPick: (x, cx) => { if (!opts.keepOpen) shut(cx); onPick(x, cx); cx.notify(); } }) : div());
+    .content(menuList(`${id}-menu`, items, t, { menu, width, maxHeight: Math.min(maxHeight ?? MENU_MAX, menu.room ?? Infinity), onClose: shut, onPick: (x, cx) => { if (!opts.keepOpen) shut(cx); onPick(x, cx); cx.notify(); } }));
 }
 
 /**

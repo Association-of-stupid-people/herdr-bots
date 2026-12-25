@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fake, mod, makeBot, command, texts, byId, fire, walk, ScrollHandle } from "./support/harness.mjs";
-import { view, bot, term, idle } from "./ui-helpers.mjs";
+import { view, bot, term, idle, type } from "./ui-helpers.mjs";
 
 // ---- conversations the tests write, read back through the mod's own transcript reader ----
 
@@ -59,10 +59,14 @@ async function shown(chats = { "s-home": 3, "s-side": 2, "s-clerk": 2 }) {
 }
 const textOf = (el) => texts(el).join("\n");
 const handle = (v) => v.at?.handle ?? v.scroll;
+const R = await mod("bots/reading.js");
 /** The area laid out as a long conversation and the reader at `y` (1600 is the end, where it is first laid out). */
 function at(m, y, h = handle(m.v)) {
   if (!h.view) { h.view = 400; h.content = 2000; h.y = 1600; m.v.quick(m.cx); }
-  h.content = 2000; h.y = y;
+  h.content = 2000;
+  // A move is the reader's own doing: a turn of the wheel.
+  if (y !== h.y) R.wheel([m.v.at, m.v.roomAt].find((x) => x.handle === h), { delta: { x: 0, y: h.y - y } });
+  h.y = y;
   m.v.quick(m.cx);
 }
 const readAgain = async (m) => { m.v.loadChat(m.cx); await idle(); return m.draw(); };
@@ -120,7 +124,9 @@ test("sending takes the reader to the end", async () => {
   fake.terminals = [term("scout", "idle")];
   draw(); at(m, 100);
   const n = scrolls(h);
-  v.msg.set_value("hello");
+  type(v, cx, "hello");
+  await idle();
+  draw();
   v.sendMsg(cx);
   draw();
   assert.equal(scrolls(h), n + 1);
@@ -138,8 +144,8 @@ test("a permission or trust card does not pull the reader down, and the pill say
   await idle();
   const el = draw();
   assert.equal(scrolls(h), n);
-  assert.ok(byId(el, "perm-t-scout-home"));
-  assert.match(textOf(byId(el, "chat-latest")), /Needs your answer ↓/);
+  assert.ok(byId(el, "ask-card"), "docked above the box, where a reader up in the conversation sees it");
+  assert.equal(byId(el, "chat-latest"), undefined);
 });
 
 test("new rows don't push old ones off above a reader, and Show earlier keeps their place", async () => {
@@ -200,7 +206,7 @@ test("a room's Show earlier keeps the place the same way, and it follows who sta
   draw();
   assert.equal(h.scrolled.length, 1, "once");
 
-  h.y = 10; v.quick(cx);
+  at(m, 10, h);
   h.scrolled.length = 0;
   fake.terminals = [...fake.terminals, term("clerk", "working", { chat: "g-g1" })];
   el = draw();
@@ -261,15 +267,21 @@ const looks = (el) => byId(el, "chat-rows-scout-home").$kids.map((row) => JSON.s
   e.$calls.filter(([n]) => !["child", "children", "when"].includes(n) && !n.startsWith("on_")), e.$kids.filter((c) => typeof c !== "object")])));
 const header = (rows) => rows.findIndex((x) => x.includes("turn-"));
 
+// The same turn with each step's result, as a transcript has it (without, a step of an ended turn says it was stopped).
+const answered = (session, steps) => turnLines(session, steps).flatMap((l, i) => (i && i % 2 ? [
+  l.replace('"type":"tool_use",', `"type":"tool_use","id":"c${(i - 1) / 2}",`),
+  JSON.stringify({ type: "user", uuid: `${session}-r${(i - 1) / 2}`, timestamp: "2026-01-01T10:00:00Z", message: { content: [{ type: "tool_result", tool_use_id: `c${(i - 1) / 2}`, content: "ok" }] } }),
+] : [l]));
+
 test("a turn that ends under a reader who is up in it stays as it was", async () => {
   const m = await shown({ "s-home": 0 });
   const { v, cx, draw } = m;
-  said.set("s-home", turnLines("s-home", 20));
+  said.set("s-home", answered("s-home", 20));
   fake.terminals = [term("scout", "working")];
   await readAgain(m);
   at(m, 1600);
   at(m, 100);
-  said.set("s-home", turnLines("s-home", 24)); // more steps while they read
+  said.set("s-home", answered("s-home", 24)); // more steps while they read
   const running = looks(await readAgain(m));
   assert.match(running.join(), /Working for/);
   assert.match(running.join(), /echo step 12\b/, "the oldest step drawn when they scrolled up stays");
@@ -322,7 +334,7 @@ test("a room follows and releases the same way", async () => {
   posts = [...posts, post(2)];
   await v.loadRoom(); draw();
   assert.equal(scrolls(h), n + 1);
-  h.y = 100; v.quick(cx);
+  at(m, 100, h);
   n = scrolls(h);
   append("s-home", "meanwhile", "chat news"); // a bot's own chat is still read while the room is shown
   v.loadChat(cx);
@@ -334,7 +346,88 @@ test("a room follows and releases the same way", async () => {
   assert.match(textOf(byId(el, "room-latest")), /Latest ↓/);
 });
 
+// A jump that waits for a frame would be applied by the wheel's own repaint, over the notch that made it.
+test("a jump asked for between frames is drawn at once, so none waits for the wheel to draw it", async () => {
+  const m = await shown(), { v, cx } = m, h = handle(v);
+  m.draw(); at(m, 1600);
+  h.content = 2300; // the layout left a follower short of the end
+  const asked = scrolls(h), drawn = cx.notified;
+  v.quick(cx);
+  assert.deepEqual([scrolls(h) - asked, cx.notified > drawn], [1, true]);
+});
+
 // ---- 2: switching chats and bots ----
+
+// One frame as the app lays it out: the area holds its rows (short while the replies are not laid out
+// yet) and any marker, and the offset never passes the end.
+function frame(m, h, rows) {
+  const el = m.draw(), mark = walk(el).find((e) => e.$calls.some(([n, a]) => n === "id" && a[0] === "held-offset"));
+  const px = (name) => mark.$calls.find(([n]) => n === name)[1][0];
+  h.content = Math.max(rows, mark ? px("mt") + px("h") : 0);
+  h.y = Math.min(h.y, Math.max(0, h.content - h.view));
+  m.v.quick(m.cx);
+  return el;
+}
+const marked = (el) => walk(el).some((e) => e.$calls.some(([n, a]) => n === "id" && a[0] === "held-offset"));
+const room = (m) => {
+  const { v } = m, chats = sh, posts = Array.from({ length: 30 }, (_, n) => JSON.stringify({ id: `m${n}`, author: "owner", text: `post ${n}` }));
+  v.groups = [{ id: "g1", name: "Pair", members: ["scout", "clerk"], reply: { kind: "mentions" } }];
+  sh = async (args) => (String(args[1]).includes("api-request") || String(args[1]).includes('ls "$HOME"/.claude')
+    ? chats(args) : { code: 0, stdout: String(args[1]).includes("tail -n") ? posts.join("\n") : "", stderr: "" });
+  v.reload = async () => { await v.loadRoom(); };
+  return posts;
+};
+
+for (const [elsewhere, leave, comeBack] of [
+  ["another chat", (v, cx) => v.selectChat("c1", cx), (v, cx) => v.selectChat("home", cx)],
+  ["another bot", (v, cx) => v.pick("clerk", cx), (v, cx) => v.pick("scout", cx)],
+  ["a room", (v, cx) => v.openGroup("g1", cx), (v, cx) => v.pick("scout", cx)],
+]) for (const news of [false, true]) test(`a reader up in a chat finds their place after ${elsewhere}${news ? ", with new messages meanwhile" : ""}`, async () => {
+  const m = await shown({ "s-home": 100 }), { v, cx } = m, h = handle(v);
+  room(m);
+  m.draw(); at(m, 100);
+  leave(v, cx); await idle(); m.draw(); v.quick(cx);
+  if (news) append("s-home", "later", "it came while they were away");
+  comeBack(v, cx); await idle();
+  assert.equal(v.at.handle, h);
+  // The first frames: the replies are not laid out, and all there is fits the view.
+  for (let i = 0; i < 3; i++) frame(m, h, 380);
+  assert.deepEqual([h.y, v.at.following], [100, false]);
+  let el;
+  for (let i = 0; i < 3; i++) el = frame(m, h, news ? 2100 : 2000);
+  assert.deepEqual([h.y, v.at.following], [100, false]);
+  assert.ok(!marked(el), "the marker goes once the rows are whole again");
+  assert.equal(Boolean(byId(el, "chat-latest")), news, "Latest is offered for what is new");
+});
+
+test("a reader up in a room finds their place after a chat", async () => {
+  const m = await shown(), { v, cx } = m;
+  room(m);
+  v.openGroup("g1", cx); await idle(); m.draw();
+  const h = v.roomAt.handle;
+  h.view = 400; h.content = 2000; h.y = 1600; v.quick(cx);
+  at(m, 100, h);
+  v.pick("scout", cx); await idle(); m.draw(); v.quick(cx);
+  v.openGroup("g1", cx); await idle();
+  for (let i = 0; i < 3; i++) frame(m, h, 380);
+  for (let i = 0; i < 3; i++) frame(m, h, 2000);
+  assert.deepEqual([h.y, v.roomAt.following], [100, false]);
+});
+
+test("a follower still follows after a switch, and the wheel ends a place being put back", async () => {
+  const m = await shown({ "s-home": 100 }), { v, cx } = m, h = handle(v);
+  m.draw(); at(m, 1600);
+  v.selectChat("c1", cx); await idle(); m.draw();
+  v.selectChat("home", cx); await idle();
+  assert.ok(!marked(frame(m, h, 2000)));
+  assert.ok(v.at.following);
+  at(m, 100);
+  v.selectChat("c1", cx); await idle(); m.draw();
+  v.selectChat("home", cx); await idle();
+  assert.ok(marked(frame(m, h, 380)));
+  R.wheel(v.at, { delta: { x: 0, y: 40 } });
+  assert.ok(!marked(m.draw()));
+});
 
 test("a chat already read is shown at once, where the reader left it", async () => {
   const m = await shown();
@@ -597,16 +690,22 @@ test("in a room too", async () => {
 
 // ---- where the reader is (reading.js) ----
 
-test("only a move up releases; the kept conversations are bounded and let their handles go", async () => {
-  const R = await mod("bots/reading.js");
+test("only the reader's move up releases; the kept conversations are bounded and let their handles go", async () => {
   const h = ScrollHandle.new(), at = R.reading(h);
   assert.equal(R.arrived(at), true, "not laid out yet: at the end");
   h.view = 100; h.content = 500; h.y = 400; R.look(at);
   h.content = 900;
   assert.equal(R.arrived(at), true, "growth");
   h.y = 300;
+  assert.equal(R.arrived(at), true, "moved up by nothing the reader did");
+  h.y = 400; R.look(at);
+  R.wheel(at, { delta: { x: 0, y: 100 } });
+  h.y = 300;
   assert.equal(R.arrived(at), false);
   assert.equal(at.below, true);
+  h.y = 800; R.look(at);
+  assert.equal(at.following, false, "at the end, but not brought there by the reader");
+  R.wheel(at, { delta: { x: 0, y: -100 } });
   h.y = 500; R.look(at);
   assert.equal(at.following, false, "down, but not to the end");
   h.y = 800; R.look(at);
@@ -676,7 +775,7 @@ async function upInARoom(count) {
   draw();
   const h = v.roomAt.handle;
   h.view = 400; h.content = 2000; h.y = 1600; v.quick(cx);
-  h.y = 100; v.quick(cx);
+  at(m, 100, h);
   const add = async (n) => { posts.push(...Array.from({ length: n }, (_, i) => posted(posts.length + i))); await v.loadRoom(); return draw(); };
   return { ...m, add, h };
 }
@@ -716,7 +815,7 @@ for (const added of [20, 60, 150, 300]) {
     const m = await upInARoom(200);
     let el = await m.add(added);
     for (let first = 140; first > 0;) {
-      m.h.y = 12; m.v.quick(m.cx);
+      at(m, 12, m.h);
       el = press(m, el, "room-earlier");
       first = Math.max(0, first - 60);
       assert.equal(postsOf(el)[0], `post ${first}`);
@@ -892,8 +991,7 @@ test("a long turn that still runs keeps its question, its permission card and, o
   await idle();
   el = await readAgain(m);
   assert.match(textOf(el), /#7/);
-  assert.ok(byId(el, "perm-t-scout-home"), "the card is there");
-  assert.match(textOf(byId(el, "chat-latest")), /Needs your answer ↓/);
+  assert.ok(byId(el, "ask-card"), "the card is there, docked above the box");
   el = press(m, el, "chat-latest");
   assert.match(textOf(el), /Step 149 done/);
 });

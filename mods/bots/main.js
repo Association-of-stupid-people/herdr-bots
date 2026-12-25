@@ -12,11 +12,11 @@
 // What a bot is on disk is in bot.js; its files, agents and chats in store.js; workers,
 // Look around and tidying in work.js; the bot view's drawing in panel.js.
 
-import { View, div, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
 import { exec } from "./win.js";
-import { home, appHome, theme, panes, spaces, focused, run, readTextFile, watchFolder, checking, nextCommand, props, shared, setShared, knownAgents, layout, terminals, openOverlay, closeOverlay, notify, pickFolder } from "herdr";
-import { root, uuid, slugify, soulStarter, MEMORY_STARTER, kickoff, templateSoul } from "./bot.js";
+import { home, appHome, theme, panes, spaces, focused, run, readTextFile, watchFolder, checking, nextCommand, props, shared, setShared, knownAgents, layout, terminals, notify, pickFolder } from "herdr";
+import { root, uuid, kickoff } from "./bot.js";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
@@ -27,11 +27,20 @@ import { sawNow } from "./context.js";
 import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton, copyWorked, setupProblems, LEAD, EARLIER, FOOT_SHORT } from "./ui.js";
 import * as Env from "./env.js";
 import { trustFor } from "./trust.js";
-import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog, sureDialog, answered, automationsDialog } from "./nav.js";
+import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, handDialog, importDialog, sureDialog, answered, automationsDialog } from "./nav.js";
 import { renderSidebar, botUndo, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
 import { hangIn, hangState, hangLet, menuIn, menuState, comeBack, handBack } from "./kit.js";
 import * as G from "./groups.js";
 import { poll, partial } from "./stream.js";
+import { startKeeper, forget, trusting, goOn } from "./keeper.js";
+import { createQueue, shouldQueue } from "./queue.js";
+import { queueState } from "./chatqueue.js";
+import { actionState, quoted } from "./chatextras.js";
+import { readUsage } from "./usage.js";
+import { Deck, feedTail, isLive } from "./cards.js";
+import { readAsks, readState, answer as answerAsk, requestKey } from "./asks.js";
+import { askState, askLeft } from "./chatasks.js";
+import { composerState, openDraft, submit, holdWaiting, addFiles, addText, giveBack as intoBox } from "./chatcomposer.js";
 import { composerSays } from "./room.js";
 import { settingsSays, keepFile, keptFile, flushFiles } from "./files.js";
 import * as F from "./folders.js";
@@ -45,7 +54,7 @@ import { importPackage, chooseZip, clipboardImage } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
 const SECTION_ORDER = ["needs_you", "working", "waiting", "planned", "snoozed", "stale", "closed"];
 import { renderBot, CHAT_PAGE } from "./panel.js";
-import { reading, openReading, look, recheck, arrived, follow, keepOlder, older, newerFirst, GAP } from "./reading.js";
+import { reading, openReading, look, catchUp, placed, recheck, arrived, follow, keepOlder, older, newerFirst, GAP, MOST } from "./reading.js";
 
 // What the right panel shows of one bot, before any of it is read (null: says so while it is read).
 const blankPanel = (workers = []) => ({ autos: [], runs: [], results: [], history: null, topics: [], offers: [], tools: [], skills: null,
@@ -56,6 +65,11 @@ const SORTS = [["manual", "Manual"], ["activity", "Agent activity"], ["recent", 
 // How long a piece of work may hang before another takes its place.
 const SAY_AGAIN = 10 * 60000; // the same error text is not notified again before this
 const HANG = { upkeep: 10 * 60000, reload: 30000, load: 30000, read: 10000, room: 30000, act: 60000, background: 25 * 60000 };
+const TOO_FAR = "That message is too far back to show here, or it isn't in this chat any more. Export the chat to read it.";
+// A search hit's message: its item, or an answer's part.
+const isHit = (id) => (i) => i.id === id || String(i.id).startsWith(`${id}-`);
+// Where lines are missing between what was kept and what was just read.
+const gapBefore = (x) => ({ id: `gap-${x.id}`, kind: "note", text: GAP, at: x.at });
 const NOTE_MS = 30000; // an error line goes away by itself
 const ANSWER_MS = 60000; // an idle agent has had this long to show a message it was sent
 const flat = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
@@ -66,6 +80,11 @@ const watched = (p) => slashed(p).replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\
 // What of a bot's folder is drawn, and what is known not to be: what Herdr writes itself or keeps for
 // the agent. Anything else reads everything again: a spare read is better than a missed change.
 const FOLLOW_GAP = 1000; // between two reads of the chat on screen while it is being written to
+// A session file may be written after its chat's status says idle, by how much is not known: the looks
+// for the reply go on for a while after a turn. In any case for the first LATE_SURE, then only while the
+// conversation doesn't end in a reply or one is still previewed.
+const LATE = 90000, LATE_SURE = 5500, LATE_SOON = 10000, SOON_GAP = 1500, LATE_GAP = 5000;
+const PREVIEW_GAP = 1000; // a reply being written draws the view no sooner than this after its last draw
 const DRAWN_OF_A_BOT = new Set(["bot.json", "soul.md", "memory.md", "tools.json", "avatar.png", "items", "automations", "workers", "memory", ".claude/skills",
   "requests", "outbox"]); // what it asked for leaves these when it is done, and the answer is kept elsewhere
 const NOT_DRAWN_OF_A_BOT = new Set(["claude.md", "agents.md", "bots.md", "projects.md", "items.md", "uploads", ".claude", ".claude/settings.json", ".claude/settings.local.json"]);
@@ -119,7 +138,7 @@ export default class Bots extends View {
     this.idle = {}; this.was = {}; this.wasChat = {}; this.running = {};
     if (this.role === "sidebar") {
       setShared("bots.sidebar", shared("layout"));
-      cx.timer.every(500, (cx) => this.fit(cx)); // the section grows and shrinks with what it shows
+      cx.timer.every(500, (cx) => { this.fit(cx); this.askKinds(cx); }); // the section grows and shrinks with what it shows
       cx.timer.every(2000, (cx) => cx.spawn((cx) => this.refreshFolders(cx))); // the file is outside the watched folder
       this.listen(cx);
     }
@@ -145,6 +164,9 @@ export default class Bots extends View {
     cx.timer.every(30000, (cx) => this.upkeep(cx));
     this.trustTries = {}; this.trustNext = {}; this.bypassSaid = {}; // by terminal
     this.asks ??= {}; // the sidebar has no view of its own to keep them in
+    // Messages waiting their turn, and the one copy that sends them and keeps permission hooks waiting.
+    this.queue = createQueue({ send: (b, text, chat, opts) => this.sendTo(b, text, chat, opts) });
+    this.keeper = startKeeper(cx, { rank: this.role === "sidebar" ? 2 : 1, bots: () => this.bots, queue: this.queue });
     cx.timer.every(2000, (cx) => { if (this.leads()) { this.watchBots(cx); this.autoTrust(cx); } });
   }
 
@@ -176,6 +198,25 @@ export default class Bots extends View {
     if (flights[key] && now - flights[key].at < ms) return null;
     const f = (flights[key] = { at: now });
     return { mine: () => flights[key] === f, done: () => { if (flights[key] === f) delete flights[key]; } };
+  }
+
+  // A blocked terminal may be asking a question, not for an approval: only hc says which. Read as it
+  // blocks, and now and then while it stays so (one dialog can follow another).
+  askKinds(cx) {
+    const known = (this.asksWhat ??= {}); // by terminal: { at, question, plan }
+    const blocked = new Set(terminals().filter((t) => t.state === "live" && t.labels?.bot && S.statusAt(t) === "blocked").map((t) => t.address));
+    for (const a of Object.keys(known)) if (!blocked.has(a)) delete known[a];
+    for (const a of blocked) {
+      if (known[a] && Date.now() - known[a].at < 15000) continue;
+      const had = (known[a] = { at: Date.now(), question: known[a]?.question ?? false, plan: known[a]?.plan ?? false });
+      cx.spawn(async (cx) => {
+        const state = await readState(a).catch(() => null);
+        const question = state?.kind === "question", plan = !question && /^approve plan\b/i.test(state?.msg ?? "");
+        if (known[a] !== had || (had.question === question && had.plan === plan)) return;
+        Object.assign(had, { question, plan });
+        cx.notify();
+      });
+    }
   }
 
   // Changes on disk. A watch that fails is started again, ever more slowly.
@@ -455,7 +496,8 @@ export default class Bots extends View {
     });
   }
 
-  leads() { return this.role === "sidebar" || (this.role === "panel" && shared("bots.sidebar") !== shared("layout")); }
+  // One copy does what is done for every bot (keeper.js): the sidebar's where there is one.
+  leads() { return Boolean(this.keeper?.leads()); }
 
   // One read at a time; whoever asks during it gets one more read after it.
   // `only`: what changed on disk (changedIn); null reads everything. `quiet`: asked by the folder
@@ -567,7 +609,7 @@ export default class Bots extends View {
     const listed = await S.listDirs(this.bots.flatMap((b) => ["requests", "automations", "outbox", "workers", "items"].map((f) => `${b.home}/${f}`)));
     for (const b of this.bots) {
       if (lost()) return;
-      if (await S.gone(b)) continue; // deleted since the list was read
+      if (await S.isDeleted(b)) continue; // deleted since the list was read
       const open = { name: `bots.open-${b.slug}` }, holds = (folder) => listed?.get(`${b.home}/${folder}`)?.length !== 0;
       try {
         for (const d of holds("requests") ? await W.processRequests(b, this.bots) : []) if (d.kind === "offer") notify({ title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
@@ -584,6 +626,7 @@ export default class Bots extends View {
       try { if (holds("outbox")) await Mail.deliverOutbox(b, this.bots); } catch {}
       try { await Mail.settleRequests(b, this.bots); } catch {}
       try { await Mail.flush(b); } catch {}
+      try { await Mail.tidy(b); } catch {}
       try { if (holds("workers")) await W.tickWorkers(b, projects); } catch {}
       // Items closed too early go back before the journal hears of them; waits nothing ends; finished chats.
       try {
@@ -628,23 +671,14 @@ export default class Bots extends View {
 
   // A chat that stopped at its usage limit goes on by itself once the limit has reset.
   async continueLimited(b) {
-    const all = shared("bots.limit") ?? {}, l = all[b.slug];
-    if (!l) return;
-    if (l.reset == null || Date.now() < l.reset) return;
-    if (!l.continued && !b.paused && !(l.failed && Date.now() > l.reset + 600000)) {
-      // Marked once it is sent (or may be): a send that failed is tried again.
-      const mark = () => setShared("bots.limit", { ...(shared("bots.limit") ?? {}), [b.slug]: { ...l, continued: true } });
-      try { await this.sendTo(b, "[Herdr limit]\nContinue where you left off.", l.chat); }
-      catch (e) {
-        if (e?.unsure) { mark(); throw e; }
-        // Tried again until a while after the reset, and told once.
-        setShared("bots.limit", { ...(shared("bots.limit") ?? {}), [b.slug]: { ...l, failed: true } });
-        if (l.failed) return;
-        throw e;
-      }
-      mark();
-    } else if (Date.now() > l.reset + 600000) { const { [b.slug]: _gone, ...rest } = all; setShared("bots.limit", rest); }
+    const l = (shared("bots.limit") ?? {})[b.slug];
+    if (!l || l.reset == null || Date.now() < l.reset) return;
+    if (Date.now() <= l.reset + 600000 && (l.continued || b.paused)) return; // nothing to do, and no lock for it
+    // Looked at again and marked under a lock: two copies can both lead for a moment (keeper.js).
+    await S.locked(`limit-${b.slug}`, () => this.goOnAfterLimit(b));
   }
+  // What it does, and what a sender that died leaves, is keeper.js's.
+  goOnAfterLimit(b) { return goOn(b, (text, chat) => this.sendTo(b, text, chat)); }
 
   // Look around or a tidy-up: a run of its own, once at a time per bot, whichever copy asks.
   background(b, kind, cx) {
@@ -655,9 +689,11 @@ export default class Bots extends View {
     cx.spawn(async (cx) => {
       const lock = `${S.stateDir(b)}/${kind}.lock`;
       const what = kind === "look" ? "Look around" : "Tidy-up";
+      let ours = false;
       try {
-        await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +20 -exec rmdir {} \; 2>/dev/null; true', "sh", S.stateDir(b), lock]);
-        if ((await exec("mkdir", [lock])).code !== 0) return; // another copy is at it
+        await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +20 -exec rmdir {} \\; 2>/dev/null; true', "sh", S.stateDir(b), lock]);
+        ours = (await exec("mkdir", [lock])).code === 0;
+        if (!ours) return; // another copy is at it
         if (kind === "look") {
           const r = await W.lookAround(b);
           if (r.added && b.notify?.needs !== false) notify({ title: `${b.name} has ${r.added === 1 ? "a suggestion" : `${r.added} suggestions`}`, action: { name: `bots.open-${b.slug}` } });
@@ -676,7 +712,7 @@ export default class Bots extends View {
         }
       }
       finally {
-        try { await exec("rmdir", [lock]); } catch {}
+        if (ours) { try { await exec("rmdir", [lock]); } catch {} }
         if (turn.mine()) { delete this.running[b.slug]; turn.done(); }
         if (this.role === "panel") await this.reloadPanel(cx);
         cx.notify();
@@ -727,7 +763,8 @@ export default class Bots extends View {
         if (c.id !== S.HOME && !b.paused) { try { await C.sideFailed(b, c, items[from], tail); } catch (e) { this.couldNot(b, `A side chat's turn failed and its Home Chat couldn't be told: ${e?.message ?? e}`); } }
         const limit = tail.find((i) => i.kind === "limit"), said = [...tail].reverse().find((i) => i.kind === "text");
         const limits = shared("bots.limit") ?? {};
-        if (limit) setShared("bots.limit", { ...limits, [b.slug]: { chat: c.id, reset: limit.reset, window: limit.window, at: Date.now(), continued: false } });
+        // (The same limit again, from a second copy that leads for a moment, is not armed again.)
+        if (limit) { if (limits[b.slug]?.chat !== c.id || limits[b.slug].reset !== limit.reset) setShared("bots.limit", { ...limits, [b.slug]: { chat: c.id, reset: limit.reset, window: limit.window, at: Date.now(), continued: false } }); }
         else if (limits[b.slug]?.chat === c.id && said) { const { [b.slug]: _gone, ...rest } = limits; setShared("bots.limit", rest); }
         if (said) {
           const text = clip(`${c.id === S.HOME ? "" : `${c.title} · `}${said.text}`, 60);
@@ -841,7 +878,8 @@ export default class Bots extends View {
     const turn = key ? this.take(key, HANG.act) : null;
     if (key && !turn) return;
     cx.spawn(async (cx) => {
-      try { await work(); this.note = null; } catch (e) { this.failed("", e, cx); }
+      // (`work` takes this task's context when it draws after waiting.)
+      try { await work(cx); this.note = null; } catch (e) { this.failed("", e, cx); }
       finally { turn?.done(); }
       await this.reload(cx);
     });
@@ -1221,7 +1259,10 @@ export default class Bots extends View {
     this.panelSeqBy = {}; // slug -> the read that is in panelBy
     this.panelFor = null; this.fields = {}; // whose the panel's fields are, and what was typed in the others'
     this.turns = {}; // turn id -> its steps are shown
-    this.asks = {}; this.perms = {}; this.firstSeen = {}; // what its agents ask in their terminals, by terminal
+    this.asks = {}; this.firstSeen = {}; // what its agents ask in their terminals, by terminal
+    this.asking = askState(cx); this.askList = []; // the card docked above the box, and what it may show
+    this.queueUi = queueState(cx); this.queueSeen = null; // the strip of waiting messages
+    this.acted = actionState(); // which message was just copied
     this.disk = ""; // the shown file as last read or saved
     this.items = []; // the conversation, from the agent's own session
     this.pending = []; // sent, not yet in the session: { text, base, at }
@@ -1232,7 +1273,7 @@ export default class Bots extends View {
     // not yet seen), a room's id, "slug#item", "slug/soul" or "slug/memory".
     this.lastChat = {}; // slug -> the chat last shown for it
     this.viewId = uuid(); this.drafted = new Set(); // what this view tells care.js it holds
-    this.drafts = {}; this.waiting = {}; this.roomDrafts = {}; this.replyDrafts = {}; this.fileDrafts = {};
+    this.waiting = {}; this.replyDrafts = {}; this.fileDrafts = {};
     this.switched = {}; // "slug/key" -> { value, n }: a switch pressed and not yet written
     this.saving = {}; // slug -> the last of its switch writes: they go one after another
     this.startingAt = {}; // terminal -> since when its agent hasn't reported
@@ -1245,7 +1286,11 @@ export default class Bots extends View {
     this.msg.on("paste_other", (_e, cx) => this.pasteImage(cx));
     this.msg.set_auto_grow(1, 10);
     this.msg.on("submit", (e, cx) => { if (!e?.shift) this.sendMsg(cx); });
-    this.typing(this.msg, "msg");
+    // The box with its drafts, attachments and "@" and "/" menus (chatcomposer.js). It hears the typing.
+    this.box = composerState(cx, { area: this.msg, same: () => this.typedDrawn?.msg === this.typedSays("msg"), sources: () => this.menuSources() });
+    (this.typedParts ??= new Set()).add("msg");
+    this.modelMenu = menuState(cx); // the agent and model chip's
+    this.replyMenu = menuState(cx); // who answers in a room
     this.reply = TextareaState.new({ placeholder: "Reply, or add a comment…", value: "" });
     this.reply.on("focus", (_e, cx) => { this.replyFocused = true; cx.notify(); });
     this.reply.on("blur", (_e, cx) => { this.replyFocused = false; cx.notify(); });
@@ -1255,7 +1300,10 @@ export default class Bots extends View {
     this.roomMsg = TextareaState.new({ placeholder: "Message the group, @ to mention a bot", value: "" });
     this.roomMsg.set_auto_grow(1, 8);
     this.roomMsg.on("submit", (e, cx) => { if (!e?.shift) this.postRoom(cx); });
-    this.typing(this.roomMsg, "roomMsg");
+    // The room's box: the same, with the group's members to mention and no commands.
+    this.roomBox = composerState(cx, { area: this.roomMsg, same: () => this.typedDrawn?.roomMsg === this.typedSays("roomMsg"), sources: () => this.roomSources() });
+    this.roomMsg.on("paste_other", (_e, cx) => this.pasteImage(cx, this.roomBox));
+    (this.typedParts ??= new Set()).add("roomMsg");
     this.memAdd = InputState.new({ placeholder: "Remember something new…", value: "" });
     this.typing(this.memAdd, "memAdd");
     this.memAdd.on("submit", (_e, cx) => { const b = this.bot, text = this.memAdd.value().trim(); if (b && text) { this.memAdd.set_value(""); this.factPage = Infinity; this.act(cx, () => M.addFact(b, text)); } });
@@ -1272,7 +1320,7 @@ export default class Bots extends View {
     this.sFocus = InputState.new({ placeholder: "What to look for (optional)", value: "" });
     this.typing(this.sFocus, "settings");
     // Which field of Settings, Memory or Soul has the keyboard: it wears the accent border.
-    for (const name of ["editor", "sName", "sFocus", "sTidyAt", "toolIn", "memAdd", "factInput", "msg", "roomMsg"]) {
+    for (const name of ["editor", "sName", "sFocus", "sTidyAt", "toolIn", "memAdd", "factInput"]) {
       this[name].on("focus", (_e, cx) => { this.writing = name; cx.notify(); });
       this[name].on("blur", (_e, cx) => { if (this.writing === name) this.writing = null; cx.notify(); });
     }
@@ -1286,11 +1334,13 @@ export default class Bots extends View {
       } catch {}
       cx.notify();
     });
-    this.anim = this.inView ? 0 : 1; // 1 once the view has come in (a tab is always in)
+    // 1 once the view has come in (a tab is always in). One that was left open is in already, unless a
+    // pick is about to bring it in.
+    this.anim = !this.inView || (viewOpen() && !(Date.now() - shared("bots.pick")?.n < 15000)) ? 1 : 0;
     this.swapped = 1; // 1 once the right panel's content has come in
     cx.timer.every(100, (cx) => this.quick(cx));
     cx.timer.every(1500, (cx) => this.slow(cx));
-    this.streamed = {}; // "slug/chat" -> the version of its reply being written that was drawn last
+    this.streamed = {}; // "slug/chat" -> its reply being written: { version, shows, since, due }
     cx.timer.every(200, (cx) => this.streamShown(cx));
     // Keys ("bots.new") and the answers of the confirm dialogs this copy opened.
     cx.spawn(async (cx) => {
@@ -1319,9 +1369,6 @@ export default class Bots extends View {
         else if (c === "giveme" && picked.length === 1) this.reassign(mb, picked[0], "owner", cx);
         else if (c === "pickitem" && picked.length === 1) this.pickItem(mb, picked[0], null, cx);
         else if (c.startsWith("giveto-") && picked.length === 1) this.reassign(mb, picked[0], this.bots.find((x) => x.slug === c.slice(7)), cx);
-        // Its group's reply mode, from the Replies menu.
-        const asked = this.replies?.id === shared("bots.replies") ? (this.groups ?? []).find((x) => x.id === this.replies?.group) : null;
-        if (c.startsWith("reply-") && asked) { const key = c.slice(6); this.act(cx, () => G.setReply(asked, key === "all" ? { kind: "all" } : key === "mentions" ? { kind: "mentions" } : { kind: "bot", bot: key })); }
         // The next menu opens where the last one was: in the view whose menu asked for it.
         if (c.startsWith("closed-") && (this.hung.chain || !this.leadsElsewhere())) {
           const [slug, page] = c.slice(7).split("~"), cb = this.bots.find((x) => x.slug === slug);
@@ -1350,7 +1397,11 @@ export default class Bots extends View {
   quick(cx) {
     if (Date.now() - (this.publishedAt ?? 0) > 20000) this.publishView();
     if (this.noteText && !this.note) { this.noteText = null; cx.notify(); }
-    if (look(this.room ? this.roomAt : this.at)) cx.notify();
+    const at = this.room ? this.roomAt : this.at;
+    if (placed(at)) cx.notify(); // a reader's place is back where they left it
+    if (look(at)) cx.notify();
+    // A follower the layout left short of the end (the newest lines under the composer) is taken back.
+    if (catchUp(at)) cx.notify();
     const justOpened = this.inView && !this.wasOpen;
     if (this.inView) {
       const open = shared("bots.view") === true, f = focused();
@@ -1364,8 +1415,12 @@ export default class Bots extends View {
         else if (!this.focusTerm && f.terminal && panes().some((p) => p.terminal === f.terminal)) this.focusTerm = f.terminal;
       }
       this.wasOpen = open;
+      // Shown again without a pick: it comes in here.
+      if (open && justOpened && !this.anim && !this.leaving) this.enter(cx);
     }
     this.takeAnswer(cx);
+    // A read back that Herdr cut off ends in no code of its own.
+    if (this.seek?.began && !this.seek.read && Date.now() - this.seek.began > HANG.load) { this.seek = null; this.note = TOO_FAR; cx.notify(); }
     const ran = shared("bots.ran");
     if (ran && ran.at !== this.ranAt) { this.ranAt = ran.at; this.reload(cx, new Map([[ran.slug, new Set()]])); }
     this.followFile(cx);
@@ -1378,12 +1433,14 @@ export default class Bots extends View {
     // The same bot, already in view: only what its panel shows changes. Else the view comes in afresh.
     const same = !justOpened && this.anim === 1 && !pick.room && !this.room && pick.slug === this.sel;
     if (pick.room) this.openGroup(pick.room, cx);
-    else if (pick.slug) { this.takeDraft(pick); this.pick(pick.slug, cx, pick.chat, pick.side, pick); }
+    else if (pick.slug) { this.takeAlong(pick, cx); this.pick(pick.slug, cx, pick.chat, pick.side, pick); }
     if (same) this.swap(cx); else this.enter(cx);
   }
 
-  takeDraft({ slug, chat, draft }) {
-    if (draft) this.drafts[`${slug}/${chat}`] = draft;
+  // What comes along with a pick: a fork's words for its box, and the message a search hit is at.
+  takeAlong({ slug, chat, draft, message }, cx) {
+    this.seek = message ? { slug, chat, id: message } : null;
+    if (draft) addText(this.box, this.bots.find((x) => x.slug === slug) ?? { slug, home: `${root(home())}/${slug}` }, chat, draft, cx);
   }
 
   // The view comes in with a short fade and rise, and leaves with a shorter fade before the app is shown again.
@@ -1427,6 +1484,7 @@ export default class Bots extends View {
             } else if (!S.asksTrust(screen)) this.trustNext[a] = Date.now() + 4000;
             else {
               this.trustNext[a] = Date.now() + 15000; // not allowed: a space may be opened later
+              trusting(a, true); // no card asks the person the same meanwhile
               const did = await trustFor(b, t, projects);
               if (did === true) { delete this.asks[a]; delete this.trustNext[a]; cx.notify(); }
               else if (did === false) { this.trustTries[a] = (this.trustTries[a] ?? 0) + 1; this.trustNext[a] = Date.now() + 4000; }
@@ -1440,7 +1498,7 @@ export default class Bots extends View {
             this.trustTries[a] = (this.trustTries[a] ?? 0) + 1;
             if (this.trustTries[a] >= 2) this.note = `Couldn't answer ${b.name}'s trust question: ${e?.message ?? e}`;
           }
-          finally { turn.done(); }
+          finally { trusting(a, false); turn.done(); }
         });
       }
     }
@@ -1455,22 +1513,32 @@ export default class Bots extends View {
   // New lines are picked up as they are written: while the shown chat works, the folder of its
   // session file is watched, which starts no program until something is written there. (The read
   // every 1.5 s stays: a watch may miss.)
-  // Only the chat on screen, and only while it works: the first write after a quiet second is read at
-  // once, then at most one read a second while writes go on (the last of them when its second is up), and
-  // one as the turn ends.
+  // Only the chat on screen: while it works, the first write after a quiet second is read at once, then
+  // at most one read a second while writes go on (the last of them when its second is up). One as the turn
+  // ends, and then, while the reply may still be on its way (`awaits`), looks at a slow rhythm.
   followFile(cx) {
     const b = this.room ? null : this.bot;
     const shown = b && (!this.inView || viewOpen()) && S.driverOf(b) === "claude";
     const path = shown ? slashed(S.sessionPath(S.chatOf(b, this.chat).session) ?? "") : "";
-    const on = path && ["working", "starting", "blocked"].includes(S.statusOf(b, this.chat));
+    const busy = path && ["working", "starting", "blocked"].includes(S.statusOf(b, this.chat));
+    // The turns seen, by session file: `since` one ended (0: going on). One that ended while another
+    // chat was shown is taken to have ended when this one is back.
+    const turns = (this.turnsSeen ??= new Map());
+    let turn = turns.get(path);
+    if (busy) turns.set(path, (turn = { since: 0 }));
+    else if (turn && !turn.since) { turn.since = Date.now(); turn.ending = true; }
+    // Shown only now (just opened, the app just started): its turn may have ended a moment ago.
+    else if (!turn && path && path !== this.followPath && S.statusOf(b, this.chat) != null) turns.set(path, (turn = { since: Date.now(), opened: true }));
+    this.followPath = path;
+    if (!busy && turn && !turn.ending && !this.awaits(b, turn)) { turns.delete(path); turn = null; }
+    const on = busy || Boolean(turn);
     let w = this.followed;
     if (w && (w.path !== path || !on)) {
-      if (w.path === path && this.reads()) return; // the read for its end waits for the one going on
-      w.stopped = true; w.wait?.cancel?.(); this.followed = null;
-      if (w.path === path) this.loadChat(cx);
-      w = null;
+      w.stopped = true; w.wait?.cancel?.(); w = this.followed = null;
     }
     if (!on) return;
+    const late = () => { if (!this.reads() && Date.now() - (this.readAt ?? 0) >= (Date.now() - turn.since < LATE_SOON ? SOON_GAP : LATE_GAP)) this.loadChat(cx, true); };
+    if (!busy && turn.opened) return late(); // read for, not watched: nothing says its file is being written
     if (!w) {
       w = this.followed = { path, more: false };
       // (`sh` may name the file its own way: only the project folder's and the file's names are taken from it.)
@@ -1487,7 +1555,18 @@ export default class Bots extends View {
         } catch {} // the read every 1.5 s is still there
       });
     }
+    if (turn.ending) { if (!this.reads()) { turn.ending = false; this.loadChat(cx); } return; } // as the turn ends
+    if (!busy) late();
     this.readWritten(cx, w);
+  }
+  // Whether the reply to the turn that ended may still be on its way to the session file.
+  awaits(b, turn) {
+    const age = Date.now() - turn.since;
+    if (age < LATE_SURE) return true;
+    if (age >= LATE) return false;
+    const last = this.items.at(-1);
+    const answered = last && (["text", "limit", "error"].includes(last.kind) || (last.kind === "note" && last.text === "Interrupted"));
+    return !answered || partial(b, this.chat, this.items).length > 0;
   }
   readWritten(cx, w) {
     if (!w.more || this.reads() || Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) return;
@@ -1515,15 +1594,26 @@ export default class Bots extends View {
     if (S.driverOf(b) !== "claude") return;
     // A room's turn is not over until the room has posted its reply.
     const busy = ["working", "starting", "blocked"].includes(S.statusOf(b, chat)) || room?.since != null;
-    if (!busy && !partial(b, chat).length) return;
-    const key = `${b.slug}/${chat}`, turn = this.take(`stream-${key}`, HANG.read);
+    const key = `${b.slug}/${chat}`; // (`due`: what was let go is not yet off the screen)
+    if (!busy && !partial(b, chat).length && !this.streamed[key]?.due) return;
+    const turn = this.take(`stream-${key}`, HANG.read);
     if (!turn) return;
     cx.spawn(async (cx) => {
       try {
-        const version = await poll(b, chat, items, { busy, room });
-        if (version === this.streamed[key]) return;
-        this.streamed[key] = version;
-        if (partial(b, chat, items, room).length) this.newBelow(at); // a reader at the end goes with it
+        const version = await poll(b, chat, items, { busy, room, closed: S.statusOf(b, chat) == null });
+        const seen = (this.streamed[key] ??= {});
+        if (version !== seen.version) {
+          seen.version = version;
+          // Only what is drawn: the number also changes when nothing on screen does.
+          const list = partial(b, chat, items, room), shows = JSON.stringify(list.map((m) => [m.id, m.text, m.before]));
+          if (shows === seen.shows) return;
+          Object.assign(seen, { shows, since: Date.now(), due: true });
+          if (list.length) this.newBelow(at); // a reader at the end goes with it
+        }
+        if (!seen.due) return;
+        if (this.drewAt > seen.since) { seen.due = false; return; } // a draw since then has it
+        if (Date.now() - (this.drewAt ?? 0) < PREVIEW_GAP) return; // one of the next looks draws it
+        seen.due = false;
         cx.notify();
       } catch {} // no preview: the reply arrives whole
       finally { turn.done(); }
@@ -1536,7 +1626,7 @@ export default class Bots extends View {
     const said = [];
     for (let n = this.roomItems.length - 1; n >= 0 && said.length < 20; n--) {
       const m = this.roomItems[n];
-      if (m.author?.bot === slug) said.push({ text: m.text, at: m.at, ...(m.line ? { line: true } : {}) });
+      if (m.author?.bot === slug) said.push({ text: G.saidIn(m), at: m.at, ...(m.line ? { line: true } : {}), ...(m.partial ? { partial: true } : {}) });
     }
     return { said, since: open.length ? Math.min(...open) : null };
   }
@@ -1552,6 +1642,8 @@ export default class Bots extends View {
     if (this.room) { this.slowRoom(cx); return; }
     const b = this.bot;
     if (!b) return;
+    this.readQueue(b, this.chat, cx); // another window may have sent or queued
+    this.readMeter(b, cx);
     const st = S.statusOf(b, this.chat);
     const live = new Set();
     let reading = false;
@@ -1560,7 +1652,6 @@ export default class Bots extends View {
       live.add(a);
       if (s === "starting") this.startingAt[a] ??= Date.now(); else delete this.startingAt[a];
       if (s !== "starting" && s !== "blocked") { delete this.firstSeen[a]; if (this.asks[a]) { delete this.asks[a]; cx.notify(); } }
-      if (s !== "blocked" && this.perms[a]) { delete this.perms[a]; cx.notify(); }
       if (s !== "starting" && s !== "blocked") continue;
       if (S.driverOf(b) !== "claude") continue;
       this.firstSeen[a] ??= Date.now();
@@ -1577,15 +1668,13 @@ export default class Bots extends View {
           // "blocked". "other": anything else an agent that stays "starting" is asking.
           const ask = S.asksTrust(screen) && (await S.mayAskTrust(a)) ? "trust" : S.asksBypass(screen) ? "bypass" : s === "starting" && Date.now() - since > 6000 ? "other" : null;
           if (ask !== (this.asks[a] ?? null)) { if (ask) { this.asks[a] = ask; this.newBelow(); } else delete this.asks[a]; cx.notify(); }
-          const asked = s === "blocked" && !ask ? S.promptOf(screen) : undefined;
-          if (asked === undefined) delete this.perms[a];
-          else if (asked !== this.perms[a]) { this.perms[a] = asked; this.newBelow(); cx.notify(); }
-        } catch {} // the card then only offers its terminal
+        } catch {} // the docked card still says what hc knows
         finally { turn.done(); }
       });
     }
     for (const a of Object.keys(this.asks)) if (!live.has(a)) delete this.asks[a];
-    for (const a of Object.keys(this.perms)) if (!live.has(a)) delete this.perms[a];
+    this.readDock(cx, [[b, this.askers(b)]]);
+    this.askKinds(cx); // what the Home panel says each one waits for
     // Blocked terminals are counted by their status already (needs()).
     const quiet = this.askers(b).filter((t) => S.statusAt(t) === "blocked").map((t) => t.address);
     const n = Object.keys(this.asks).filter((a) => !quiet.includes(a)).length, was = shared("bots.ask");
@@ -1600,9 +1689,61 @@ export default class Bots extends View {
     if (this.loadedKey === key) this.unreadFrom = null;
     else if (this.unreadFrom?.key !== key) this.unreadFrom = { key, since: Date.now() };
     else if (this.readError?.key !== key && Date.now() - this.unreadFrom.since > HANG.load) { this.readError = { key, text: "Reading the conversation is taking long. Herdr keeps trying." }; cx.notify(); }
-    // (One just made for a write does for this one: only the time it has worked is drawn.)
-    if (this.followed && st === this.lastSt && !this.pending.length && Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) cx.notify();
-    else if (!this.reads() && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)) this.loadChat(cx);
+    // (A read just made for a write does for this one: only the time it has worked is drawn, and not
+    // right after the view was, which showed it.)
+    if (this.followed && ["working", "starting", "blocked"].includes(st) && st === this.lastSt && !this.pending.length && Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) {
+      if (Date.now() - (this.drewAt ?? 0) >= FOLLOW_GAP) cx.notify();
+    } else if (!this.reads() && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)) this.loadChat(cx);
+  }
+
+  // The room's members with their terminal of it.
+  roomAskers(g) {
+    const chat = G.roomChat(g);
+    return g.members.map((slug) => this.bots.find((b) => b.slug === slug)).filter(Boolean).map((b) => [b, [S.term(b, chat)].filter(Boolean)]);
+  }
+
+  // What agents ask in these terminals ([[bot, its terminals]]), for the card docked above the box
+  // (chatasks.js). Read while one is blocked or starting; what was answered elsewhere goes then too.
+  readDock(cx, who) {
+    // Words typed for a request that waits no more go to that chat's box, never to another question.
+    const left = (asks) => {
+      // A request has ended when its terminal is gone, or was looked at and no longer waits, or now
+      // asks something else. Those of other chats were not looked at.
+      const looked = new Map(who.flatMap(([, terms]) => terms.map((t) => [t.address, S.statusAt(t)])));
+      const live = new Set(terminals().filter((t) => t.state === "live").map((t) => t.address));
+      const ended = (ask) => !live.has(ask.terminal) || (looked.has(ask.terminal) && (!["blocked", "starting"].includes(looked.get(ask.terminal)) || asks.some((x) => x.terminal === ask.terminal)));
+      for (const [b] of who) for (const { ask, text } of askLeft(this.asking, asks, b.slug, ended)) this.giveBackTo(b, ask.chat ?? S.HOME, text, cx);
+    };
+    const waiting = who.filter(([, terms]) => terms.some((t) => ["blocked", "starting"].includes(S.statusAt(t))));
+    if (!waiting.length) {
+      left([]);
+      if (this.askList.length) { this.askList = []; cx.notify(); }
+      return;
+    }
+    const turn = this.take("asks", HANG.read);
+    if (!turn) return;
+    cx.spawn(async (cx) => {
+      try {
+        const lists = await Promise.all(waiting.map(([b]) => readAsks(b, [], this.askList.filter((x) => x.bot === b.slug))));
+        if (!turn.mine()) return;
+        const asks = lists.flat(), was = this.askList.map(requestKey).join();
+        this.askList = asks;
+        left(asks);
+        if (asks.map(requestKey).join() !== was) cx.notify();
+      } catch {} // the card stays as it was
+      finally { turn.done(); }
+    });
+  }
+
+  // A choice on the docked card. The trust question is answered the way it is here.
+  async answerDock(ask, choice, cx) {
+    if (ask.kind === "trust") {
+      const yes = ask.options.find((o) => o.key === choice.option)?.does === "allow";
+      return this.answerTrust(ask.terminal, yes, cx) ? { ok: true } : { ok: false, busy: true };
+    }
+    const b = this.bots.find((x) => x.slug === ask.bot);
+    if (!b) return { ok: false, stale: true };
+    return answerAsk(b, ask, choice);
   }
 
   // A sent message must not stay a faint bubble for ever: when its agent ended, or sits idle
@@ -1627,7 +1768,7 @@ export default class Bots extends View {
     }
     if (!back.length) return;
     this.pending = this.pending.filter((p) => !back.includes(p));
-    this.giveBack(`${b.slug}/${this.chat}`, back.map((p) => p.text).join("\n"));
+    this.giveBack(b, this.chat, back.map((p) => p.text).join("\n"), cx);
     this.note = why; this.goneAt = null;
     cx.notify();
   }
@@ -1647,11 +1788,25 @@ export default class Bots extends View {
     });
   }
 
-  // Puts a text back where it was typed: in the box, or in that chat's draft.
-  giveBack(key, text) {
-    const joined = (have) => (have ? `${text}\n${have}` : text);
-    if (key === `${this.sel}/${this.chat}`) this.msg.set_value(joined(this.msg.value()));
-    else { this.drafts[key] = joined(this.drafts[key]); this.noteDraft(key, true); }
+  // Puts words that did not go back into the box of the chat they were written in.
+  giveBack(b, chat, text, cx) {
+    if (b.slug === this.sel && chat === this.chat) this.showBox(cx);
+    else this.noteDraft(`${b.slug}/${chat}`, true);
+    intoBox(this.box, b, chat, text, cx);
+  }
+  // The same for words typed on a card, whose chat may be a room's.
+  giveBackTo(b, chat, text, cx) {
+    const g = (this.groups ?? []).find((x) => G.roomChat(x) === chat);
+    if (!g) return this.giveBack(b, chat, text, cx);
+    intoBox(this.roomBox, G.boxOfRoom(g), "room", text, cx);
+  }
+  // The box of the room on screen (none while the group isn't read).
+  showRoomBox(cx) { openDraft(this.roomBox, this.group ? G.boxOfRoom(this.group) : null, "room", cx); }
+  roomSources() {
+    const g = this.group;
+    if (!g) return {};
+    const members = g.members.map((s) => this.bots.find((b) => b.slug === s)).filter(Boolean);
+    return { agent: null, bots: [...members, { slug: "everyone", name: "everyone" }], items: [], chats: [], folders: [], commands: false };
   }
   // Chats that hold typed or unseen words, and the one each view has selected: care.js closes neither.
   noteDraft(key, has) {
@@ -1673,16 +1828,17 @@ export default class Bots extends View {
   stash() {
     if (!this.sel) return;
     const key = `${this.sel}/${this.chat}`;
-    this.drafts[key] = this.msg.value(); this.waiting[key] = this.pending;
+    this.waiting[key] = this.pending;
     this.lastChat[this.sel] = this.chat;
     this.lookAt(this.sel, this.chat);
-    this.noteDraft(key, this.msg.value().trim() || this.pending.length);
+    // (The box writes its own draft; this only keeps the chat from being closed.)
+    this.noteDraft(key, this.msg.value().trim() || this.box.draft.attachments.length || this.pending.length);
     this.keepReply();
     this.keepChat();
   }
-  unstash() {
+  unstash(cx) {
     const key = `${this.sel}/${this.chat}`;
-    this.msg.set_value(this.drafts[key] ?? ""); this.pending = this.waiting[key] ?? [];
+    this.pending = this.waiting[key] ?? [];
     for (const p of this.pending) p.after = this.loadSeq ?? 0;
     this.goneAt = null;
     this.noteDraft(key, false);
@@ -1690,6 +1846,88 @@ export default class Bots extends View {
     this.lookAt(this.sel, this.chat);
     this.showPanel();
     this.openChat();
+    this.showBox(cx);
+  }
+  // The box of the chat on screen: what was left in it comes back. Nothing to do while it is open.
+  showBox(cx) {
+    if (!this.sel) return;
+    openDraft(this.box, this.bot, this.chat, cx);
+    if (this.bot) this.readQueue(this.bot, this.chat, cx);
+  }
+  // What waits in a chat's queue, for the strip above its box.
+  readQueue(b, chat, cx) {
+    cx.spawn(async (cx) => {
+      let q;
+      try { q = await this.queue.list(b, chat); } catch { return; }
+      const key = `${b.slug}/${chat}`;
+      if (key !== `${this.sel}/${this.chat}`) return;
+      const drawn = (x) => (x && (x.items.length || x.damaged) ? JSON.stringify(x) : "");
+      const was = this.queueSeen?.key === key ? drawn(this.queueSeen.q) : "";
+      this.queueSeen = { key, q };
+      if (drawn(q) !== was) cx.notify();
+    });
+  }
+  // How full the shown chat's context is (usage.js): read after its conversation changed, and no
+  // more than every 20 s while it works, as the whole session file is searched.
+  readMeter(b, cx) {
+    const at = this.at, path = at.path, items = this.items;
+    if (!path || at.usageOf === items) return;
+    if (S.statusOf(b, this.chat) === "working" && Date.now() - (at.usageAt ?? 0) < 20000) return;
+    const turn = this.take("meter", HANG.read);
+    if (!turn) return;
+    cx.spawn(async (cx) => {
+      try {
+        const usage = await readUsage(path);
+        const changed = usage?.used !== at.usage?.used || usage?.percent !== at.usage?.percent;
+        at.usageOf = items; at.usageAt = Date.now(); at.usage = usage;
+        if (changed) cx.notify();
+      } catch {} // the meter stays as it was
+      finally { turn.done(); }
+    });
+  }
+  // A message's own actions: quoted into the box, or asked once more after a turn that failed.
+  replyTo(b, text, cx) { addText(this.box, b, this.chat, quoted(text), cx); this.msg.focus(); }
+  askAgain(b, text, cx) {
+    const chat = this.chat;
+    this.toEnd();
+    cx.spawn((cx) => this.send(b, chat, text, cx).catch(() => this.giveBack(b, chat, text, cx)));
+  }
+  // What the strip's controls do to that queue.
+  queueOn(b, chat) {
+    const q = this.queue;
+    return {
+      chat: `${b.slug}/${chat}`,
+      edit: (id, text) => q.edit(b, chat, id, text),
+      hold: (id, on) => q.hold(b, chat, id, on),
+      typed: (id, text) => q.keep(b, chat, id, text),
+      remove: (id) => q.remove(b, chat, id),
+      move: (id, to) => q.move(b, chat, id, to),
+      resend: (id) => q.resend(b, chat, id),
+      resume: () => q.resume(b, chat),
+      sendNow: async (id) => {
+        const did = await q.sendNow(b, chat, id, { status: S.statusOf(b, chat) });
+        return did.why === "blocked" ? { why: "failed", error: new Error("It is asking something: answer that first.") } : did;
+      },
+      keep: (text, cx) => addText(this.box, b, chat, text, cx),
+      changed: (cx) => this.readQueue(b, chat, cx),
+    };
+  }
+  // Stop: what waits is held first, so that none of it starts the agent again.
+  stopTurn(b, cx) {
+    const chat = this.chat;
+    const held = holdWaiting(this.box, b, chat);
+    held.catch(() => {}); // told below, once the agent is stopped
+    this.act(cx, async (cx) => {
+      const { late } = await this.queue.stop(b, chat, () => S.interrupt(b, chat));
+      await held;
+      this.readQueue(b, chat, cx);
+      if (late) throw new Error("A message was already on its way: the agent may still take it up.");
+    }, `stop-${b.slug}-${chat}`);
+  }
+  // What "@" and "/" may offer in that box.
+  menuSources() {
+    const b = this.box.key?.b;
+    return b ? { agent: S.agentOf(b), bots: this.bots, items: this.itemsBy[b.slug], chats: S.chatsOf(b), folders: [b.home] } : {};
   }
 
   chatKey(b, chat = this.chat) { return `${b.slug}/${chat}/${S.chatsOf(b).find((c) => c.id === chat)?.session}`; }
@@ -1718,9 +1956,9 @@ export default class Bots extends View {
   }
   /** The shown conversation goes to its end and follows it again (a message sent, the pill). */
   toEnd(at = this.at) { follow(at); at.jump = true; at.y = 0; } // (not `look`ed at until the jump is drawn)
-  newBelow(at = this.at) { if (arrived(at)) at.jump = true; }
+  newBelow(at = this.at) { if (arrived(at) && !at.held) at.jump = true; } // (not from under their hand)
   /** After something was opened or shut in place, once it is laid out. */
-  recheckSoon(cx, at = this.at) { cx.timer.after(60, (cx) => { if (recheck(at)) cx.notify(); }); }
+  recheckSoon(cx, at = this.at) { at.checking = true; cx.timer.after(60, (cx) => { if (recheck(at)) cx.notify(); }); }
   // "Show earlier" and "Show newer", pressed: what is drawn moves over `list`, and the reader's place
   // is kept (ui.js holdPlace). The row under the button stays under it.
   showEarlier(at, cx, list, from, how) {
@@ -1744,16 +1982,15 @@ export default class Bots extends View {
     cx.notify();
   }
   keepReply() { if (this.sel && this.item != null) this.replyDrafts[`${this.sel}#${this.item}`] = this.reply.value(); }
-  keepRoomDraft() {
-    if (!this.room) return;
-    this.roomDrafts[this.room] = this.roomMsg.value();
-    Object.assign(this.roomAt, { items: this.roomItems, turns: this.roomTurns, limit: this.roomLimit ?? null });
-  }
+  // What is drawn of the shown room is kept with where its reader is, as a chat's is (keepChat).
+  keepRoom() { if (this.room) Object.assign(this.roomAt, { items: this.roomItems, turns: this.roomTurns, limit: this.roomLimit ?? null }); }
 
   // A room is looked at more often than the upkeep tick comes: a turn that ended shows at once.
   slowRoom(cx) {
     const g = this.group;
     if (!g) return;
+    this.showRoomBox(cx);
+    this.readDock(cx, this.roomAskers(g));
     const key = `room:${g.id}`;
     if (this.roomAt.loadedKey !== key && this.roomError?.key !== key && this.roomSince && Date.now() - this.roomSince > HANG.load) { this.roomError = { key, text: "Reading the room is taking long. Herdr keeps trying." }; cx.notify(); }
     const turn = this.take(`room-${g.id}`, HANG.room);
@@ -1799,11 +2036,12 @@ export default class Bots extends View {
     if (!this.bot) {
       this.stash();
       this.sel = (this.bots.find((b) => b.slug === shared("bots.shown")) ?? this.bots[0])?.slug ?? null;
-      this.unstash();
+      this.unstash(cx);
     }
     const b = this.bot;
     if (b) {
-      if (!S.chatsOf(b).some((c) => c.id === this.chat)) { this.stash(); this.chat = S.HOME; this.unstash(); }
+      if (!S.chatsOf(b).some((c) => c.id === this.chat)) { this.stash(); this.chat = S.HOME; this.unstash(cx); }
+      this.showBox(cx); // a bot not listed when it was picked has its box now
       this.showPanel();
       const seq = (this.panelSeq = (this.panelSeq ?? 0) + 1);
       const [got] = await Promise.all([this.readPanel(b, only?.get(b.slug), listed), this.show(false)]);
@@ -1861,7 +2099,7 @@ export default class Bots extends View {
 
   pick(slug, cx, chat, side, extra = {}) {
     const same = slug === this.sel && !this.room;
-    this.keepRoomDraft(); this.stash();
+    this.keepRoom(); this.stash();
     this.room = null; this.group = null;
     if (shared("bots.room")) setShared("bots.room", null);
     // Items changed since the owner last looked at this bot's Home are marked for this visit.
@@ -1870,9 +2108,9 @@ export default class Bots extends View {
     if (extra.memory) this.memTab = extra.memory;
     const next = chat ?? (same ? this.chat : this.lastChat[slug] ?? S.HOME);
     const moved = slug !== this.sel || next !== this.chat;
-    this.sel = slug; this.chat = next; this.note = null; this.said = null; this.menu = null;
-    if (moved) { this.lastSt = undefined; this.unstash(); }
-    if (!same) { this.item = null; this.side = "home"; this.asks = {}; this.perms = {}; this.firstSeen = {}; }
+    this.sel = slug; this.chat = next; this.note = null; this.said = null; this.shutModels();
+    if (moved) { this.lastSt = undefined; this.unstash(cx); }
+    if (!same) { this.item = null; this.side = "home"; this.asks = {}; this.firstSeen = {}; this.askList = []; }
     if (side) { this.side = side; if (extra.item == null) this.item = null; }
     if (this.item != null) this.reply.set_value(this.replyDrafts[`${slug}#${this.item}`] ?? "");
     if (shared("bots.shown") !== slug) setShared("bots.shown", slug);
@@ -1897,7 +2135,7 @@ export default class Bots extends View {
     if (id === this.chat) return;
     this.stash();
     this.chat = id; this.lastSt = undefined; this.note = null;
-    this.unstash();
+    this.unstash(cx);
     this.loadChat(cx);
     this.msg.focus();
     cx.notify();
@@ -1946,7 +2184,7 @@ export default class Bots extends View {
   }
   deleteChat(b, id, cx) {
     cx.spawn(async (cx) => {
-      try { await S.removeChat(b, id); if (this.role === "panel" && this.sel === b.slug && this.chat === id) this.selectChat(S.HOME, cx); }
+      try { await forget(b, id, { end: () => S.removeChat(b, id), queue: this.queue }); if (this.role === "panel" && this.sel === b.slug && this.chat === id) this.selectChat(S.HOME, cx); }
       catch (e) { this.failed("Couldn't delete the chat: ", e, cx); }
       await this.reload(cx);
     });
@@ -1973,7 +2211,7 @@ export default class Bots extends View {
     this.loading = this.readAt = Date.now();
     this.parsing = false;
     // Drawn again when the read changed something, and while the agent works: how long it has moves on.
-    const drawn = () => [this.items, this.loadedKey, this.readError, this.note, this.pending.length, this.lastSt];
+    const drawn = () => [this.items, this.loadedKey, this.readError, this.note, this.pending.length, this.lastSt, this.at.deck?.rev];
     const was = drawn();
     cx.spawn(async (cx) => {
       try {
@@ -1982,15 +2220,24 @@ export default class Bots extends View {
         if (seq !== this.loadSeq || !now || this.chatKey(now) !== key) return;
         // Its session changed under us (a first message, a new chat the bot asked for): another conversation.
         if (this.at.key !== key) { this.at = openReading(this.readings, key, () => ScrollHandle.new(), [this.at, this.roomAt]); this.turns = this.at.turns; this.chatLimit = this.at.limit; }
+        // The cards of its steps are made from the lines just read, and are there with them.
+        const at = this.at;
+        await this.readCards(at, b, chat);
+        if (seq !== this.loadSeq || this.at !== at) return;
         this.seeSent(items);
         for (const p of this.pending) if (p.after != null && seq > p.after) delete p.after;
         const tail = (list) => `${list[list.length - 1]?.id}/${list[list.length - 1]?.text}`;
         // The same conversation keeps the same list, so what was worked out from it is kept too.
         const first = this.loadedKey !== key;
         look(this.at);
-        const kept = first || this.at.following ? items : keepOlder(this.items, items, (x) => ({ id: `gap-${x.id}`, kind: "note", text: GAP, at: x.at }), this.at.shown);
+        // A search hit (panel.js shows it), still to be found among these lines or further back.
+        const seek = this.seek && !this.seek.read && this.seek.slug === b.slug && this.seek.chat === chat ? this.seek : null;
+        const found = Boolean(seek) && items.some(isHit(seek.id));
+        // A hit read back and not drawn yet: a later read's last lines must not take its place.
+        const waiting = this.seek?.read && this.seek.slug === b.slug && this.seek.chat === chat;
+        const kept = first || found || (this.at.following && !waiting) ? items : keepOlder(this.items, items, gapBefore, this.at.shown);
         if (first || kept.length !== this.items.length || tail(kept) !== tail(this.items)) {
-          if (first) this.toEnd(); else this.newBelow();
+          if (first) this.toEnd(); else if (!found) this.newBelow();
           if (chat === S.HOME) {
             if (b.kick && items.some((i) => i.kind === "text" && !i.error)) { b.kick = null; S.saveMeta(b, { kick: null }).catch((e) => { this.note = `Couldn't update ${b.name}: ${e?.message ?? e}`; }); }
             const said = [...items].reverse().find((i) => i.kind === "text");
@@ -2002,6 +2249,8 @@ export default class Bots extends View {
           this.items = kept;
         }
         this.loadedKey = key; this.readError = null;
+        if (found) seek.read = true;
+        else if (seek && !seek.began) this.readBack(b, chat, seek, cx);
         this.keepChat();
         this.lastSt = S.statusOf(b, chat);
         if (this.readChat === this.noteText) this.noteText = null;
@@ -2011,9 +2260,44 @@ export default class Bots extends View {
       finally {
         if (seq === this.loadSeq) this.loading = 0;
         const moving = !quiet && (this.pending.length || ["working", "starting", "blocked"].includes(this.lastSt));
-        if (moving || drawn().some((x, n) => x !== was[n])) cx.notify();
+        // (While nothing changed, only the time it has worked is new: not so soon after a draw.)
+        if (drawn().some((x, n) => x !== was[n]) || (moving && Date.now() - (this.drewAt ?? 0) >= FOLLOW_GAP)) cx.notify();
       }
     });
+  }
+
+  // A search hit older than what a read takes: the chat is read back to it, once and beside its reads,
+  // so that a long or failed one holds none of them up. Parsed in stretches: Herdr cuts a long one off,
+  // and nothing after that runs (quick() then gives it up).
+  readBack(b, chat, seek, cx) {
+    seek.began = Date.now();
+    const key = this.chatKey(b, chat);
+    cx.spawn(async (cx) => {
+      let older = [];
+      try {
+        const back = S.driverOf(b) === "claude" ? await S.linesSince(S.chatOf(b, chat).session, seek.id) : 0;
+        // (A few lines more: what was said just before it is shown with it.)
+        if (back && back <= MOST) older = await S.transcript(b, chat, { strict: true, last: back + 20, pause: () => cx.sleep(1) });
+      } catch {}
+      if (this.seek !== seek) return; // another pick, or it was given up on
+      if (this.loadedKey !== key) { this.seek = null; return; } // another chat is shown by now
+      if (older.some(isHit(seek.id))) {
+        this.items = keepOlder(older, this.items, gapBefore, this.at.shown);
+        seek.read = true;
+        this.keepChat();
+      } else { this.seek = null; this.note = TOO_FAR; }
+      cx.notify();
+    });
+  }
+
+  // What a chat's steps did, kept with where its reader is (reading.js) and let go with it, out of
+  // the transcript's own read of the session. Another agent's chat has none.
+  async readCards(at, b, chat) {
+    if (S.driverOf(b) !== "claude") return;
+    const path = await S.sessionFile(S.chatOf(b, chat).session).catch(() => null); // known since the transcript
+    if (!path) return;
+    at.path = path;
+    feedTail((at.deck ??= new Deck()), path, S.tailOf(path), { live: isLive(S.statusOf(b, chat)), agent: S.term(b, chat)?.address });
   }
 
   // Whether a read of the conversation is still going. What is done with its output is one stretch of
@@ -2030,31 +2314,50 @@ export default class Bots extends View {
   }
   isSending(b, chat) { return Boolean(this.sending?.[`${b.slug}/${chat}`]); }
 
+  // What the box holds, sent to the chat it is in. The box waits for its files, and takes it all
+  // back when nothing went.
   sendMsg(cx) {
-    const b = this.bot;
-    const text = this.msg.value().trim();
-    if (!b || !text) return;
-    this.msg.set_value("");
-    this.deliver(b, this.chat, text, cx);
+    const b = this.bot, held = this.box.key;
+    if (!b || held?.b.slug !== b.slug || held.chat !== this.chat) return;
+    if (submit(this.box, cx, (text, to, cx, stopped) => this.send(to.b, to.chat, text, cx, stopped))) { this.note = null; this.shutModels(); this.toEnd(); }
   }
 
+  // Words that were on their way once already ("Try again"), and are in no box: they don't wait.
   deliver(b, chat, text, cx) {
-    const key = `${b.slug}/${chat}`;
-    const entry = { text, at: Date.now(), sent: 0, seen: new Set(this.items.filter((i) => i.kind === "user").map((i) => i.id)) };
-    this.pending.push(entry);
-    this.note = null; this.menu = null;
     if (b.slug === this.sel && chat === this.chat) this.toEnd();
-    cx.spawn(async (cx) => {
-      try { await this.sendTo(b, text, chat, { owner: true }); entry.sent = Date.now(); }
-      catch (e) {
-        this.pending = this.pending.filter((p) => p !== entry);
-        if (this.waiting[key]) this.waiting[key] = this.waiting[key].filter((p) => p !== entry);
-        this.giveBack(key, text);
-        this.failed("Couldn't send: ", e, cx);
-      }
-      cx.notify();
-    });
+    this.note = null;
+    cx.spawn((cx) => this.typeIn(b, chat, text, cx).catch(() => this.giveBack(b, chat, text, cx)));
+  }
+
+  // Sends the box's words to a chat, or puts them in its queue. Throws when they did neither.
+  async send(b, chat, text, cx, stopped) {
+    // While it works, or others wait already, words wait their turn (queue.js), shown above the box.
+    const waiting = await this.queue.list(b, chat);
+    await stopped?.();
+    if (shouldQueue(S.statusOf(b, chat), waiting) || this.isSending(b, chat)) {
+      await this.queue.add(b, chat, text);
+      this.readQueue(b, chat, cx);
+      return;
+    }
+    await this.typeIn(b, chat, text, cx);
+  }
+
+  // Typed into the chat now, shown as on its way until its conversation has it.
+  async typeIn(b, chat, text, cx) {
+    const key = `${b.slug}/${chat}`, here = b.slug === this.sel && chat === this.chat;
+    const entry = { text, at: Date.now(), sent: 0, seen: new Set((here ? this.items : []).filter((i) => i.kind === "user").map((i) => i.id)) };
+    if (here) this.pending.push(entry);
+    else { (this.waiting[key] ??= []).push(entry); this.noteDraft(key, true); }
+    this.shutModels(); // (the note stays: it may say why the message before this one did not go)
     cx.notify();
+    try { await this.sendTo(b, text, chat, { owner: true }); entry.sent = Date.now(); }
+    catch (e) {
+      this.pending = this.pending.filter((p) => p !== entry);
+      if (this.waiting[key]) this.waiting[key] = this.waiting[key].filter((p) => p !== entry);
+      this.failed("Couldn't send: ", e, cx);
+      throw new Error(""); // said there: the box has nothing to add
+    }
+    finally { cx.notify(); }
   }
 
   // An agent that doesn't come up is ended and started again, with the same message.
@@ -2088,7 +2391,7 @@ export default class Bots extends View {
           if (text) this.deliver(b, chat, text, cx);
           else if (!kept && chat === S.HOME && !this.items.some((i) => i.kind === "user")) await this.sendTo(b, await this.greeting(b));
         });
-      } catch (e) { if (text) this.giveBack(`${b.slug}/${chat}`, text); this.failed("Couldn't start it again: ", e, cx); }
+      } catch (e) { if (text) this.giveBack(b, chat, text, cx); this.failed("Couldn't start it again: ", e, cx); }
       finally { turn.done(); }
       cx.notify();
     });
@@ -2310,25 +2613,17 @@ export default class Bots extends View {
     this.confirm(b, `Switch ${b.name} to ${S.agentName(key)}?`, "Kept: its soul, memory, items, automations and tools. Not kept: the current conversations, which stay with the agent that had them.", "switchyes", key);
   }
   addAutomation(b) { automationsDialog(b.slug, { fresh: true }); }
-  // An image on the clipboard, pasted into the message box: saved in the bot's folder and named in the message.
-  pasteImage(cx) {
-    const b = this.bot;
-    if (!b) return;
-    const chat = this.chat;
-    cx.spawn(async (cx) => {
-      try {
-        const file = await clipboardImage();
-        if (!file) return;
-        await exec("mkdir", ["-p", `${b.home}/uploads`]);
-        const to = `${b.home}/uploads/image-${Date.now()}.png`;
-        await exec("mv", [file, to]);
-        const here = this.sel === b.slug && this.chat === chat, key = `${b.slug}/${chat}`;
-        const had = here ? this.msg.value() : this.drafts[key] ?? "";
-        const with_ = `${had}${had && !had.endsWith("\n") ? "\n" : ""}[Image: ${to}]\n`;
-        if (here) this.msg.set_value(with_); else { this.drafts[key] = with_; this.noteDraft(key, true); }
-      } catch (e) { this.failed("Couldn't paste the image: ", e, cx); }
-      cx.notify();
-    });
+  // An image on the clipboard, pasted into the message box: attached to the message of this chat.
+  pasteImage(cx, into = this.box) {
+    if (!into.box) return;
+    let file = null;
+    addFiles(into, async () => {
+      file = await clipboardImage();
+      return file ? [file] : [];
+    }, cx);
+    // (The box keeps its own copy.)
+    const copied = into.draft.work;
+    cx.spawn(async () => { await copied; if (file) await exec("rm", ["-f", file]); });
   }
   // A new bot whose first message never got an answer is greeted again.
   retryKickoff(b, cx) {
@@ -2343,16 +2638,16 @@ export default class Bots extends View {
   // ---- a group's room ----
 
   openGroup(id, cx) {
-    this.keepRoomDraft();
+    this.keepRoom();
     this.room = id; this.note = null;
     const at = (this.roomAt = openReading(this.readings, `room:${id}`, () => ScrollHandle.new(), [this.at, this.roomAt]));
     this.roomItems = at.items; this.roomTurns = Array.isArray(at.turns) ? at.turns : []; this.roomLimit = at.limit; at.jump = at.following;
     this.roomSince = Date.now(); this.roomError = null;
     this.group = (this.groups ?? []).find((g) => g.id === id) ?? null; // never the room left behind: a post would go there
-    this.roomMsg.set_value(this.roomDrafts[id] ?? "");
+    this.showRoomBox(cx);
     setShared("bots.room", id);
     setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${id}`]: Date.now() });
-    cx.spawn(async (cx) => { await this.reload(cx); this.roomMsg.focus(); cx.notify(); });
+    cx.spawn(async (cx) => { await this.reload(cx); this.showRoomBox(cx); this.roomMsg.focus(); cx.notify(); });
     cx.notify();
   }
   // `ifNew`: the messages, which take a program to read, only when the group's file counts one more
@@ -2390,45 +2685,49 @@ export default class Bots extends View {
     this.note = `Couldn't read the room: ${e?.message ?? e}`;
     this.roomError = { key: `room:${this.room}`, text: this.note };
   }
+  // What the room's box holds, posted to it. The box takes it back when nothing was posted.
   postRoom(cx) {
-    const g = this.group, text = this.roomMsg.value().trim();
-    if (!g || !text) return;
-    const to = G.addressed(g, text, this.bots);
+    const g = this.group, box = this.roomBox;
+    if (!g || box.key?.b.slug !== G.boxOfRoom(g).slug) return;
+    const to = G.addressed(g, this.roomMsg.value().trim(), this.bots);
     if (to.error) { this.note = to.error; cx.notify(); return; }
-    this.roomMsg.set_value(""); this.note = null; this.toEnd(this.roomAt);
-    cx.spawn(async (cx) => {
-      try {
-        // To who is in it now, whatever this window had read.
-        if (!(await this.readGroup(g))) throw new Error("This group was removed.");
-        await G.post(g, text, this.bots);
-      } catch (e) {
-        if (this.room === g.id) this.roomMsg.set_value(text); else this.roomDrafts[g.id] = text;
-        this.failed("Couldn't post: ", e, cx);
-      }
-      try { await this.loadRoom(); } catch (e) { this.failed("Couldn't read the room: ", e, cx); }
-      cx.notify();
-    });
-    cx.notify();
+    if (submit(box, cx, (text, _to, cx, stopped) => this.intoRoom(g, text, cx, stopped))) { this.note = null; this.toEnd(this.roomAt); }
   }
-  stopRoom(slug, cx) { const g = this.group; if (g) this.act(cx, () => G.stop(g, this.bots, slug)); }
-  repliesMenu() {
+  async intoRoom(g, text, cx, stopped) {
+    let failed = false;
+    try {
+      // To who is in it now, whatever this window had read.
+      if (!(await this.readGroup(g))) throw new Error("This group was removed.");
+      await stopped?.();
+      await G.post(g, text, this.bots);
+    } catch (e) { failed = true; this.failed("Couldn't post: ", e, cx); }
+    try { await this.loadRoom(); } catch (e) { this.failed("Couldn't read the room: ", e, cx); }
+    cx.notify();
+    if (failed) throw new Error(""); // said above
+  }
+  stopRoom(slug, cx) {
     const g = this.group;
     if (!g) return;
-    // A pick reaches every copy: only the one whose menu this is acts, on the group it was opened on.
-    this.replies = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, group: g.id };
-    setShared("bots.replies", this.replies.id);
-    const on = (x) => (x ? "✓ " : "   "), members = g.members.map((s) => this.bots.find((b) => b.slug === s)).filter(Boolean);
-    menu([["Who answers your messages", null], ...members.map((b) => [`${on(g.reply?.kind === "bot" && g.reply.bot === b.slug)}${b.name}`, `reply-${b.slug}`]),
-      [`${on(g.reply?.kind === "all")}All bots`, "reply-all"], [`${on(g.reply?.kind === "mentions")}Only when mentioned`, "reply-mentions"]]);
+    const held = holdWaiting(this.roomBox, G.boxOfRoom(g), "room");
+    held.catch(() => {});
+    this.act(cx, async () => { await G.stop(g, this.bots, slug); await held; });
+  }
+  // Who answers the owner's messages in the shown group: a member, "all" or "mentions".
+  setReplies(key, cx) {
+    const g = this.group;
+    if (g) this.act(cx, () => G.setReply(g, key === "all" || key === "mentions" ? { kind: key } : { kind: "bot", bot: key }));
   }
 
   // The composer's agent, model and effort, and the settings' permission.
   configure(b, patch, cx) {
-    this.menu = null; this.note = null;
-    const other = patch.agent && patch.agent !== S.agentOf(b);
+    this.shutModels(); this.note = null;
+    const other = patch.agent && patch.agent !== S.agentOf(b), chat = this.chat;
     cx.spawn(async (cx) => {
       try {
-        await S.configure(b, patch);
+        // The chats are ended: nothing is typed into one while it is, and what waits goes on after.
+        const held = (await this.queue.list(b, chat)).paused;
+        try { await this.queue.stop(b, chat, () => S.configure(b, patch)); }
+        finally { if (!held) await this.queue.resume(b, chat); }
         if (other) { this.openChat(); this.pending = []; this.loadChat(cx); } // another agent: new conversations
       } catch (e) { this.note = String(e?.message ?? e); }
       cx.notify();
@@ -2436,10 +2735,11 @@ export default class Bots extends View {
     cx.notify();
   }
 
-  openMenu(b, cx) {
-    this.menu = !this.menu;
+  shutModels() { if (this.modelMenu) this.modelMenu.open = false; }
+  // The models the bot's agent offers, asked when its menu is first opened.
+  loadModels(b, cx) {
     const agent = S.agentOf(b);
-    if (this.menu && !this.models[agent]) cx.spawn(async (cx) => {
+    if (!this.models[agent]) cx.spawn(async (cx) => {
       try { this.models[agent] = await S.modelsOf(agent); }
       catch (e) { this.failed(`Couldn't list ${S.agentName(agent)}'s models: `, e, cx); }
       cx.notify();
@@ -2475,26 +2775,38 @@ export default class Bots extends View {
     });
   }
 
+  // What was on its way to a chat whose agent was ended goes back into its box.
+  lostFor(slug, chat, cx) {
+    const key = `${slug}/${chat}`, shown = !this.room && key === `${this.sel}/${this.chat}`;
+    const lost = shown ? this.pending : this.waiting[key] ?? [];
+    if (!lost.length) return;
+    if (shown) this.pending = []; else this.waiting[key] = [];
+    const b = this.bots.find((x) => x.slug === slug);
+    if (b) this.giveBack(b, chat, lost.map((p) => p.text).join("\n"), cx);
+  }
+
   // The owner's answer to Claude Code's "trust this folder?" in one of the bot's terminals.
   answerTrust(address, yes, cx) {
     const turn = this.take(`trust-${address}`, HANG.act);
-    if (!turn) return;
+    if (!turn) return false;
     cx.spawn(async (cx) => {
       try {
         if (yes) {
           const cwd = terminals().find((t) => t.address === address)?.cwd;
           if ((await S.trustAt(address, cwd)) !== true && S.asksTrust(await S.screenAt(address))) throw new Error("It is still asking. Open its terminal and answer there.");
         } else {
+          const term = terminals().find((t) => t.address === address);
           const r = await exec("hc", ["kill", address]);
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc kill failed");
-          if (this.pending.length) this.giveBack(`${this.sel}/${this.chat}`, this.pending.map((p) => p.text).join("\n"));
-          this.pending = [];
+          // Only what was on its way to that terminal's chat comes back: a room's is not the last shown chat's.
+          if (term) this.lostFor(term.labels?.bot, term.labels?.chat ?? S.HOME, cx);
         }
         delete this.asks[address]; delete this.firstSeen[address];
       } catch (e) { this.failed("", e, cx); }
       finally { turn.done(); }
       cx.notify();
     });
+    return true;
   }
 
   peek(address) { run("terminal.peek", { terminal: address }); }
@@ -2511,7 +2823,7 @@ export default class Bots extends View {
       try {
         // Gone from every list at once; put away, out of its groups and folder, once Undo is over.
         await Trash.deleteBot(b, stamp());
-        this.sel = null; this.item = null; this.items = []; this.pending = []; this.msg.set_value("");
+        this.sel = null; this.item = null; this.items = []; this.pending = []; openDraft(this.box, null, null, cx);
         if (shared("bots.shown") === b.slug) setShared("bots.shown", null);
         await this.reload(cx);
         if (!this.bots.length && this.inView) closeView();
@@ -2523,8 +2835,7 @@ export default class Bots extends View {
   // Start on a suggestion: its ask goes into the Home Chat's message box, unsent, for the owner to read and send.
   startSuggestion(b, sug, cx) {
     this.selectChat(S.HOME, cx);
-    const had = this.msg.value();
-    this.msg.set_value(had && had !== sug.ask ? `${sug.ask}\n${had}` : sug.ask); this.msg.focus();
+    addText(this.box, b, S.HOME, sug.ask, cx, { first: true }); this.msg.focus();
     this.glow = Date.now() + 1600;
     cx.timer.after(1650, (cx) => cx.notify());
     this.act(cx, () => W.resolveSuggestion(b, sug.id, true), `sg-${sug.id}`);
@@ -2534,7 +2845,10 @@ export default class Bots extends View {
     const turn = this.take("fresh-chat", HANG.act);
     if (!turn) return;
     cx.spawn(async (cx) => {
-      try { await S.newChat(b, chat); if (this.sel === b.slug && this.chat === chat) { this.openChat(); this.pending = []; this.note = null; this.loadChat(cx); } } catch (e) { this.failed("Couldn't start a new chat: ", e, cx); }
+      try {
+        await this.queue.stop(b, chat, () => S.newChat(b, chat)); // what waits stays, held, for the owner
+        if (this.sel === b.slug && this.chat === chat) { this.openChat(); this.pending = []; this.note = null; this.readQueue(b, chat, cx); this.loadChat(cx); }
+      } catch (e) { this.failed("Couldn't start a new chat: ", e, cx); }
       finally { turn.done(); }
       cx.notify();
     });
@@ -2562,6 +2876,12 @@ export default class Bots extends View {
   fieldNow() {
     if (this.role === "sidebar") return this.queryFocused ? this.query : null;
     if (this.writing) return this.writing === "hex" ? this.pic.hex : this[this.writing];
+    // (A field keeps one handler a thing heard: the chat's own fields say it themselves.)
+    if (this.box?.focused) return this.msg;
+    if (this.roomBox?.focused) return this.roomMsg;
+    const card = this.asking?.focused; // the field of the card above the box, by its number
+    if (card != null) return [...this.asking.words, this.asking.reply][card];
+    if (this.queueUi?.focused) return this.queueUi.input;
     return this.replyFocused ? this.reply : this.itemQueryFocused ? this.itemQuery : null;
   }
 
@@ -2578,6 +2898,7 @@ export default class Bots extends View {
   }
 
   render() {
+    this.drewAt = Date.now();
     const t = theme();
     hangIn(this.hung);
     if (this.role === "sidebar") return renderSidebar(this, t);

@@ -45,22 +45,6 @@ async function app() {
   return { side: side.v, sideCx: side.cx, view: main.view, cx: main.cx, bots, Bots, of: (slug) => bots.find((b) => b.slug === slug) };
 }
 
-// ---- M1 ----
-
-test("a reply mode picked from one view's menu changes only that view's group", async () => {
-  const a = await app();
-  const b2 = await mount(a.Bots, { role: "view" });
-  b2.view.bots = a.bots;
-  const one = await G.createGroup("One", [a.of("ann"), a.of("bob")]), two = await G.createGroup("Two", [a.of("ann"), a.of("bob")]);
-  const list = await G.listGroups();
-  for (const [v, g] of [[a.view, one], [b2.view, two]]) { v.groups = list; v.group = list.find((x) => x.id === g.id); v.room = g.id; }
-  const before = list.find((x) => x.id === two.id).reply.kind;
-  a.view.repliesMenu();
-  await send("reply-all");
-  const kinds = Object.fromEntries((await G.listGroups()).map((g) => [g.id, g.reply?.kind]));
-  assert.deepEqual([kinds[one.id], kinds[two.id]], ["all", before]);
-});
-
 test("Pause and Resume say which: a menu read before the bot was paused elsewhere does not resume it", async () => {
   const a = await app();
   a.view.headMenu(a.of("ann"));

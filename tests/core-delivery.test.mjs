@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fake, mod, makeBot, idle } from "./support/harness.mjs";
+import { fake, mod, makeBot, idle , createContext } from "./support/harness.mjs";
 import { view } from "./ui-helpers.mjs";
 
 const state = () => join(fake.home, ".herdr", "bots-state", "scout");
@@ -238,6 +238,45 @@ test("a Continue that can't be sent is told once, and given up after the reset",
   setShared("bots.limit", { scout: { ...shared("bots.limit").scout, reset: Date.now() - 11 * 60000 } });
   await v.continueLimited(b);
   assert.deepEqual([tries, shared("bots.limit").scout], [2, undefined]);
+});
+
+test("two copies that both think they lead send one Continue", async () => {
+  const { v, b, hc } = await scout();
+  fake.terminals = [live()];
+  const { setShared, shared } = await import("./support/herdr.mjs");
+  const reset = (Math.floor(Date.now() / 1000) - 5) * 1000;
+  setShared("bots.limit", { scout: { chat: "home", reset } });
+  await Promise.all([v.continueLimited(b), v.continueLimited(b)]);
+  await v.continueLimited(b);
+  assert.equal(hc.sends.length, 1);
+  // The second one's look at the turn that hit the limit does not arm it again.
+  logged(b.session, [said("do it"), { type: "assistant", uuid: "lim", timestamp: new Date().toISOString(), isApiErrorMessage: true, message: { content: [{ type: "text", text: `Claude AI usage limit reached|${reset / 1000}` }] } }]);
+  const cx = createContext();
+  v.turnEnded(b, S_HOME(v, b), cx);
+  await idle();
+  await Promise.all(cx.spawned);
+  assert.equal(shared("bots.limit").scout.continued, true);
+  await v.continueLimited(b);
+  assert.equal(hc.sends.length, 1);
+});
+const S_HOME = () => ({ id: "home", title: "Home Chat" });
+
+test("a Continue whose sender died with it goes later, once", async () => {
+  const { v, b, hc } = await scout();
+  fake.terminals = [live("home", "t-home", "idle")];
+  const { setShared, shared } = await import("./support/herdr.mjs");
+  setShared("bots.limit", { scout: { chat: "home", reset: Date.now() - 1000 } });
+  const real = v.sendTo;
+  v.sendTo = () => new Promise(() => {}); // the app dies while it is on its way
+  v.goOnAfterLimit(b);
+  await idle();
+  assert.ok(!shared("bots.limit").scout.continued, "nothing says it went");
+  v.sendTo = real;
+  setShared("bots.limit", { scout: { ...shared("bots.limit").scout, sending: Date.now() - 31000 } });
+  await v.continueLimited(b);
+  await v.continueLimited(b);
+  assert.equal(hc.sends.length, 1);
+  assert.equal(shared("bots.limit").scout.continued, true);
 });
 
 test("a folder at the top of the disk is not a slash command", async () => {

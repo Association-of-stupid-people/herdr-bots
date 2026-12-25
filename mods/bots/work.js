@@ -17,8 +17,8 @@
 import { exec, isAbsolute, argvOf, powershell, IS_WINDOWS } from "./win.js";
 import { need } from "./env.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
-import { gone, present, put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
-  isoNow, driverOf, listItems, patchItem, reassignItem, chatsOf, limitOf, claim, recover, update, failed, samePath, HOME, STATUS_NAMES } from "./store.js";
+import { isDeleted, present, put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
+  isoNow, driverOf, listItems, patchItem, reassignItem, chatsOf, limitOf, claim, recover, update, failed, samePath, namedBot, HOME, STATUS_NAMES } from "./store.js";
 import { uuid, identity, MEMORY_CAP, LOOK_AROUND } from "./bot.js";
 export { LOOK_AROUND };
 import { mail } from "./mail.js";
@@ -236,7 +236,7 @@ export async function tickWorkers(b, projects) {
 }
 
 async function tickWorker(b, w, projects) {
-  if (await gone(b)) return; // a deleted bot's workers are left as they are
+  if (await isDeleted(b)) return; // a deleted bot's workers are left as they are
   const path = `${b.home}/workers/${w.file}`;
   if (w.status === "requested") {
     if (b.paused) return; // a paused bot starts nothing
@@ -806,11 +806,10 @@ export async function processRequests(b, bots = []) {
         await update(`${stateDir(b)}/offers.json`, (now) => [...now, offer].slice(-5));
         did.push({ kind: "offer", offer });
       } else if (/^reassign[\w-]*\.json$/.test(name)) {
-        const want = String(data.to ?? "").trim().toLowerCase();
-        const found = bots.find((x) => x.name.toLowerCase() === want || x.slug === want);
-        const to = want === "owner" ? "owner" : found && !(await gone(found)) ? found : null;
+        const owner = String(data.to ?? "").trim().toLowerCase() === "owner", { found, shared: several } = namedBot(bots, data.to);
+        const to = owner ? "owner" : found && !(await isDeleted(found)) ? found : null;
         const item = (await listItems(b)).find((i) => i.n === Number(data.item));
-        const why = !item ? `You have no item ${data.item}.` : !to ? `There is no bot named "${data.to}" (bots.md lists them; "owner" hands it to your owner).` : "";
+        const why = !item ? `You have no item ${data.item}.` : !to ? (several ? `Several bots are named "${data.to}": put the folder name in "to" (${several}).` : `There is no bot named "${data.to}" (bots.md lists them; "owner" hands it to your owner).`) : "";
         try {
           if (why) throw new Error(why);
           await reassignItem(b, item, to, { by: "bot", why: String(data.note ?? "").trim().slice(0, 300) });

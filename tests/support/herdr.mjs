@@ -78,6 +78,7 @@ export function reset(options = {}) {
     count: {}, log: { exec: [], run: [], notify: [], openOverlay: [], closeOverlay: [], setAgentOrder: [] },
     queue: [], waiting: [], watchers: [],
     onRun: null,           // (name, args) => {}
+    afterWrite: null,      // (path) => {}, after writeTextFile has written
     ...options,
   });
   return fake;
@@ -192,6 +193,7 @@ export function writeTextFile(path, text, expected) {
     if (expected !== undefined && now !== expected) throw new Error(`${path} changed on disk`);
     if (fake.makeParents) await mkdir(dirname(path), { recursive: true });
     await writeFile(path, text);
+    fake.afterWrite?.(path); // what another copy does between this write and what follows it
   });
 }
 

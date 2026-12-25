@@ -10,7 +10,9 @@
 //   sending   marked, then handed over; one a chat at a time, and by nobody else
 //   unsure    it may or may not have arrived: never sent again without the person saying so
 //   failed    it did not go, with why
-// An item that isn't waiting at the head holds the queue, so that order is kept.
+// An item that isn't waiting at the head holds the queue, so that order is kept. Two exceptions stay
+// where they are while those behind them go on: one whose sender was found gone (`lost`: a crash),
+// unsure, and one that has waited for more than a day (`tooOld`), which only the person sends.
 //
 // Why nothing is lost or doubled: an item leaves the file only after `send` returned, or after the
 // session shows it; and it is marked "sending" on disk before `send` is called, under a lock, so a
@@ -25,6 +27,9 @@ import { uuid } from "./bot.js";
 
 /** After this long a "sending" mark has nobody behind it (longer than any send and the start lock). */
 export const STALE = 6 * 60000;
+/** A message that has waited this long is not sent by itself: what it answers may be long over. */
+export const OLD = 24 * 60 * 60000;
+export const tooOld = (item, now = Date.now()) => item.state === "waiting" && Math.abs(now - item.at) > OLD;
 /** A chat reads idle for a moment after a message is handed over: the next one waits this long. */
 export const SETTLE = 5000;
 /** A message being changed waits this long: an editor left open, or lost, holds nothing for ever. */
@@ -146,7 +151,7 @@ const disk = {
  * Stopping an agent and removing a chat go through `stop` and `drop`, which take what does it: the
  * queue is held first, so no copy types a message into what is being stopped or removed.
  */
-export function createQueue({ send = S.send, seen = seenInSession, session = sessionOf, exists = stillThere, io = disk, now = Date.now, me = uuid(), marks = sharedMarks } = {}) {
+export function createQueue({ send = S.send, seen = seenInSession, session = sessionOf, exists = stillThere, io = disk, now = Date.now, me = `${S.MODULE}/${uuid()}`, marks = sharedMarks } = {}) {
   const inflight = new Set(); // ids this copy is handing over right now
   const listed = new Set(), known = new Map(); // bots looked into once; slug -> chats that may have a queue
 
@@ -188,7 +193,7 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     return s;
   };
   const fits = (q) => { if (bytes(JSON.stringify(q)) > ROOM) throw new Error("Too much waits in the queue already."); };
-  const clean = (item) => { for (const k of ["held", "typed", "error", "by", "sentAt", "before", "session"]) delete item[k]; item.state = "waiting"; };
+  const clean = (item) => { for (const k of ["held", "typed", "error", "by", "sentAt", "before", "session", "lost"]) delete item[k]; item.state = "waiting"; };
   // Held while an editor is open, and while words typed over it were neither saved nor put away.
   const held = (item) => item.typed !== undefined || (Boolean(item.held) && Math.abs(now() - item.held) <= HOLD);
   const note = (slug, chat) => { if (!known.has(slug)) known.set(slug, new Set()); known.get(slug).add(chat); };
@@ -221,6 +226,7 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     const item = itemIn(q, id);
     if (!item || item.state === "sending" || (await dropArrived(b, chat, q, item))) return false;
     item.text = bounded(text);
+    item.at = now();
     delete item.held;
     delete item.typed;
     fits(q);
@@ -299,22 +305,29 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     for (const item of q.items.filter((i) => i.state === "sending" || i.state === "unsure")) {
       if (inflight.has(item.id)) continue;
       const there = await arrived(b, chat, item);
+      // Its sender's module has stopped giving signs of life (store.js).
+      const lost = item.state === "sending" && (await S.gone(String(item.by).split("/")[0], now()));
       // (A mark from the future is a clock that was set back: as old as any.)
-      const gone = item.by === me || (live && !live.includes(item.by)) || Math.abs(now() - item.sentAt) > STALE;
+      const gone = lost || item.by === me || (live && !live.includes(item.by)) || Math.abs(now() - item.sentAt) > STALE;
       // Only the words that were looked for, and only while they are still in doubt.
       if (there) await change(b, chat, (cur) => { cur.items = cur.items.filter((i) => !(i.id === item.id && i.text === item.text && (i.state === "sending" || i.state === "unsure"))); });
-      else if (item.state === "sending" && gone) await set(b, chat, item.id, (i) => { if (i.state === "sending" && i.by === item.by) i.state = "unsure"; });
+      else if (item.state === "sending" && gone) await set(b, chat, item.id, (i) => { if (i.state === "sending" && i.by === item.by) { i.state = "unsure"; if (lost) i.lost = true; } });
     }
   }
 
+  // Whose turn it is: the first that wasn't left behind by a crash and hasn't waited too long (else
+  // the first, which says why).
+  const passed = (i) => Boolean(i.lost) || tooOld(i, now());
+  const next = (q) => q.items.find((i) => !passed(i)) ?? q.items[0];
   // Marks the item as this copy's to send, or says why none goes: { item } | { why }.
   const take = (b, chat, id, status) => change(b, chat, async (q) => {
     if (q.items.some((i) => i.state === "sending")) return { why: "sending" };
-    const item = id ? itemIn(q, id) : q.items[0];
+    const item = id ? itemIn(q, id) : next(q);
     if (!item) return { why: "empty" };
     if (item.state !== "waiting") return { why: item.state };
     if (held(item)) return { why: "held" };
     if (!id) {
+      if (tooOld(item, now())) return { why: "old" };
       if (q.paused) return { why: "paused" };
       if (!FREE.includes(status)) return { why: "working" };
       if (Math.abs(now() - q.sentAt) < SETTLE) return { why: "settling" };
@@ -375,6 +388,7 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
       if (item.state === "sending") return { sending: true };
       if (await dropArrived(b, chat, q, item)) return { already: true };
       clean(item);
+      item.at = now();
       return { queued: true };
     });
   }
@@ -391,10 +405,13 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
     }
     await end();
     for (const chat of all) {
-      for (let i = 0; i < 100; i++) {
-        if (await io.lock(`queue-${b.slug}-${chat}`, async () => { await io.remove(queuePath(b, chat)); return true; })) break;
-        await io.wait();
+      let removed = false;
+      for (let i = 0; i < 100 && !removed; i++) {
+        removed = Boolean(await io.lock(`queue-${b.slug}-${chat}`, async () => { await io.remove(queuePath(b, chat)); return true; }));
+        if (!removed) await io.wait();
       }
+      // Its lock is held by a copy that died: the chat is gone, so nothing is left to write there.
+      if (!removed) await io.remove(queuePath(b, chat));
     }
   }
 
@@ -417,11 +434,11 @@ export function createQueue({ send = S.send, seen = seenInSession, session = ses
       } catch {}
       for (const chat of new Set([...(known.get(b.slug) ?? []), ...marks.of(b.slug)])) {
         try {
-          const q = await list(b, chat), head = q.items[0];
+          const q = await list(b, chat), head = next(q);
           if (!head) continue;
           // What plainly waits for the chat to be free needs no lock and no look at the session.
           const at = status(b, chat);
-          if (q.items.every((i) => i.state === "waiting") && (q.paused || held(head) || !FREE.includes(at))) continue;
+          if (q.items.every((i) => i.state === "waiting" || (i.lost && i !== head)) && (q.paused || passed(head) || held(head) || !FREE.includes(at))) continue;
           out.push({ b, chat, ...(await pump(b, chat, { status: at, alive })) });
         } catch (e) { out.push({ b, chat, why: "failed", error: e }); }
       }

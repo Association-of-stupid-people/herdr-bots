@@ -15,7 +15,7 @@
 //   a chat          its entry gets `final`, and only then goes what belongs to it
 
 import { exec } from "./win.js";
-import { readTextFile, setShared, shared, writeTextFile } from "herdr";
+import { notify, readTextFile, setShared, shared, writeTextFile } from "herdr";
 import * as S from "./store.js";
 import * as G from "./groups.js";
 import * as F from "./folders.js";
@@ -112,8 +112,8 @@ export async function deleteBot(b, at) {
 /** What can still be brought back: [{ key (the bot), at, name }]. */
 export const deletedBots = async () => (await S.listBots({ deleted: true })).map((b) => ({ key: b.slug, at: b.deletedAt, name: b.name }));
 
-export async function restoreBot({ key, at }, now = Date.now()) {
-  if (expired(at, now)) throw new Error(LATE);
+export async function restoreBot({ key, at }, now = Date.now(), { late = false } = {}) {
+  if (!late && expired(at, now)) throw new Error(LATE);
   const b = await S.readBot(key);
   if (!b || b.deletedAt !== at) throw new Error(GONE);
   // Taken for the Undo, unless the sweep has taken it: one of the two, never both.
@@ -122,7 +122,8 @@ export async function restoreBot({ key, at }, now = Date.now()) {
   // it was, and waits as for a paused bot. (Before the bot is listed again.)
   await S.update(`${S.stateDir(b)}/schedule.json`, (had) => (had ? {} : undefined), null);
   // Its name may have gone to a bot made meanwhile: two of one name can't be told apart in a room.
-  const names = new Set((await S.listBots()).map((x) => x.name.toLowerCase())), was = b.name;
+  // (Without itself: the same Undo from another window may have brought it back already.)
+  const names = new Set((await S.listBots()).filter((x) => x.slug !== key).map((x) => x.name.toLowerCase())), was = b.name;
   let name = was;
   for (let n = 2; names.has(name.toLowerCase()); n++) name = `${was} ${n}`;
   await S.saveMeta(b, { deletedAt: undefined, ...(name === was ? {} : { name }) });
@@ -130,6 +131,21 @@ export async function restoreBot({ key, at }, now = Date.now()) {
   if (name === was) return null;
   await S.brief(b);
   return name;
+}
+
+// The version before knows no deletion and can use a bot deleted here. Deleting ends what the bot
+// runs, so its memory or a chat written well after that was that version's.
+const ENDING = 5 * 60000;
+async function usedSince(b, now) {
+  const minutes = Math.floor((now - b.deletedAt - ENDING) / 60000);
+  if (minutes <= 0) return false;
+  const paths = [`${b.home}/MEMORY.md`, `${b.home}/SOUL.md`, `${b.home}/memory`];
+  for (const c of [...S.allChats(b), ...(b.closed ?? [])]) {
+    const path = c.session ? await S.sessionFile(c.session).catch(() => null) : null;
+    if (path) paths.push(path);
+  }
+  const r = await exec("sh", ["-c", 'n=$1; shift; find "$@" -type f -mmin -"$n" 2>/dev/null | head -n 1', "sh", String(minutes), ...paths]);
+  return Boolean(r.stdout.trim());
 }
 
 // ---- chats ----
@@ -164,7 +180,7 @@ export async function restoreChat(b, { key, at }, now = Date.now()) {
 // ---- making it final ----
 
 // Without a keeper's `forget` (queued messages, drafts, requests), only the chat itself goes.
-const plainly = (_b, _chat, end) => end();
+const plainly = (_b, _chats, end) => end();
 const same = (x, c) => x.id === c.id && x.deletedAt === c.deletedAt;
 
 // The claim on a chat: false when it has been undone. From here on no Undo takes it.
@@ -179,7 +195,7 @@ async function claim(b, c) {
 
 /**
  * Removes what was deleted more than KEEP ago, for every bot, as bot.json and the folders are now.
- * `forget(b, chat, end)` calls `end()` once nothing is on its way into the chat. A claimed one that
+ * `forget(b, chats, end, all)` calls `end()` once nothing is on its way into the chat. A claimed one that
  * could not be removed, or whose sweep was cut short, is finished the next time.
  */
 export async function sweep(bots, { now = Date.now(), forget = plainly } = {}) {
@@ -191,6 +207,12 @@ export async function sweep(bots, { now = Date.now(), forget = plainly } = {}) {
   for (const b of gone) {
     if (!expired(b.deletedAt, now)) { left++; continue; }
     try {
+      // (Not one whose removal is half done.)
+      if (!(await S.deletion(b.slug))?.final && (await usedSince(b, now))) {
+        await restoreBot({ key: b.slug, at: b.deletedAt }, now, { late: true });
+        notify({ title: `${b.name} is back: it was used after it was deleted`, body: "Delete it again if you meant to.", level: "info" });
+        continue;
+      }
       // Claimed first: an Undo pressed from here on is too late, and nothing of the bot is half gone.
       if (!(await take(b.slug, b.deletedAt, { final: true }))) {
         const record = await S.deletion(b.slug);
@@ -199,7 +221,9 @@ export async function sweep(bots, { now = Date.now(), forget = plainly } = {}) {
       }
       await G.botLeft(b, await S.listBots({ all: true }));
       if ((await F.readFolders()).some((f) => f.keys.includes(b.slug))) await F.changeFolders((list) => F.fileInto(list, b.slug, null));
-      await S.removeBot(b);
+      // What waits for it goes with it: queued messages, drafts, attached copies.
+      const chats = [...S.allChats(b), ...(b.closed ?? []), ...(b.deleted ?? [])].map((c) => c.id);
+      await forget(b, chats, () => S.removeBot(b), true);
     } catch { left++; }
   }
   for (const b of bots) {

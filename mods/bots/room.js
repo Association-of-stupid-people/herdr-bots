@@ -3,16 +3,22 @@
 // keeps (`v.group`, `v.roomItems`, `v.roomTurns`); what its controls do are main.js methods.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, Textarea, TextView } from "gpui-base";
-import { run } from "herdr";
+import { v_flex, h_flex, TextView } from "gpui-base";
+import { run, settings } from "herdr";
 import * as S from "./store.js";
 import * as G from "./groups.js";
-import { ORANGE, CLEAR, span, ic, picture, button, iconButton, small, lookOf, spinner, awaited, latest, holdPlace, EARLIER, FOOT, FOOT_SHORT } from "./ui.js";
-import { firstDrawn, stops, drew, DRAWN } from "./reading.js";
+import { ORANGE, CLEAR, span, ic, picture, button, iconButton, small, lookOf, spinner, awaited, hand, latest, holdPlace, holdOffset, EARLIER, FOOT, FOOT_SHORT } from "./ui.js";
+import { firstDrawn, stops, drew, wheel, turnTo, previewing, elementOf, DRAWN } from "./reading.js";
 import { groupDialog } from "./nav.js";
 import { topBar, barButton, lightsOf, CHAT_PAGE } from "./panel.js";
 import { partial } from "./stream.js";
 import { faces } from "./side.js";
+import { askDock, isWhole } from "./chatasks.js";
+import { composerView, rewrite } from "./chatcomposer.js";
+import { fullOfAsk } from "./asks.js";
+import { isTrusting } from "./keeper.js";
+import { shares } from "./chatparts.js";
+import * as K from "./kit.js";
 
 const row = (el) => h_flex().w_full().flex_none().justify_center().px(24).child(v_flex().w_full().max_w(760).min_w(0).child(el));
 
@@ -24,7 +30,8 @@ export function composerSays(v) {
   const mode = g.reply?.kind === "all" ? "All bots" : g.reply?.kind === "bot" ? members.find((b) => b.slug === g.reply.bot)?.name ?? "Only when mentioned" : "Only when mentioned";
   const replies = to.error ? "Correct mention" : typed && G.mentionsOf(typed, members).bots.length
     ? (to.bots.length === members.length && members.length > 1 ? `All bots · ${members.length}` : to.bots.length === 1 ? members.find((b) => b.slug === to.bots[0])?.name : `${to.bots.length} mentioned`) : mode;
-  return { ready: Boolean(typed) && !to.error, error: to.error ?? null, replies };
+  const files = v.roomBox.draft.attachments.length;
+  return { ready: (Boolean(typed) || files > 0) && !to.error, error: to.error ?? null, replies };
 }
 
 export function renderRoom(v, t) {
@@ -37,12 +44,16 @@ export function renderRoom(v, t) {
   const md = (id, text) => TextView.markdown(id, text).selectable();
   // Only the newest: every keystroke in the composer redraws the room. A reader up in it keeps what is above them.
   const at = v.roomAt, limit = v.roomLimit ?? CHAT_PAGE, all = v.roomItems;
+  turnTo(v.drawn, at); v.drawn = at;
   const from = firstDrawn(at, all, limit);
   const turnOf = (id, text, action) => row(h_flex().w_full().h(EARLIER).justify_center().items_center().child(small(id, text, t, action)));
   if (from > 0) rows.push(turnOf("room-earlier", "Show earlier", (cx) => { v.roomLimit = Math.min(DRAWN, limit + CHAT_PAGE); v.showEarlier(at, cx, all, from); }));
   if (at.anchor) at.anchor.index = null;
   const stop = stops(at, all, CHAT_PAGE), marks = []; // where a later draw may start: [row, id]
   let end = from;
+  // What each member is writing: known before the posts are drawn, as one may take a preview's place.
+  const previews = new Map(members.map((b) => { const { said, since } = v.roomSaid(b.slug); return [b.slug, partial(b, chat, said, { since })]; }));
+  previewing(at, [...previews.values()].flat().map((m) => [`rm-live-${m.id}`, m.text]));
   for (; end < all.length; end++) {
     const m = all[end];
     if (stop(end, rows.length)) break;
@@ -62,8 +73,8 @@ export function renderRoom(v, t) {
         .when(Boolean(m.took), (el) => el.child(div().flex_none().text_size(12).child(`Worked for ${span(m.took)}`)))
         .when(!b, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("Member removed")))
         .child(div().flex_1())
-        .when(Boolean(b), (el) => el.child(iconButton(`rm-reply-${m.id}`, "corner-up-left", t, (cx) => { v.roomMsg.set_value(G.replyTo(m.author.name, v.roomMsg.value(), v.bots.map((x) => x.name))); v.roomMsg.focus(); cx.notify(); }).tooltip(`Reply to ${m.author.name}`))))
-      .child(div().pl(28).text_size(13.5).child(md(`rm-${m.id}`, m.text)))));
+        .when(Boolean(b), (el) => el.child(iconButton(`rm-reply-${m.id}`, "corner-up-left", t, (cx) => rewrite(v.roomBox, G.replyTo(m.author.name, v.roomMsg.value(), v.bots.map((x) => x.name)), cx)).tooltip(`Reply to ${m.author.name}`))))
+      .child(div().pl(28).text_size(13.5).child(md(elementOf(at, m.id, `rm-${m.id}`, G.saidIn(m)), m.text)))));
     } catch (e) { rows.push(row(div().py(4).text_size(12).text_color(t.ansi1).child(`Couldn’t draw this message: ${e?.message ?? e}`))); }
   }
   drew(at, all, from, end);
@@ -73,8 +84,11 @@ export function renderRoom(v, t) {
   for (const b of members) {
     const st = S.statusOf(b, chat), turn = turning.get(b.slug);
     // What it is writing, where its message will stand: also between its turn and the post.
-    const { said, since } = v.roomSaid(b.slug);
-    const writing = () => { for (const m of partial(b, chat, said, { since })) rows.push(row(div().pl(28).text_size(13.5).child(md(`rm-live-${m.id}`, m.text)))); };
+    const writing = () => previews.get(b.slug).forEach((m, n) => {
+      // What it writes for another post gets a head of its own, as its message will: not read as one.
+      if (n) rows.push(row(h_flex().pt(10).gap(8).items_center().text_size(13).child(picture(lookOf(b), 20)).child(div().min_w(0).truncate().font_semibold().text_color(t.foreground).child(b.name))));
+      rows.push(row(div().pl(28).text_size(13.5).child(md(`rm-live-${m.id}`, m.text))));
+    });
     if (!turn && st !== "working" && st !== "blocked") { writing(); continue; }
     const term = S.term(b, chat);
     atWork++;
@@ -82,13 +96,12 @@ export function renderRoom(v, t) {
     rows.push(row(h_flex().pt(10).gap(8).items_center().text_size(13).text_color(t.muted)
       .child(picture(lookOf(b), 20))
       .child(div().min_w(0).truncate().font_semibold().text_color(t.foreground).child(b.name))
-      .when(st === "blocked", (el) => el.child(div().size(7).rounded(7).flex_none().bg(ORANGE)).child(div().flex_none().child("Needs you: it waits for your approval")))
+      .when(st === "blocked", (el) => el.child(div().size(7).rounded(7).flex_none().bg(ORANGE)).child(div().flex_none().child(
+        v.askList.some((x) => x.terminal === term?.address && (x.kind === "question" || x.isQuestion)) ? "Needs you: it has a question" : "Needs you: it waits for your approval")))
       .when(st !== "blocked", (el) => el.child(spinner(12, t.working)).child(div().flex_none().child(st == null || st === "starting" ? "Starting…" : `Working for ${span(Date.now() - (turn?.at ?? Date.now()))}`)))
       .child(div().flex_1())
       .when(st === "blocked" && Boolean(term), (el) => el
-        .child(button(`rm-peek-${b.slug}`, "Open terminal", t, () => run("terminal.peek", { terminal: term.address })))
-        .child(button(`rm-deny-${b.slug}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(term.address, false), `perm-${term.address}`)))
-        .child(button(`rm-allow-${b.slug}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(term.address, true), `perm-${term.address}`), true)))
+        .child(button(`rm-peek-${b.slug}`, "Open terminal", t, () => run("terminal.peek", { terminal: term.address }))))
       .child(iconButton(`rm-stop-${b.slug}`, "square", t, (cx) => v.stopRoom(b.slug, cx)).tooltip(`Stop ${b.name}`))));
     writing();
   }
@@ -101,13 +114,26 @@ export function renderRoom(v, t) {
   // A row for who has started, or a card to answer: a reader at the end is taken to it.
   if (at.following && (asking > at.cards || atWork > at.busy)) at.jump = true;
   at.cards = asking; at.busy = atWork;
-  if (at.jump) { at.jump = false; at.anchor = null; at.handle.scroll_to_item(rows.length - 1); }
+  at.end = rows.length - 1;
+  if (at.jump) { at.jump = false; at.anchor = null; at.stuck = null; at.handle.scroll_to_item(at.end); }
   else holdPlace(rows, at);
+  holdOffset(rows, at);
   const key = `room:${g.id}`, read = at.loadedKey === key;
   const failed = !read && v.roomError?.key === key ? v.roomError.text : null;
   const working = members.some((b) => { const st = S.statusOf(b, chat); return st === "working" || st === "starting"; }) || (v.roomTurns ?? []).length > 0;
   const ready = says.ready;
-  return v_flex().flex_1().min_w(0).h_full()
+  // What a member asks, docked above the box (chatasks.js).
+  const waiting = new Set(members.map((b) => S.term(b, chat)).filter((x) => x && ["blocked", "starting"].includes(S.statusAt(x))).map((x) => x.address));
+  const docked = v.askList.filter((x) => waiting.has(x.terminal) && !(x.kind === "trust" && isTrusting(x.terminal)));
+  const share = shares(v.chatHigh ?? 640, { ask: docked.length > 0, files: v.roomBox.draft.attachments.length, preview: Boolean(v.roomBox.preview) });
+  const whole = docked.length > 0 && isWhole(v.asking);
+  const dock = askDock(t, docked, v.asking, { answer: (ask, choice, cx) => v.answerDock(ask, choice, cx), full: fullOfAsk, terminal: (a) => v.peek(a) },
+    { high: docked.length ? share.ask : undefined, scope: `room/${g.id}` });
+  return v_flex().id("room-column").flex_1().min_w(0).h_full()
+    .on_size_change((size, cx) => {
+      const high = Math.round(size.height / (settings().zoom || 1));
+      if (Math.abs(high - (v.chatHigh ?? 0)) > 8) { v.chatHigh = high; if (docked.length) cx?.notify?.(); }
+    })
     // The room's bar, drawn as the bot's (and as Herdr's tab bar, whose place it takes).
     .child(topBar(t, v.inView ? lightsOf() : 10, [
       ...(v.inView ? [barButton("view-back", "", "arrow-left", t, (cx) => v.leave(cx)).tooltip("Back to your tabs")] : []),
@@ -120,25 +146,31 @@ export function renderRoom(v, t) {
         .child(faces(members, 84, t, t.background))
         .child(div().text_size(16).font_semibold().child(g.name))
         .child(div().max_w(460).text_size(12.5).text_color(t.muted).child("Start a conversation with this group. Mention bots with @Name or @everyone."))
-      : v_flex().relative().flex_1().min_h(0)
-        .child(v_flex().id(`room-rows-${g.id}`).flex_1().min_h(0).track_scroll(at.handle).overflow_y_scrollbar().children(rows))
+      : hand(v_flex().id("room-hand").relative().flex_1().min_h(0), at)
+        .child(v_flex().id(`room-rows-${g.id}`).flex_1().min_h(0).track_scroll(at.handle).on_scroll_wheel((e, cx) => { if (wheel(at, e)) cx.notify(); }).overflow_y_scrollbar().children(rows))
         .when(!read && !v.roomItems.length, (el) => el.child(v_flex().absolute().top(0).left(0).size_full().child(awaited(t, failed))))
         .when(!at.following && (at.below || at.cut || asking > 0), (el) => el.child(latest("room-latest", asking > 0, t, (cx) => { v.toEnd(at); cx.notify(); }))))
+    .when(Boolean(dock), (el) => el.child(row(div().pb(6).child(dock))))
     .when(Boolean(v.note) && v.note !== failed, (el) => el.child(row(div().pb(6).text_size(12).text_color(t.ansi1).child(v.note))))
     .when(Boolean(to.error) && !v.note, (el) => el.child(row(div().pb(6).text_size(12).text_color(t.ansi1).child(to.error))))
     .child(h_flex().w_full().flex_none().justify_center().px(24).pb(12)
-      .child(v_flex().id("room-composer").w_full().max_w(760).p(6).gap(4).rounded(12).border_1().border_color(t.input).bg(t.surface)
-        .child(div().px(6).pt(4).child(Textarea.new(v.roomMsg).w_full().text_size(13.5)))
-        .child(h_flex().items_center().gap(4)
+      .child(v_flex().id("room-composer").w_full().max_w(760).min_w(0)
+        .child(composerView(t, v.roomBox, {
+          label: `Message ${g.name}`, high: whole ? 1 : share.chips,
           // Who can be mentioned: a press puts the name in the message. Long names are cut, never Send.
-          .child(h_flex().id("room-mentions").flex_1().min_w(0).overflow_hidden().gap(4).children([...members.map((b) => [b.name, b.slug]), ["everyone", "everyone"]].slice(0, 6).map(([name, key]) => h_flex().id(`room-at-${key}`).h(22).px(6).min_w(0).items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { const had = v.roomMsg.value(); v.roomMsg.set_value(`${had}${had && !had.endsWith(" ") ? " " : ""}@${name} `); v.roomMsg.focus(); cx.notify(); })
-            .when(key === "everyone", (el) => el.flex_none()).child(div().max_w(160).truncate().child(`@${name}`)))))
-          .child(h_flex().id("room-replies").h(24).px(8).gap(4).flex_none().items_center().rounded(7).cursor_pointer().text_size(12).text_color(to.error ? t.ansi1 : t.muted).bg(CLEAR)
-            .hover((s) => s.bg(t.hover)).on_click(() => v.repliesMenu()).child(div().max_w(150).truncate().child(`Replies: ${replies}`)).child(ic("chevron-down", 12, t.dim)))
-          .when(working, (el) => el.child(h_flex().id("room-stop").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer().bg(t.solid)
-            .tooltip("Stop everyone").on_click((_e, cx) => v.stopRoom(null, cx)).child(ic("square", 11, t.solid_foreground))))
-          .child(h_flex().id("room-send").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer()
-            .bg(ready ? t.solid : t.raised).on_click((_e, cx) => v.postRoom(cx)).child(ic("arrow-up", 14, ready ? t.solid_foreground : t.dim))))))
+          left: [h_flex().id("room-mentions").flex_1().min_w(0).overflow_hidden().gap(4).children([...members.map((b) => [b.name, b.slug]), ["everyone", "everyone"]].slice(0, 6).map(([name, key]) => h_flex().id(`room-at-${key}`).h(22).px(6).min_w(0).items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(t.dim)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { const had = v.roomMsg.value(); rewrite(v.roomBox, `${had}${had && !had.endsWith(" ") ? " " : ""}@${name} `, cx); })
+            .when(key === "everyone", (el) => el.flex_none()).child(div().max_w(160).truncate().child(`@${name}`))))],
+          right: [
+            // (A long name is cut: it never pushes Send away.)
+            div().flex_none().min_w(0).max_w(170).child(K.popMenu("room-replies", `Replies: ${replies}`, t, {
+              menu: v.replyMenu, fill: true, onPick: (x, cx) => v.setReplies(x.key, cx),
+              items: [{ header: "Who answers your messages" }, ...members.map((b) => ({ key: b.slug, label: b.name, checked: g.reply?.kind === "bot" && g.reply.bot === b.slug })),
+                { key: "all", label: "All bots", checked: g.reply?.kind === "all" }, { key: "mentions", label: "Only when mentioned", checked: g.reply?.kind === "mentions" }],
+            })),
+            ...(working ? [K.iconButton("room-stop", "square", "Stop everyone", t, (cx) => v.stopRoom(null, cx), { kind: "primary", round: true })] : []),
+            K.iconButton("room-send", "arrow-up", "Send", t, (cx) => v.postRoom(cx), { kind: ready ? "primary" : "secondary", round: true }),
+          ],
+        }))))
     ;
 }

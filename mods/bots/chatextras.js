@@ -98,8 +98,32 @@ export function meter(t, usage) {
 
 // ---- a message's actions ----
 
-/** A view's memory of what was just copied. */
-export const actionState = () => ({ copied: null });
+/** A view's memory of what was just copied, and of which message has its actions out. */
+export const actionState = () => ({ copied: null, want: null, over: null, at: null, reach: null }); // reach: what Tab just landed on, for the view to bring in
+
+// A message's actions are mounted only where they can be wanted: on every row of a long conversation
+// they cost more than everything else in it.
+const HOVER_WAIT = 100; // the pointer rests this long: one passing over, or a scroll, draws nothing
+
+/** `el`, a message with an id of its own, whose actions come under the pointer and when Tab lands on it. */
+export function withActions(el, t, state, id) {
+  const settle = (cx) => cx.timer.after(HOVER_WAIT, (cx) => { if (state.over !== state.want) { state.over = state.want; cx.notify(); } });
+  // The ring of the keyboard, only where Tab last landed (a press gives none). It takes no room.
+  el.rounded(K.RADIUS.sm).border_1().border_color(CLEAR).mx(-5).px(4).my(-1);
+  if (state.at === id) el.focus((s) => s.border_color(K.tones(t).accent));
+  return el.tab_index(0)
+    .on_hover((inside, cx) => {
+      if (inside) state.want = id; else if (state.want === id) state.want = null; else return;
+      settle(cx);
+    })
+    // (From one of its buttons too: Shift+Tab can land on any message, and every one must answer.)
+    .on_key_up((e, cx) => { if (e.key === "tab" && state.at !== id) { state.at = state.reach = id; cx.notify(); } });
+}
+
+export const actionsOut = (state, id) => state.over === id || state.at === id;
+
+/** The room a message's actions take, out or not, so that nothing moves when they come. */
+export const actionSlot = (actions) => div().h(K.HEIGHT.sm).w_full().flex_none().when(Boolean(actions), (x) => x.child(actions));
 
 /**
  * The row under a message: Copy, Reply, Try again, as many as `on` has. `on`: { copy(cx) → promise,
@@ -108,7 +132,7 @@ export const actionState = () => ({ copied: null });
 export function messageActions(t, id, state, on, { end = false } = {}) {
   const did = state.copied === id;
   const copy = on.copy && K.iconButton(`${id}-copy`, did ? "check" : "copy", did ? "Copied" : "Copy", t, (cx) => cx.spawn(async (cx) => {
-    try { await on.copy(); state.copied = id; } catch { state.copied = null; }
+    try { await on.copy(cx); state.copied = id; } catch { state.copied = null; }
     cx.notify();
   }));
   const buttons = [copy,

@@ -15,7 +15,8 @@ test("folders are listed by one process, and idle bots cost none of their own", 
     const { cx } = await mount(Bots, { role: "sidebar", block: "bots" });
     for (const pass of [30000, 60000]) { cx.tick(pass); await idle(); } // the first of each makes what is missing
     const counts = [];
-    for (const pass of [30000, 60000]) { const at = fake.log.exec.length; cx.tick(pass); await idle(); counts.push(fake.log.exec.length - at); }
+    // (The keeper looks every two seconds in the app, so that it knows it leads when a pass comes.)
+    for (const pass of [30000, 60000]) { cx.tick(2000); await idle(); const at = fake.log.exec.length; cx.tick(pass); await idle(); counts.push(fake.log.exec.length - at); }
     passes.push(counts);
   }
   assert.deepEqual(passes[1], passes[0], "six bots cost what one does");

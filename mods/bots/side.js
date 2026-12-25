@@ -131,7 +131,11 @@ export function lineOf(v, b, s = snapshot(v)) {
   const info = s.of(b), n = info.needs;
   if (b.paused) return ["Paused", false];
   const asking = info.terms.find((t) => t.status === "blocked");
-  if (asking) return [asking.labels?.worker ? "A worker asks for your approval" : "Wants your approval", true];
+  if (asking) {
+    const worker = Boolean(asking.labels?.worker);
+    if (v.asksWhat?.[asking.address]?.question) return [worker ? "A worker has a question" : "Has a question", true];
+    return [worker ? "A worker asks for your approval" : "Wants your approval", true];
+  }
   if (n) return [n === 1 ? "1 needs you" : `${n} need you`, true];
   const limit = info.limit;
   if (limit) return [`Usage limit · ${!limit.reset ? "send a message to go on" : `${limit.continued ? "continued" : "continues"} ${limit.reset - Date.now() > 72000000 ? dayTime(limit.reset) : `at ${time(limit.reset)}`}`}`, false, tones(theme()).warn];
@@ -165,7 +169,8 @@ export function face(v, b, t, size, ring, s) {
 function card(v, b, t, s) {
   const [line] = lineOf(v, b, s), info = s.of(b), st = info.overall, last = info.last;
   const asks = info.asks, sub = tones(t).sub;
-  const blocked = info.terms.filter((x) => x.status === "blocked").length;
+  const waiting = info.terms.filter((x) => x.status === "blocked");
+  const questions = waiting.filter((x) => v.asksWhat?.[x.address]?.question).length, blocked = waiting.length;
   const n = asks.length + blocked;
   return v_flex().w(288).p(SPACE.md).gap(SPACE.sm).rounded(RADIUS.lg).border_1().border_color(t.border).bg(t.popover).text_color(t.foreground).text_size(TEXT.sm)
     .child(h_flex().gap(SPACE.sm).items_center()
@@ -181,7 +186,8 @@ function card(v, b, t, s) {
     .when(n > 0, (el) => el.child(v_flex().gap(SPACE.xs)
       .child(listRow(`card-needs-${b.slug}`, t, { dense: true, strong: true, leading: dot(ORANGE), title: n === 1 ? "1 thing needs you" : `${n} things need you`, meta: "Review →", onPress: () => openPanel({ slug: b.slug, side: "home" }, b.name) }))
       .children(asks.slice(0, 3).map((i) => cut(div()).pl(SPACE.lg).text_color(sub).child(`#${i.n} ${i.title} · Waiting for your answer`)))
-      .when(blocked > 0, (x) => x.child(div().pl(SPACE.lg).text_color(sub).child(blocked === 1 ? "An agent · Wants your approval" : `${blocked} agents · Want your approval`)))
+      .children([[questions, "Has a question", "Have a question"], [blocked - questions, "Wants your approval", "Want your approval"]].filter(([n]) => n > 0)
+        .map(([n, one, many]) => div().pl(SPACE.lg).text_color(sub).child(n === 1 ? `An agent · ${one}` : `${n} agents · ${many}`)))
       .when(asks.length > 3, (x) => x.child(div().pl(SPACE.lg).text_color(sub).child(`+${asks.length - 3} more asks`)))));
 }
 

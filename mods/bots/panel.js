@@ -2,17 +2,27 @@
 // tabs, the conversation, the composer) and on the right its Home, Soul, Memory and Settings.
 // `v` is the view (main.js); everything a control does is one of its methods.
 
-import { div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Input, Textarea, TextView } from "gpui-base";
-import { home, panes, spaces, focused, run, shared, layout, window, settings } from "herdr";
+import { div } from "gpui-kit";
+import { v_flex, h_flex, TextView } from "gpui-base";
+import { home, run, shared, layout, window, settings } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
 import * as M from "./memory.js";
-import { ORANGE, CLEAR, TILES, FADE, dayTime, clip, labelOf, span, ago, clock, ic, picture, button, iconButton, small, pills, find, lookOf, spinner, guard, openPath, setupCard, awaited, latest, holdPlace, EARLIER, FOOT, FOOT_SHORT } from "./ui.js";
-import { firstDrawn, stops, drew, DRAWN } from "./reading.js";
-import { closeView, newBotDialog, templatesDialog, reviewDialog } from "./nav.js";
+import { ORANGE, TILES, FADE, dayTime, clip, labelOf, span, clock, ic, picture, button, small, find, lookOf, spinner, guard, openPath, setupCard, awaited, hand, latest, holdPlace, holdOffset, EARLIER, FOOT, FOOT_SHORT } from "./ui.js";
+import { firstDrawn, stops, drew, older, wheel, turnTo, previewing, elementOf, DRAWN } from "./reading.js";
+import { newBotDialog, templatesDialog, reviewDialog } from "./nav.js";
 import { partial } from "./stream.js";
+import { merge, group as inRuns, isStep } from "./cards.js";
+import { stepState, stepRows, loadFull } from "./chatsteps.js";
+import { askDock, isWhole } from "./chatasks.js";
+import { queueStrip } from "./chatqueue.js";
+import { composerView } from "./chatcomposer.js";
+import { meter, messageActions, withActions, actionsOut, actionSlot } from "./chatextras.js";
+import { fullOfAsk } from "./asks.js";
+import { isTrusting } from "./keeper.js";
+import { shares } from "./chatparts.js";
+import * as K from "./kit.js";
 import { side } from "./home.js";
 import { renderRoom } from "./room.js";
 
@@ -23,6 +33,8 @@ const RANK = ["done", "canceled", "asked", "added", "commented", "moved", "linke
 /** How much of a conversation is drawn: every keystroke redraws it, so only the newest, and more on request. */
 export const CHAT_PAGE = 60;
 const SLOW_START = 45000; // an agent this long without a word gets a card with what to do
+// A turn's work: its tool calls and thinking. Without the session's cards, a step is only its line.
+const isWork = (i) => i.kind === "step" || i.kind === "thinking" || isStep(i);
 
 // What is missing, above whatever the view shows.
 const setup = (v, t) => setupCard(v, t, "view").map((card) => div().w_full().min_w(0).px(24).pt(8).flex_none().child(card));
@@ -47,6 +59,7 @@ export function renderBot(v, t) {
   if (v.room && v.group) return guard(() => renderRoom(v, t), t, "this room");
   const wide = (v.size ?? 1200) >= 860 + (shared("bots.sidebar") !== shared("layout") ? 220 : 0);
   const panel = !wide && v.narrowPanel;
+  if (panel) { turnTo(v.drawn, null); v.drawn = null; } // the chat is out of sight: its place is kept
   return h_flex().flex_1().min_w(0).h_full()
     .when(!panel, (el) => el.child(v_flex().flex_1().min_w(0).h_full().child(guard(() => strip(v, b, t, wide), t, "the chat tabs")).children(setup(v, t))
       // The paused banner slides in under the bar.
@@ -121,16 +134,32 @@ const row = (el) => h_flex().w_full().flex_none().justify_center().px(24).child(
 
 function chat(v, b, t) {
   const at = v.at; // where the reader is in this conversation
+  turnTo(v.drawn, at); v.drawn = at;
   const st = S.statusOf(b, v.chat);
   const mine = S.term(b, v.chat);
   const ask = mine ? v.asks[mine.address] ?? null : null;
   const stuck = Boolean(ask);
   const busy = st === "working" || (st === "starting" && !stuck);
   const rows = [div().h(8).flex_none()];
-  const bubble = (id, text, faint) => row(h_flex().w_full().justify_end().pt(14).pb(2)
+  const boxed = (id, text, faint) => h_flex().w_full().justify_end()
     .child(div().id(id).max_w(600).min_w(0).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised)
-      .text_size(13.5).opacity(faint ? 0.55 : 1).child(text)));
+      .text_size(13.5).opacity(faint ? 0.55 : 1).child(text));
+  const bubble = (id, text, faint) => row(v_flex().w_full().pt(14).pb(2).gap(2).child(boxed(id, text, faint)));
+  const actions = (x, on, end) => messageActions(t, `act-${x.id}`, v.acted, on, { end });
+  const said = (x, text) => ({ copy: async (cx) => cx.write_to_clipboard(text), reply: (cx) => v.replyTo(b, text, cx) });
+  // A message with what can be done with it, inside its own row so that the actions add none.
+  let reached = null; // the row of the message Tab has just landed on
+  const message = (x, el, end, always) => {
+    const drawn = row(withActions(el.id(`msg-${x.id}`), t, v.acted, x.id)
+      .child(actionSlot(always || actionsOut(v.acted, x.id) ? actions(x, said(x, x.text), end) : null)));
+    if (v.acted.reach === x.id) reached = drawn;
+    return drawn;
+  };
+  // A turn's answer. Its row is made once the newest one is known: that one's actions are always out.
+  const answers = new Map(); // the place kept in `rows` -> its entry
+  const answered = (x) => { const place = {}; answers.set(place, x); return place; };
   const md = (id, text) => TextView.markdown(id, text).selectable();
+  const saved = (x) => md(elementOf(at, x.id, `m-${x.id}`, x.text), x.text); // (a preview's element goes on in it)
   // A turn: what the bot did after one message. As in Orca, only its last message stays in view
   // once it ends: its steps and what it said before them fold under "Worked for".
   let turn = null;
@@ -140,9 +169,9 @@ function chat(v, b, t) {
     const id = turn.id;
     // A reader who was up while this turn ran keeps it as it was when it ends: the same steps, at the
     // same sizes. Folding or restyling it would move the text they are reading.
-    const kept = at.live?.id === id ? at.live.step : at.held[id]; // the first step drawn last time
-    if (!live && at.live?.id === id) { if (at.following) delete at.held[id]; else at.held[id] = at.live.step; at.live = null; }
-    const held = !live && Object.hasOwn(at.held, id), asLive = live || held;
+    const kept = at.live?.id === id ? at.live.step : at.kept[id]; // the first step drawn last time
+    if (!live && at.live?.id === id) { if (at.following) delete at.kept[id]; else at.kept[id] = at.live.step; at.live = null; }
+    const held = !live && Object.hasOwn(at.kept, id), asLive = live || held;
     const open = asLive || v.turns[id];
     const took = (turn.end || Date.now()) - (turn.start || Date.now());
     // One note per item a turn touched, worded by the most telling thing it did to it.
@@ -164,25 +193,35 @@ function chat(v, b, t) {
     });
     const texts = entries.filter((x) => x.kind === "text");
     const final = asLive ? null : texts[texts.length - 1] ?? null;
-    const folded = entries.some((x) => x.kind === "step" || (x.kind === "text" && x !== final));
+    const folded = entries.some((x) => isWork(x) || (x.kind === "text" && x !== final));
     const headAt = rows.length;
     rows.push(row(h_flex().id(`turn-${id}`).h(30).gap(8).items_center().text_size(13).text_color(t.muted)
       .when(folded && !live, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => { if (held) delete at.held[id]; delete at.pages?.[id]; v.turns[id] = !open; v.recheckSoon(cx); cx.notify(); }))
+        .on_click((_e, cx) => { if (held) delete at.kept[id]; delete at.pages?.[id]; v.turns[id] = !open; v.recheckSoon(cx); cx.notify(); }))
       .child(v.avatar(b, t, 20))
       .when(live, (el) => el.child(spinner(12, t.working)))
       .child(live ? `Working for ${span(took)}` : `Worked for ${span(took)}`)
       .when(folded && !live, (el) => el.child(ic(open ? "chevron-down" : "chevron-right", 13, t.dim)))));
-    const steps = entries.filter((x) => x.kind === "step");
+    // While it runs, and for a reader who saw it run, a step is a row of its own, so that none
+    // changes its height; in a finished turn that is opened, what succeeded is said in runs.
+    const parts = [];
+    let stretch = [];
+    const endStretch = () => {
+      for (const c of asLive ? stretch : inRuns(stretch, at.steps?.kept)) parts.push(c);
+      stretch = [];
+    };
+    for (const x of entries) if (isWork(x)) stretch.push(x); else { endStretch(); parts.push(x); }
+    endStretch();
+    const steps = parts.filter((x) => isWork(x) || x.kind === "run");
     // No turn is drawn past DRAWN parts at a time, so a very long one can't stall the draw; a press
     // shows the next or the earlier ones. Only what folds away once it has ended counts, its steps and
     // notes on the way: never its answer.
     const answer = live ? null : texts[texts.length - 1];
     const skip = at.pages?.[id] ?? 0;
-    let parts = 0, earlier = 0, more = 0, cutAt = 0;
+    let drawnParts = 0, earlier = 0, more = 0, cutAt = 0;
     const room = () => {
       if (live && at.following) return true;
-      const n = parts++;
+      const n = drawnParts++;
       if (n < skip) { earlier++; return false; }
       if (n < skip + DRAWN) return true;
       if (!more++) cutAt = rows.length;
@@ -201,12 +240,13 @@ function chat(v, b, t) {
       at.live = { id, step: steps[start]?.id ?? null };
     } else if (held && had >= 0) start = had;
     const shown = new Set(steps.slice(start));
-    for (const x of entries) {
+    for (const x of parts) {
       if (x === final) continue;
-      if (x.kind === "step") { if (open && shown.has(x) && room()) rows.push(row(h_flex().pl(28).py(2).gap(8).items_center().text_size(12).text_color(t.dim).child(div().truncate().child(x.text)))); }
+      if (isWork(x) || x.kind === "run") { if (open && shown.has(x) && room()) work(x); }
+      else if (x.kind === "compact") work(x);
       else if (x.kind === "text") {
-        if (asLive) { if (x === answer || room()) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${x.id}`, x.text)))); }
-        else if (open && room()) rows.push(row(div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(md(`m-${x.id}`, x.text))));
+        if (asLive) { if (x === answer || room()) rows.push(row(div().py(5).text_size(13.5).child(saved(x)))); }
+        else if (open && room()) rows.push(row(div().pl(28).py(3).text_size(12.5).text_color(t.muted).child(saved(x))));
       }
       else if (x.kind === "item") rows.push(row(h_flex().id(`note-${x.id}`).h(26).gap(6).items_center().cursor_pointer().text_size(13).text_color(t.muted)
         .on_click((_e, cx) => { v.side = "home"; v.narrowPanel = true; v.openTheItem(x.n, cx); })
@@ -214,20 +254,39 @@ function chat(v, b, t) {
         .child(h_flex().h(20).max_w(420).px(6).items_center().rounded(6).bg(t.raised).text_size(12).text_color(t.foreground)
           .child(div().truncate().child(`#${x.n} ${(v.itemsBy[b.slug] ?? []).find((i) => i.n === x.n)?.title ?? ""}`)))
         .when(Boolean(x.tail), (el) => el.child(x.tail))));
-      else if (x.kind === "error") rows.push(row(div().py(5).text_size(12.5).text_color(t.ansi1).child(x.text)));
+      else if (x.kind === "error") {
+        // (Only where the conversation ends on it: asked again after an answer, things would be done twice.)
+        const asked = x === newest && !busy ? turn.asked : null;
+        rows.push(row(v_flex().w_full().py(5).gap(2)
+          .child(div().text_size(12.5).text_color(t.ansi1).child(x.text))
+          .when(Boolean(asked), (el) => el.child(actions(x, { retry: (cx) => v.askAgain(b, asked, cx) })))));
+      }
     }
     if (more) rows.splice(cutAt, 0, turnPage("turn-more", `${more} more in this turn`, skip + DRAWN));
     if (earlier) rows.splice(headAt + 1, 0, turnPage("turn-before", `${earlier} earlier in this turn`, Math.max(0, skip - DRAWN)));
-    if (final) rows.push(row(div().py(5).text_size(13.5).child(md(`m-${final.id}`, final.text))));
+    if (final) rows.push(answered(final));
     turn = null;
+  };
+  // One step as its card: a line, and what it did once opened.
+  const work = (x) => {
+    if (x.kind === "step") { rows.push(row(K.stepRow(`step-${x.id}`, t, { text: x.text, icon: "terminal", indent: 28 }))); return; }
+    const state = (at.steps ??= stepState());
+    state.changed = (cx) => v.recheckSoon(cx, at);
+    for (const el of stepRows(t, x, state, { indent: 28, load: (card, cx) => loadFull(state, at.path, card, cx) })) rows.push(row(el));
   };
   const head = (icon, text) => h_flex().gap(6).items_center().text_size(13).text_color(t.muted).child(ic(icon, 14, t.muted)).child(div().truncate().child(text));
   const title = S.chatsOf(b).find((c) => c.id === v.chat)?.title ?? "Home Chat";
-  const all = derived(v, title);
+  const all = derived(v, title, at.deck), newest = all[all.length - 1];
   // The newest, or what a reader who is up has in front of them: a line each but for a turn's steps, folded away.
-  const inTurn = (i) => i.kind === "step" || i.kind === "text" || i.kind === "error" || i.kind === "item";
-  const lines = { line: (i) => i.kind !== "step", joined: inTurn };
+  const inTurn = (i) => isWork(i) || i.kind === "text" || i.kind === "error" || i.kind === "item" || i.kind === "compact";
+  const lines = { line: (i) => !isWork(i), joined: inTurn };
   const limit = v.chatLimit ?? CHAT_PAGE;
+  // A search hit: what is drawn starts just above its message (an answer's parts carry its id).
+  const sought = v.seek?.slug === b.slug && v.seek.chat === v.chat && v.loadedKey === v.chatKey(b) ? v.seek.id : null;
+  const isSought = (i) => sought != null && (i.id === sought || String(i.id).startsWith(`${sought}-`));
+  const hit = sought == null ? -1 : all.findIndex(isSought);
+  if (hit >= 0) { at.following = false; at.jump = false; at.anchor = null; at.place = null; at.first = all[older(all, hit + 1, 3, lines)].id; }
+  let soughtRow = null;
   const from = firstDrawn(at, all, limit, lines);
   const turnOf = (id, text, action) => row(h_flex().w_full().h(EARLIER).justify_center().items_center().child(small(id, text, t, action)));
   if (from > 0) rows.push(turnOf("chat-earlier", "Show earlier", (cx) => { v.chatLimit = Math.min(DRAWN, limit + CHAT_PAGE); v.showEarlier(at, cx, all, from, lines); }));
@@ -239,6 +298,7 @@ function chat(v, b, t) {
   // What is being written and not saved yet, weighed against the very items drawn, so never twice; drawn
   // as a saved message is, so nothing moves when one takes its place; and where its asking is.
   const writing = v.loadedKey === v.chatKey(b) ? partial(b, v.chat, v.items) : [];
+  previewing(at, writing.map((m) => [`live-${m.id}`, m.text]));
   const write = (list) => { for (const m of list) rows.push(row(div().py(5).text_size(13.5).child(md(`live-${m.id}`, m.text)))); };
   const last = writing.filter((m) => !m.before);
   const stop = stops(at, all, CHAT_PAGE), marks = []; // where a later draw may start: [row, id]
@@ -249,6 +309,7 @@ function chat(v, b, t) {
     if (!inTurn(i)) { flush(false); if (stop(end, rows.length)) break; marks.push([rows.length, i.id]); write(writing.filter((m) => m.before === i.id)); }
     // The row to put back in place: its turn's first, or its own.
     if (at.anchor?.id === i.id) at.anchor.index = rows.length;
+    if (soughtRow == null && isSought(i)) soughtRow = rows.length;
     if (inTurn(i)) {
       if (!turn) turn = { id: i.id, start: i.at, end: i.at, entries: [] };
       // What follows a note (the bot was created, or stopped) starts when it starts, not when the note was made.
@@ -294,7 +355,7 @@ function chat(v, b, t) {
       turn = null; continue;
     }
     if (i.kind === "user") {
-      rows.push(bubble(`u-${i.id}`, i.tag ? `Re ${i.tag}: ${i.text}` : i.text, false));
+      rows.push(message(i, v_flex().w_full().pt(14).pb(2).gap(2).child(boxed(`u-${i.id}`, i.tag ? `Re ${i.tag}: ${i.text}` : i.text, false)), true));
       // What rode along with the message, said in a caption under it.
       const marks = i.marks ?? [], results = marks.find((m) => m.startsWith("results "));
       const caption = [results ? `Sent with ${results.slice(8) === "1" ? "1 automation result" : `${results.slice(8)} automation results`}` : "", marks.includes("soul") ? "Updated soul applied" : "", marks.includes("memory") ? "Memory edited outside this chat" : ""].filter(Boolean).join(" · ");
@@ -313,7 +374,7 @@ function chat(v, b, t) {
     else if (i.kind === "screen") rows.push(row(div().my(8).p(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
       .text_size(12).font_family(settings().font_family ?? "monospace").child(i.text || "(nothing on its screen yet)")));
     else rows.push(row(h_flex().w_full().justify_center().py(8).text_size(11).text_color(t.dim).child(i.text)));
-    turn = { id: i.id, start: i.at, end: i.at, entries: [], loose: i.kind === "note" && i.text !== "Bot created" };
+    turn = { id: i.id, start: i.at, end: i.at, entries: [], loose: i.kind === "note" && i.text !== "Bot created", asked: i.kind === "user" ? i.text : null };
     } catch (e) { lost(e); }
   }
   drew(at, all, from, end);
@@ -333,9 +394,14 @@ function chat(v, b, t) {
     v.pending.forEach((p, n) => { rows.push(bubble(`p-${n}`, p.text, true)); write(n === v.pending.length - 1 ? theirs.slice(n) : theirs.slice(n, n + 1)); });
     if (st !== "blocked" && !stuck) { turn = { id: "pending", start: v.pending[0].at, end: 0, entries: [] }; flush(true); }
   }
+  const lastAnswer = [...answers.values()].pop();
+  for (let n = 0, x; n < rows.length; n++) if ((x = answers.get(rows[n]))) {
+    try { rows[n] = message(x, v_flex().w_full().py(5).gap(2).child(div().w_full().text_size(13.5).child(saved(x))), false, x === lastAnswer); }
+    catch (e) { rows[n] = row(div().py(4).text_size(12).text_color(t.ansi1).child(`Couldn’t draw this part: ${e?.message ?? e}`)); }
+  }
   // What is being written and not saved yet: after the very items it is weighed against, so never twice,
   // and drawn as a saved message is, so nothing moves when one takes its place.
-  // What its agents ask in their terminals: this chat's, and its workers'. The owner answers here.
+  // Cards of the conversation. What its agents ask is docked above the box, below (chatasks.js).
   const card = (id, title, body, mono, buttons) => row(v_flex().id(id).my(8).p(12).gap(10).rounded(10).border_1().border_color(ORANGE).bg(t.surface)
     .child(h_flex().gap(8).items_center().child(div().size(8).rounded(8).flex_none().bg(ORANGE)).child(div().min_w(0).text_size(13).font_semibold().child(title)))
     .when(Boolean(body), (el) => el.child(mono
@@ -349,19 +415,19 @@ function chat(v, b, t) {
     const own = a === mine?.address;
     const again = own && !v.isSending(b, v.chat) ? [button(`retry-${a}`, "Try again", t, (cx) => v.retryStart(b, cx, a))] : [];
     const late = own && st === "starting" && v.startingAt?.[a] != null && Date.now() - v.startingAt[a] > SLOW_START;
-    if (v.asks[a] === "trust") { cards++; asking++; rows.push(card(`trust-${a}`, `Let ${who} work in its folder?`,
-      `Claude Code asks this once for a new folder. It will be able to read, edit and run files in ${String(x.cwd ?? b.home).replace(home(), "~")}.`, false,
-      [button(`trust-no-${a}`, "Not now", t, (cx) => v.answerTrust(a, false, cx)), button(`trust-yes-${a}`, "Trust and start", t, (cx) => v.answerTrust(a, true, cx), true)])); }
-    else if (v.asks[a] === "bypass") { cards++; asking++; rows.push(card(`bypass-${a}`, `${who}: Claude Code's Bypass Permissions warning`,
-      "Full access runs Claude Code in Bypass Permissions mode, where it asks before nothing. It warns once and waits for your answer. Herdr doesn't accept it for you: read it in the terminal and choose there.", false, [open])); }
-    else if (v.asks[a] === "other" || late) { cards++; if (v.asks[a]) asking++; rows.push(card(`other-${a}`, v.asks[a] === "other" ? `${who} needs you` : `${who} is taking long to start`,
+    if (v.asks[a] === "other" || late) { cards++; if (v.asks[a]) asking++; rows.push(card(`other-${a}`, v.asks[a] === "other" ? `${who} needs you` : `${who} is taking long to start`,
       v.asks[a] === "other" ? `${S.agentName(S.agentOf(b))} is asking something in its terminal before it starts. Answer it there.`
         : `${S.agentName(S.agentOf(b))} hasn't answered yet. Look at its terminal, or start it again.`, false, [...again, open])); }
-    else if (S.statusAt(x) === "blocked") { cards++; asking++; rows.push(v.perms[a]
-      ? card(`perm-${a}`, `${who} asks for permission`, v.perms[a], true,
-        [open, button(`perm-no-${a}`, "Deny", t, (cx) => v.act(cx, () => S.answerAt(a, false), `perm-${a}`)), button(`perm-yes-${a}`, "Allow once", t, (cx) => v.act(cx, () => S.answerAt(a, true), `perm-${a}`), true)])
-      : card(`perm-${a}`, `${who} needs you`, "It is waiting for your answer in its terminal.", false, [open])); }
   }
+  const waiting = new Set(v.askers(b).filter((x) => ["blocked", "starting"].includes(S.statusAt(x))).map((x) => x.address));
+  // (Not a trust question Herdr is answering itself, nor what has a card of its own above.)
+  const docked = v.askList.filter((x) => x.bot === b.slug && waiting.has(x.terminal) && !(x.kind === "trust" && isTrusting(x.terminal)) && v.asks[x.terminal] !== "other");
+  cards += docked.length;
+  // What the docked card and the files in the box may take of the chat.
+  const waits = v.queueSeen?.key === `${b.slug}/${v.chat}` ? v.queueSeen.q : null;
+  const share = shares(v.chatHigh ?? 640, { ask: docked.length > 0, queued: Boolean(waits?.items.length), files: v.box.draft.attachments.length, preview: Boolean(v.box.preview) });
+  const dock = askDock(t, docked, v.asking, { answer: (ask, choice, cx) => v.answerDock(ask, choice, cx), full: fullOfAsk, terminal: (a) => v.peek(a) },
+    { high: docked.length ? share.ask : undefined, scope: `${b.slug}/${v.chat}` });
   // Still being started, with no terminal to open yet. The send is on its way: nothing to press.
   if (!mine && v.pending.some((p) => !p.sent && Date.now() - p.at > SLOW_START)) { cards++; rows.push(card("starting-slow", `${b.name} is taking long to start`,
     `${S.agentName(S.agentOf(b))} hasn't started yet. Your message is still being sent.`, false, [])); }
@@ -381,28 +447,52 @@ function chat(v, b, t) {
   }
   rows.push(div().h(at.cut ? FOOT_SHORT : FOOT).flex_none());
   // A card that has just come up, or an automation's result: a reader at the end is taken to it.
-  const extra = all.length - v.items.length, news = at.extra != null && extra > at.extra;
+  const extra = v.derived.extra, news = at.extra != null && extra > at.extra;
   if (at.following && (cards > at.cards || news)) at.jump = true;
   else if (news) at.below = true;
   at.cards = cards; at.extra = extra;
-  if (at.jump) { at.jump = false; at.anchor = null; at.handle.scroll_to_item(rows.length - 1); }
+  at.end = rows.length - 1;
+  // The keyboard's reader has gone to it: nothing holds them elsewhere, and only the newest one is
+  // followed from. (What is in view already does not move.)
+  v.acted.reach = null;
+  if (reached) { if (reached !== rows[at.end]) at.following = false; at.jump = false; at.anchor = null; at.place = null; }
+  if (at.jump) { at.jump = false; at.anchor = null; at.stuck = null; at.handle.scroll_to_item(at.end); }
   else holdPlace(rows, at);
+  holdOffset(rows, at);
+  if (reached) at.handle.scroll_to_item(rows.indexOf(reached));
+  // Gone to once. One older than what is read of the conversation leaves the chat at its end.
+  // Kept until its row is there: a chat already open is drawn before it has been read back.
+  if (sought != null && (soughtRow != null || v.seek.read)) { if (soughtRow != null) at.handle.scroll_to_item(soughtRow); v.seek = null; }
 
   // A new bot whose first turn ended with nothing said can be greeted again.
   const silent = v.chat === S.HOME && !writing.length && !sent && !busy && !cards && v.items.length > 0 && v.items.every((i) => i.kind === "note") && st == null && S.driverOf(b) === "claude";
   const failed = !read && v.readError?.key === key ? v.readError.text : null;
   const running = st === "working" || st === "starting";
+  // (A card read whole has the chat to itself: the queue waits out of sight.)
+  const whole = docked.length > 0 && isWhole(v.asking);
+  const strip = whole ? null : queueStrip(t, waits, v.queueUi, v.queueOn(b, v.chat), { high: share.queue || 200 });
   const empty = read && (v.items.length === 0 || silent) && !writing.length && !sent && !busy && !cards;
   const glow = (v.glow ?? 0) > Date.now();
-  const ready = Boolean(v.msg.value().trim());
+  const ready = Boolean(v.msg.value().trim()) || v.box.draft.attachments.length > 0;
   const agent = S.agentOf(b);
   const models = v.models[agent] ?? S.AGENTS[agent]?.models ?? [["", "Default"]];
   const efforts = S.AGENTS[agent]?.efforts ?? null;
   const picked = [S.agentName(agent), b.model ? labelOf(models, b.model) : "", b.effort && efforts ? labelOf(efforts, b.effort) : ""].filter(Boolean).join(" ");
-  const group = (field, title, options) => v_flex().gap(4)
-    .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(title))
-    .child(pills(`opt-${field}`, options, field === "agent" ? agent : b[field] ?? "", t, (key, cx) => v.configure(b, { [field]: key }, cx)));
-  return v_flex().flex_1().min_h(0)
+  // What the chip offers: the agent, its model and its effort, the present ones ticked.
+  const picks = (field, title, options, value) => [{ header: title }, ...options.map(([key, label]) => ({ key: `${field}:${key}`, label, checked: key === value }))];
+  const choices = [
+    ...(v.agents.length > 1 ? picks("agent", "Agent", v.agents.map((key) => [key, S.agentName(key)]), agent) : []),
+    ...(S.driverOf(b) !== "screen" ? picks("model", "Model", models, b.model ?? "") : []),
+    ...(efforts ? picks("effort", "Effort", efforts, b.effort ?? "") : []),
+  ];
+  // (A model's own name may hold a ":".)
+  const choose = ({ key }, cx) => { const at = key.indexOf(":"); v.configure(b, { [key.slice(0, at)]: key.slice(at + 1) }, cx); };
+  return v_flex().id("chat-column").flex_1().min_h(0)
+    // What the docked card may take of the chat.
+    .on_size_change((size, cx) => {
+      const high = Math.round(size.height / (settings().zoom || 1));
+      if (Math.abs(high - (v.chatHigh ?? 0)) > 8) { v.chatHigh = high; if (docked.length) cx?.notify?.(); }
+    })
     .child(empty
       ? v_flex().flex_1().min_h(0).items_center().justify_center().gap(10).px(24)
         .child(v.avatar(b, t, 56))
@@ -412,34 +502,26 @@ function chat(v, b, t) {
             : clip(v.purpose[b.slug], 240) || `Ask ${b.name} anything. It remembers what matters across chats.`))
         .when(silent, (el) => el.child(button("kick-again", "Try again", t, (cx) => v.retryKickoff(b, cx), true)))
       // The conversation fades in the first time it is read. Each chat is its own element: a switch to one already read doesn't.
-      : v_flex().relative().flex_1().min_h(0)
-        .child(v_flex().id(`chat-rows-${b.slug}-${v.chat}`).flex_1().min_h(0).track_scroll(at.handle).overflow_y_scrollbar().opacity(read || sent || cards ? 1 : 0).transition("opacity", FADE).children(rows))
+      : hand(v_flex().id("chat-hand").relative().flex_1().min_h(0), at)
+        .child(v_flex().id(`chat-rows-${b.slug}-${v.chat}`).flex_1().min_h(0).track_scroll(at.handle).on_scroll_wheel((e, cx) => { if (wheel(at, e)) cx.notify(); }).overflow_y_scrollbar().opacity(read || sent || cards ? 1 : 0).transition("opacity", FADE).children(rows))
         .when(!read && !sent && !cards, (el) => el.child(v_flex().absolute().top(0).left(0).size_full()
           .child(awaited(t, failed, failed ? (cx) => { v.readError = null; v.unreadFrom = null; v.loadChat(cx); cx.notify(); } : null))))
         .when(!at.following && (at.below || at.cut || asking > 0), (el) => el.child(latest("chat-latest", asking > 0, t, (cx) => { v.toEnd(); cx.notify(); }))))
+    .when(Boolean(dock), (el) => el.child(row(div().pb(6).child(dock))))
     .when(Boolean(v.note) && v.note !== failed, (el) => el.child(row(div().pb(6).text_size(12).text_color(t.ansi1).child(v.note))))
     .child(h_flex().w_full().flex_none().justify_center().px(24)
-      // Files dropped on the composer are named in the message, for the bot to read.
-      .child(v_flex().id("composer").w_full().max_w(760).p(6).gap(4).rounded(12).border_1().border_color(glow ? t.accent : t.input).bg(t.surface)
-        .on_drop((e, cx) => { const had = v.msg.value(); v.msg.set_value(`${had}${had && !had.endsWith("\n") ? "\n" : ""}${(e.paths ?? []).join("\n")}\n`); cx.notify(); })
-        .child(div().px(6).pt(4).child(Textarea.new(v.msg).w_full().text_size(13.5)))
-        .when(Boolean(v.menu), (el) => el.child(v_flex().gap(8).px(6).py(6).rounded(8).bg(t.background)
-          .when(v.agents.length > 1, (x) => x.child(group("agent", "AGENT", v.agents.map((key) => [key, S.agentName(key)]))))
-          .when(S.driverOf(b) !== "screen", (x) => x.child(group("model", "MODEL", models)))
-          .when(Boolean(efforts), (x) => x.child(group("effort", "EFFORT", efforts)))))
-        .child(h_flex().items_center().gap(2)
-          .child(iconButton("attach", "folder", t, () => openPath(b.home)))
-          .child(div().flex_1())
-          .child(h_flex().id("chip-model").h(24).px(8).gap(4).flex_none().items_center().rounded(7).cursor_pointer()
-            .text_size(12).text_color(v.menu ? t.foreground : t.muted).bg(v.menu ? t.selected : CLEAR)
-            .hover((s) => s.bg(t.hover)).on_click((_e, cx) => v.openMenu(b, cx))
-            .child(picked).child(ic("chevron-down", 12, t.dim)))
-          // Stop is there all the while it works or starts, beside Send.
-          .when(running, (el) => el.child(h_flex().id("stop").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer().bg(t.solid)
-            .tooltip(`Stop ${b.name}`).on_click((_e, cx) => v.act(cx, () => S.interrupt(b, v.chat))).child(ic("square", 11, t.solid_foreground))))
-          .child(h_flex().id("send").ml(4).size(26).flex_none().items_center().justify_center().rounded(26).cursor_pointer()
-            .bg(ready ? t.solid : t.raised).on_click((_e, cx) => v.sendMsg(cx))
-            .child(ic("arrow-up", 14, ready ? t.solid_foreground : t.dim))))))
+      .child(v_flex().w_full().max_w(760).min_w(0).gap(6)
+        .when(Boolean(strip), (el) => el.child(strip))
+        .child(composerView(t, v.box, {
+          glow, label: `Message ${b.name}`, high: whole ? 1 : share.chips,
+          left: [K.iconButton("attach", "folder", `Open ${b.name}'s folder`, t, () => openPath(b.home)), ...(at.usage?.used ? [meter(t, at.usage)] : [])],
+          right: [
+            K.popMenu("chip-model", picked, t, { menu: v.modelMenu, items: choices, disabled: !choices.length, say: `Agent and model: ${picked}`, onOpen: (cx) => v.loadModels(b, cx), onPick: choose }),
+            // Stop is there all the while it works or starts, beside Send.
+            ...(running ? [K.iconButton("stop", "square", `Stop ${b.name}`, t, (cx) => v.stopTurn(b, cx), { kind: "primary", round: true })] : []),
+            K.iconButton("send", "arrow-up", "Send", t, (cx) => v.sendMsg(cx), { kind: ready ? "primary" : "secondary", round: true }),
+          ],
+        }))))
     .child(row(div().h(24).px(8).pt(4).text_size(10.5).text_color(t.dim).truncate()
       .child(`This computer · ${b.home.replace(home(), "~")}`)));
 }
@@ -447,17 +529,17 @@ function chat(v, b, t) {
 
 // The conversation with its automation results and memory changes, in time order. Kept until one of
 // them changes: this is asked for on every keystroke.
-function derived(v, title) {
-  const c = v.derived;
-  if (c && c.items === v.items && c.results === v.results && c.history === v.history && c.chat === v.chat && c.title === title) return c.all;
+function derived(v, title, deck) {
+  const c = v.derived, rev = deck?.rev;
+  if (c && c.items === v.items && c.results === v.results && c.history === v.history && c.chat === v.chat && c.title === title && c.deck === deck && c.rev === rev) return c.all;
   const extra = [
     ...(v.chat === S.HOME ? (v.results ?? []).map((r) => ({ kind: "result", id: `res-${r.id}-${r.at}`, at: r.at, r })) : []),
     ...(v.history ?? []).filter((r) => (r.by === "tidy" ? v.chat === S.HOME : ["chat", "forget", "kept"].includes(r.by) && r.source === title)).map((r) => ({ kind: "memory", id: `mem-${r.id}`, at: r.at, r })),
   ];
   let clockAt = 0;
-  const timed = v.items.map((i) => ({ ...i, _t: (clockAt = Math.max(clockAt, i.at || 0)) }));
+  const timed = (deck ? merge(v.items, deck) : v.items).map((i) => ({ ...i, _t: (clockAt = Math.max(clockAt, i.at || 0)) }));
   const first = timed[0]?._t ?? 0;
   const all = [...timed, ...extra.filter((x) => x.at >= first).map((x) => ({ ...x, _t: x.at }))].sort((x, y) => x._t - y._t);
-  v.derived = { items: v.items, results: v.results, history: v.history, chat: v.chat, title, all };
+  v.derived = { items: v.items, results: v.results, history: v.history, chat: v.chat, title, deck, rev, all, extra: all.length - timed.length };
   return all;
 }

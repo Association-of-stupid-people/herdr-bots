@@ -18,13 +18,16 @@
 // Text goes when its turn ends (Stop). A turn cut short has no Stop: its text goes when the next turn
 // writes or ends, when a poll finds the chat idle for a while, when the chat starts again or is closed
 // or removed, or by a sweep once the chat has been quiet ten minutes. No process is left behind to do it.
+// (That is the files. What a view has read of a finished reply stays until the saved one is drawn.)
 //
 // For the view:
 //   const v = await poll(b, chat, items, { busy, room })  on a timer under five seconds while a chat is
 //       shown. items: what S.transcript gave last; busy: the chat is working. v: another number when
 //       partial() may answer differently; each reader keeps the last it saw and draws again when it
-//       differs. Nothing is given up on until polls have found the chat not working for five seconds
-//       (a finished message: thirty).
+//       differs. In a chat a finished message is kept until `items` hold it, since the session file can
+//       be written after the chat turns idle; one cut short goes five seconds after the conversation says
+//       so. (Either goes after five minutes, should the saved copy never be told for the same.) In a room
+//       nothing is given up on until polls have found it not working for five seconds (finished: thirty).
 //   partial(b, chat, items, room)  [{ id, text, done, at, asked, before }], oldest first. Give it the
 //       very items being drawn, in the same frame: then a reply is never on screen twice.
 // A reply belongs to one asking (the prompt it answers). It is drawn where that asking is: before the
@@ -38,10 +41,12 @@
 import { home, readTextFile, writeTextFile } from "herdr";
 import { exec, find, IS_WINDOWS } from "./win.js";
 import { quiet } from "./bot.js";
+import { withPermits } from "./permits.js";
 
 const SINCE = [2, 1, 152]; // the first Claude Code with MessageDisplay; an older one warns about it at every start
 const GONE_AFTER = 5000; // idle this long and still not in the conversation: a message cut short was never saved
-const DONE_GONE_AFTER = 30000; // a finished one is saved: the read or the post that brings it may just be slow
+const DONE_GONE_AFTER = 30000; // in a room, a finished one is saved: the post that brings it may just be slow
+const LOST = 5 * 60000; // in a chat: a saved copy not told for the same after this long won't be
 const AWAY = 5000; // no look for this long: the chat was not being shown
 const SAVED = 40; // a message being written is saved at the end: only the last this many are weighed
 const SLACK = 5000; // how far apart may be when a batch was read and when a post or a turn was noted
@@ -256,7 +261,9 @@ export async function launchArgs(b, chat, argv) {
     const { dir, settings: file } = filesOf(b, chat);
     const end = argv.indexOf("--") < 0 ? argv.length : argv.indexOf("--");
     const flags = argv.slice(0, end), rest = argv.slice(end);
-    let settings = settingsFor(sh, dir);
+    // Claude's permission questions come to the chat too (permits.js); a chat starts without them.
+    const own = settingsFor(sh, dir);
+    let settings = await withPermits(own, sh, b, chat).catch(() => own);
     const at = flags.findIndex((a) => a === "--settings" || a.startsWith("--settings="));
     if (at >= 0) {
       const joined = flags[at].includes("=");
@@ -349,7 +356,7 @@ function held(state, m, words, items) {
   const tail = [];
   for (let n = items.length - 1; n >= 0 && tail.length < SAVED; n--) {
     const i = items[n];
-    if ((i.kind === "text" || i.kind === "limit") && !older?.has(i.id.replace(/-\d+$/, ""))) tail.push(squash(i.text));
+    if ((i.kind === "text" || i.kind === "limit" || i.kind === "error") && !older?.has(i.id.replace(/-\d+$/, ""))) tail.push(squash(i.text));
   }
   return tail.reverse().join("").includes(words); // one message may be saved as several blocks
 }
@@ -359,6 +366,11 @@ function held(state, m, words, items) {
 // The items that begin a turn. A message that reached a turn already running (`queued`) begins none.
 const ASKS = new Set(["user", "sched", "mail", "worker"]);
 const says = (i) => i.kind === "text" || i.kind === "limit";
+// Whether the conversation says m's turn was cut off: then it may never have been saved.
+function cutOff(m, items) {
+  const asked = m.prompt ? items.findIndex((i) => i.prompt === m.prompt) : -1;
+  return asked >= 0 && items.slice(asked + 1).some((i) => i.kind === "error" || (i.kind === "note" && i.text === "Interrupted") || (ASKS.has(i.kind) && !i.queued && i.prompt !== m.prompt));
+}
 // Where m's asking is in a chat: `asked` whether its question has been read, `next` the first asking
 // after it (-1: none). A question not among the items is older than what was asked after the reply began
 // to show.
@@ -384,8 +396,10 @@ function weigh(state, items, room) {
   }
   // Said in a room: by when it was posted as well as by its words (bots repeat themselves). A long
   // reply is posted cut to its end.
-  const posted = room ? items.filter((p) => !p.line).map((p) => ({ at: p.at, words: squash(p.text) })) : [];
-  const isPost = (x) => posted.some((p) => p.at >= x.m.first - SLACK && p.words && (x.m.done ? p.words.includes(x.words) || x.words.endsWith(p.words) : p.words === x.words));
+  // A turn cut short is posted as what was saved of it, quoted: all that had stopped growing by then
+  // is shown there, or never will be.
+  const posted = room ? items.filter((p) => !p.line).map((p) => ({ at: p.at, words: squash(p.text), cut: p.partial })) : [];
+  const isPost = (x) => posted.some((p) => p.at >= x.m.first - SLACK && p.words && (p.cut ? x.m.grew <= p.at || p.words.includes(x.words) : x.m.done ? p.words.includes(x.words) || x.words.endsWith(p.words) : p.words === x.words));
   let upTo = -1; // in a room, what was said before a posted reply is over with it
   if (room) all.forEach((x, n) => { if (isPost(x)) upTo = n; });
   all.forEach((x, n) => {
@@ -420,7 +434,7 @@ export function partial(b, chat, items = [], room = null) {
 }
 
 /** Reads what has been written since. A number, another one once partial() may answer differently. */
-export async function poll(b, chat, items = [], { busy = false, room = null } = {}) {
+export async function poll(b, chat, items = [], { busy = false, room = null, closed = false } = {}) {
   const key = keyOf(b, chat), { dir } = filesOf(b, chat), now = Date.now();
   const state = chats.get(key) ?? fresh();
   chats.set(key, state);
@@ -446,7 +460,8 @@ export async function poll(b, chat, items = [], { busy = false, room = null } = 
   const over = new Map(weigh(state, items, room).map((x) => [x.m.id, x.over]));
   for (const m of [...state.messages.values()]) {
     const how = over.get(m.id);
-    const limit = m.done ? DONE_GONE_AFTER : GONE_AFTER;
+    // (With its terminal gone nothing more is saved: what was to be is on disk, and read by now.)
+    const limit = room || closed ? (m.done ? DONE_GONE_AFTER : GONE_AFTER) : !m.done && cutOff(m, items) ? GONE_AFTER : LOST;
     const never = rested && now - state.idle >= limit && now - m.grew >= limit;
     if (how === "gone" || (how === "held" && (m.done || rested)) || never) drop(state, m.id);
   }

@@ -79,7 +79,7 @@ const botOf = async (slug) => {
   return b;
 };
 // Deletes long past their Undo go when a screen opens, whether or not anything else has swept them.
-const sweep = async () => { try { await Trash.sweep(await S.listBots(), { forget: (b, chat, end) => forget(b, chat, { end }) }); } catch {} };
+const sweep = async () => { try { await Trash.sweep(await S.listBots(), { forget: (b, chats, end, all) => forget(b, chats, { end, all }) }); } catch {} };
 const undoable = (marks) => marks.filter((m) => !Trash.expired(m.at));
 
 function find(v, cx, templates) {
@@ -165,12 +165,13 @@ async function openRun(slug, r) {
   await show(slug, chat);
 }
 
-/** Leaves the dialog for a chat of the bot, reopening it first if it was closed. `draft`: its box. */
-async function show(slug, chat, draft) {
+/** Leaves the dialog for a chat of the bot, reopening it first if it was closed. `draft`: its box.
+ * `message`: the one to show. */
+async function show(slug, chat, draft, message) {
   let b = await botOf(slug);
   if (S.closedChats(b).some((c) => c.id === chat)) await S.reopenChat(b, chat);
   close();
-  openPanel({ slug, chat, ...(draft ? { draft } : {}) }, b.name);
+  openPanel({ slug, chat, ...(draft ? { draft } : {}), ...(message ? { message } : {}) }, b.name);
 }
 
 function chats(v, cx, slug) {
@@ -188,7 +189,7 @@ function chats(v, cx, slug) {
     cx?.notify();
   };
   const on = {
-    open: (chat, _message, cx, draft) => read(v, cx, async () => show(slug, chat, draft)),
+    open: (chat, message, cx, draft) => read(v, cx, async () => show(slug, chat, draft, message)),
     search: async (text, o) => {
       const got = await History.search(bot ?? (await botOf(slug)), text, o);
       // A chat found by its title shows its last words, also one far down the list.

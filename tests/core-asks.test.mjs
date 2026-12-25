@@ -140,12 +140,29 @@ test("only the request the terminal is blocked on gets buttons; what was settled
   assert.deepEqual((await A.readAsks(w.b)).map((a) => [a.terminal, a.how]), [["t1", "terminal"], ["t2", "terminal"]]);
   // No terminal is blocked on them any more: after a moment their hooks are let go, without a decision.
   fake.terminals = fake.terminals.map((x) => ({ ...x, status: "working" }));
-  assert.deepEqual(await A.readAsks(w.b), []);
-  assert.equal((await P.requests(w.b)).length, 2); // too new to be sure
+  // (By the requests' own times, not the clock: a slow step must not age them.)
   const now = Date.now;
-  Date.now = () => now() + 60000;
-  try { await A.readAsks(w.b); } finally { Date.now = now; }
+  try {
+    Date.now = () => first.request.at + 9000;
+    assert.deepEqual(await A.readAsks(w.b), []);
+    assert.equal((await P.requests(w.b)).length, 2); // too new to be sure
+    Date.now = () => second.request.at + 60000;
+    await A.readAsks(w.b);
+  } finally { Date.now = now; }
   assert.deepEqual([await first.done, await second.done], [null, null]);
+});
+
+test("a request is as old as it was when the terminals were looked at: a slow listing lets none go", async () => {
+  const w = await world();
+  w.add("t1", { msg: "approve Bash: x", status: "working" }); // not noted as blocked yet
+  await asked(w, "Bash", bash("x"));
+  const now = Date.now, from = fake.log.exec.length;
+  // The listing comes back a minute later, by when the terminal may well be blocked.
+  Date.now = () => now() + (fake.log.exec.slice(from).some((x) => String(x.args[1]).includes(".req")) ? 60000 : 0);
+  try { await A.readAsks(w.b); } finally { Date.now = now; }
+  assert.equal((await P.requests(w.b)).length, 1);
+  fake.terminals = fake.terminals.map((x) => ({ ...x, status: "blocked" }));
+  assert.equal((await one(w.b)).how, "hook");
 });
 
 test("one request takes one decision, from whichever copy is first; an ended hook leaves no ask", async () => {
@@ -288,7 +305,7 @@ test("a press means the card it was on: a request changed under it takes nothing
 test("a card is its own dialog's: not an answered one's, whatever the tool", async () => {
   const w = await world();
   const t = w.add("t1", { msg: "approve mcp__db__run: SELECT 1" });
-  await asked(w, "mcp__db__run", { sql: "SELECT 1", db: "main" });
+  const { request } = await asked(w, "mcp__db__run", { sql: "SELECT 1", db: "main" });
   assert.equal((await one(w.b)).how, "hook");
   // Answered in the terminal (its hook still waits); a helper's dialog of the same tool, with no hook.
   t.msg = "approve mcp__db__run: DROP TABLE users";
@@ -296,9 +313,9 @@ test("a card is its own dialog's: not an answered one's, whatever the tool", asy
   // hc names nothing: a request much older than this block belongs to an earlier dialog.
   t.msg = "approve mcp__db__run";
   assert.equal((await one(w.b)).how, "hook");
-  t.since = Date.now() + 10000;
+  t.since = request.at + 10000; // from the request, not the clock: a slow step must not age it
   assert.deepEqual([(await one(w.b)).how, (await one(w.b)).options], ["terminal", []]);
-  t.since = Date.now() + 500; // the status is noted a moment after the request is written
+  t.since = request.at + 500; // the status is noted a moment after the request is written
   assert.equal((await one(w.b)).how, "hook");
   // A question is compared by its words.
   const q = w.add("t2", { chat: "c2", kind: "question", msg: "answer: Which color? (Red · Blue)" });

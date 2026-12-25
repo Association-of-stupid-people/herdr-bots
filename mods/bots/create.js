@@ -32,6 +32,24 @@ async function claimFolder(name) {
   if (r.code !== 0 || !r.stdout.trim()) throw new Error(`Couldn't make the bot's folder${r.stderr.trim() ? `: ${r.stderr.trim()}` : "."}`);
   return r.stdout.trim();
 }
+// A bot that couldn't be made leaves nothing: its folder was made for it just now.
+async function filling(slug, fill) {
+  try { return await fill(); }
+  catch (e) { await exec("rm", ["-rf", "--", `${root(home())}/${slug}`]); throw e; }
+}
+/** The names no new bot's folder can have: folders there are, and those of bots there were. */
+export async function takenFolders() {
+  const r = await exec("sh", ["-c", 'for d in "$1" "$2"; do ls "$d" 2>/dev/null; done; echo ::; ls "$3" 2>/dev/null; true', "sh", root(home()), `${home()}/.herdr/bots-state`, removedDir()]);
+  const [there, removed = ""] = r.stdout.split("::").map((part) => part.split("\n").map((n) => n.trim()).filter(Boolean));
+  return new Set([...there, ...removed.map((n) => /^(.+)-\d{4}-\d\d-\d\d-/.exec(n)?.[1]).filter(Boolean)]);
+}
+/** The folder a new bot of this name would get, as far as `taken` goes (claimFolder decides). */
+export function folderFor(name, taken) {
+  const base = slugify(name);
+  let slug = base;
+  for (let n = 2; taken?.has(slug); n++) slug = `${base}-${n}`;
+  return slug;
+}
 // A new bot's own files are only ever made: it is refused if one is there.
 const make = (path, text) => writeTextFile(path, text, null);
 
@@ -53,32 +71,34 @@ export async function createBot(spec, bots) {
   if (!name) throw new Error("Add a name");
   if (bots.some((b) => b.name.toLowerCase() === name.toLowerCase())) throw new Error("Another bot already has that name.");
   const slug = await claimFolder(name), dir = `${root(home())}/${slug}`;
-  await exec("mkdir", ["-p", `${dir}/memory`, `${dir}/items`, `${dir}/automations`, `${dir}/outbox`, `${dir}/workers`, `${dir}/requests`, `${dir}/.claude/skills`]);
-  const tp = spec.template ?? null;
-  const meta = { name, agent: spec.agent || "claude", ...(spec.model ? { model: spec.model } : {}), ...(spec.effort ? { effort: spec.effort } : {}),
-    ...(spec.permission ? { permission: spec.permission } : {}), avatar: spec.picture ? "image" : `mascot:${spec.mascot}`, color: spec.color,
-    ...(spec.outfit ? { outfit: spec.outfit } : {}), ...(spec.picture ? { picture: spec.picture } : {}), created: new Date().toISOString(), first: true,
-    ...(tp ? { template: tp.id } : {}), ...(spec.kick ? { kick: spec.kick } : {}) };
-  await make(`${dir}/SOUL.md`, soulStarter(name, spec.about));
-  await make(`${dir}/MEMORY.md`, MEMORY_STARTER);
-  if (tp) {
-    // A template brings its skills (the ones left switched on), and its schedules turned off.
-    for (const skill of spec.skills ?? tp.skills ?? []) if (spec.templates?.skills?.[skill]) {
-      await exec("mkdir", ["-p", `${dir}/.claude/skills/${skill}`]);
-      await put(`${dir}/.claude/skills/${skill}/SKILL.md`, spec.templates.skills[skill]);
+  return filling(slug, async () => {
+    await exec("mkdir", ["-p", `${dir}/memory`, `${dir}/items`, `${dir}/automations`, `${dir}/outbox`, `${dir}/workers`, `${dir}/requests`, `${dir}/.claude/skills`]);
+    const tp = spec.template ?? null;
+    const meta = { name, agent: spec.agent || "claude", ...(spec.model ? { model: spec.model } : {}), ...(spec.effort ? { effort: spec.effort } : {}),
+      ...(spec.permission ? { permission: spec.permission } : {}), avatar: spec.picture ? "image" : `mascot:${spec.mascot}`, color: spec.color,
+      ...(spec.outfit ? { outfit: spec.outfit } : {}), ...(spec.picture ? { picture: spec.picture } : {}), created: new Date().toISOString(), first: true,
+      ...(tp ? { template: tp.id } : {}), ...(spec.kick ? { kick: spec.kick } : {}) };
+    await make(`${dir}/SOUL.md`, soulStarter(name, spec.about));
+    await make(`${dir}/MEMORY.md`, MEMORY_STARTER);
+    if (tp) {
+      // A template brings its skills (the ones left switched on), and its schedules turned off.
+      for (const skill of spec.skills ?? tp.skills ?? []) if (spec.templates?.skills?.[skill]) {
+        await exec("mkdir", ["-p", `${dir}/.claude/skills/${skill}`]);
+        await put(`${dir}/.claude/skills/${skill}/SKILL.md`, spec.templates.skills[skill]);
+      }
+      for (const s of tp.schedules ?? []) await put(`${dir}/automations/${slugify(`${tp.id}-${s.id}`)}.json`,
+        JSON.stringify({ name: `${tp.name}: ${s.what}`, cron: s.rrule, prompt: s.prompt, enabled: false }, null, 2) + "\n");
     }
-    for (const s of tp.schedules ?? []) await put(`${dir}/automations/${slugify(`${tp.id}-${s.id}`)}.json`,
-      JSON.stringify({ name: `${tp.name}: ${s.what}`, cron: s.rrule, prompt: s.prompt, enabled: false }, null, 2) + "\n");
-  }
-  for (const f of spec.files ?? []) { await exec("mkdir", ["-p", `${dir}/${f.path}`.replace(/\/[^/]+$/, "")]); await put(`${dir}/${f.path}`, f.text); }
-  if (spec.copy) {
-    await exec("mkdir", ["-p", `${dir}/${spec.copy.to}`]);
-    const r = await exec("cp", ["-R", `${spec.copy.from}/.`, `${dir}/${spec.copy.to}/`], { timeout: 5 * 60000 });
-    if (r.code !== 0) throw new Error(`Couldn't copy the old bot's files: ${r.stderr.trim() || "cp failed"}`);
-  }
-  if (spec.picture) await exec("cp", [`${appHome()}/${spec.picture}`, `${dir}/avatar.png`]);
-  await make(`${dir}/bot.json`, JSON.stringify(meta, null, 2) + "\n");
-  return slug;
+    for (const f of spec.files ?? []) { await exec("mkdir", ["-p", `${dir}/${f.path}`.replace(/\/[^/]+$/, "")]); await put(`${dir}/${f.path}`, f.text); }
+    if (spec.copy) {
+      await exec("mkdir", ["-p", `${dir}/${spec.copy.to}`]);
+      const r = await exec("cp", ["-R", `${spec.copy.from}/.`, `${dir}/${spec.copy.to}/`], { timeout: 5 * 60000 });
+      if (r.code !== 0) throw new Error(`Couldn't copy the old bot's files: ${r.stderr.trim() || "cp failed"}`);
+    }
+    if (spec.picture) await exec("cp", [`${appHome()}/${spec.picture}`, `${dir}/avatar.png`]);
+    await make(`${dir}/bot.json`, JSON.stringify(meta, null, 2) + "\n");
+    return slug;
+  });
 }
 
 // Not Expand-Archive: with a short 8.3 name in the path (RUNNER~1) PowerShell 5.1 can refuse its own files.
@@ -121,22 +141,24 @@ export async function importPackage(path, bots) {
   const plain = name;
   for (let n = 2; bots.some((b) => b.name.toLowerCase() === name.toLowerCase()); n++) name = `${plain} ${n}`;
   const slug = await claimFolder(name), home_ = `${root(home())}/${slug}`;
-  await exec("mkdir", ["-p", `${home_}/memory`, `${home_}/items`, `${home_}/automations`, `${home_}/outbox`, `${home_}/workers`, `${home_}/requests`, `${home_}/.claude/skills`]);
-  const copied = await exec("sh", ["-c", `cd "$1" || exit 1; cp SOUL.md "$2/" 2>/dev/null; cp avatar.png "$2/" 2>/dev/null
+  return filling(slug, async () => {
+    await exec("mkdir", ["-p", `${home_}/memory`, `${home_}/items`, `${home_}/automations`, `${home_}/outbox`, `${home_}/workers`, `${home_}/requests`, `${home_}/.claude/skills`]);
+    const copied = await exec("sh", ["-c", `cd "$1" || exit 1; cp SOUL.md "$2/" 2>/dev/null; cp avatar.png "$2/" 2>/dev/null
 [ -d skills ] && cp -R skills/. "$2/.claude/skills/"; [ -d .claude/skills ] && cp -R .claude/skills/. "$2/.claude/skills/"
-for f in memory/*.md; do [ -f "$f" ] && cp "$f" "$2/memory/"; done; [ -f MEMORY.md ] && cp MEMORY.md "$2/"; true`, "sh", dir, home_], { timeout: 5 * 60000 });
-  if (copied.code !== 0) throw new Error(`Couldn't copy the package: ${copied.stderr.trim() || "cp failed"}`);
-  if ((await readTextFile(`${home_}/SOUL.md`)) == null) await make(`${home_}/SOUL.md`, soulStarter(name, from.purpose ?? ""));
-  if ((await readTextFile(`${home_}/MEMORY.md`)) == null) await make(`${home_}/MEMORY.md`, MEMORY_STARTER);
-  for (const s of manifest?.schedules ?? []) if (s?.name && s?.cron) await put(`${home_}/automations/${slugify(s.name)}.json`,
-    JSON.stringify({ name: s.name, cron: s.cron, prompt: String(s.prompt ?? ""), ...(s.runs_in ? { runs_in: s.runs_in } : {}), ...(s.react ? { react: true } : {}), enabled: false }, null, 2) + "\n");
-  let picture = null;
-  if ((await exec("test", ["-f", `${home_}/avatar.png`])).code === 0) { try { picture = await makePicture(`${home_}/avatar.png`, slug); } catch {} }
-  await make(`${home_}/bot.json`, JSON.stringify({ name, agent: from.agent || "claude", avatar: picture ? "image" : from.avatar ?? "mascot:A1", color: from.color ?? "#b3dbf4",
-    ...(from.outfit ? { outfit: from.outfit } : {}), ...(picture ? { picture } : {}), created: new Date().toISOString(), first: true,
-    kick: "You were brought over from a package: your soul, skills and notes came with you, and your schedules arrived turned off. In your first reply, say in one line what you are for, then ask whether to turn each schedule on.", imported: isoNow() }, null, 2) + "\n");
-  if (dir !== path) await exec("rm", ["-rf", dir]);
-  return slug;
+  for f in memory/*.md; do [ -f "$f" ] && cp "$f" "$2/memory/"; done; [ -f MEMORY.md ] && cp MEMORY.md "$2/"; true`, "sh", dir, home_], { timeout: 5 * 60000 });
+    if (copied.code !== 0) throw new Error(`Couldn't copy the package: ${copied.stderr.trim() || "cp failed"}`);
+    if ((await readTextFile(`${home_}/SOUL.md`)) == null) await make(`${home_}/SOUL.md`, soulStarter(name, from.purpose ?? ""));
+    if ((await readTextFile(`${home_}/MEMORY.md`)) == null) await make(`${home_}/MEMORY.md`, MEMORY_STARTER);
+    for (const s of manifest?.schedules ?? []) if (s?.name && s?.cron) await put(`${home_}/automations/${slugify(s.name)}.json`,
+      JSON.stringify({ name: s.name, cron: s.cron, prompt: String(s.prompt ?? ""), ...(s.runs_in ? { runs_in: s.runs_in } : {}), ...(s.react ? { react: true } : {}), enabled: false }, null, 2) + "\n");
+    let picture = null;
+    if ((await exec("test", ["-f", `${home_}/avatar.png`])).code === 0) { try { picture = await makePicture(`${home_}/avatar.png`, slug); } catch {} }
+    await make(`${home_}/bot.json`, JSON.stringify({ name, agent: from.agent || "claude", avatar: picture ? "image" : from.avatar ?? "mascot:A1", color: from.color ?? "#b3dbf4",
+      ...(from.outfit ? { outfit: from.outfit } : {}), ...(picture ? { picture } : {}), created: new Date().toISOString(), first: true,
+      kick: "You were brought over from a package: your soul, skills and notes came with you, and your schedules arrived turned off. In your first reply, say in one line what you are for, then ask whether to turn each schedule on.", imported: isoNow() }, null, 2) + "\n");
+    if (dir !== path) await exec("rm", ["-rf", dir]);
+    return slug;
+  });
 }
 
 /**

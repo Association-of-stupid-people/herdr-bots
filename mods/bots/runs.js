@@ -17,7 +17,7 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile, terminals } from "herdr";
-import { put, send, start, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, limitOf, isoNow, gone, present, HOME } from "./store.js";
+import { put, start, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, isoNow, isDeleted, present, HOME } from "./store.js";
 import { uuid, identity, quiet } from "./bot.js";
 import { parse, latestDue } from "./cron.js";
 import { mail } from "./mail.js";
@@ -167,7 +167,7 @@ async function finish(b, run, outcome, text) {
  * that just arrived: [{ name, outcome, text }].
  */
 export async function tickRuns(b) {
-  if (await gone(b)) return [];
+  if (await isDeleted(b)) return [];
   const path = runsPath(b);
   const raw = await readTextFile(path);
   let list = [];
@@ -235,7 +235,7 @@ export async function scheduled(b, file, cron, now = Date.now()) {
 // `files`: false when its automations folder is known to be empty, so nothing is started to look.
 export async function runDue(b, files = true) {
   const failed = [];
-  if (await gone(b)) return failed; // a deleted bot runs nothing; after Undo its automations are as they were
+  if (await isDeleted(b)) return failed; // a deleted bot runs nothing; after Undo its automations are as they were
   if (files) await recover(`${b.home}/automations`, "ran");
   const all = files ? (await listAutomations(b)).filter((a) => a.enabled && a.valid && a.prompt.trim()) : [];
   if (!b.paused) {

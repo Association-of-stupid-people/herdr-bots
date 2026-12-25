@@ -246,8 +246,19 @@ function quick() {
   fake.commands.rm = (a) => attempt(() => rmSync(a.at(-1), { force: true }));
   fake.commands.mv = (a) => attempt(() => renameSync(a.at(-2), a.at(-1)));
   fake.commands.sleep = fake.commands.hc = () => ok();
+  const marks = (lock) => readdirSync(join(lock, "..")).filter((f) => f.startsWith(`${lock.split("/").pop()}.by-`));
   fake.commands.sh = ([, script, , ...rest]) => {
     if (script.includes('mkdir -p "$1"; find')) { mkdirSync(rest[0], { recursive: true }); return ok(); }
+    // store.js `locked`: taking a lock, asking who holds one, giving one back. (None runs out here: see `unlock`.)
+    if (script.includes('mkdir "$2" &&')) {
+      const [locks, lock, mine] = rest;
+      mkdirSync(locks, { recursive: true });
+      const r = attempt(() => mkdirSync(lock));
+      if (!r.code) { for (const f of marks(lock)) rmdirSync(join(locks, f)); mkdirSync(mine); }
+      return r;
+    }
+    if (script.includes('"$1".by-*')) return existsSync(rest[0]) ? ok(marks(rest[0]).map((f) => f.split(".by-").pop()).join("\n")) : { code: 1, stdout: "", stderr: "" };
+    if (script.includes('rmdir "$1" 2>/dev/null && rmdir "$2"')) return attempt(() => { rmdirSync(rest[0]); rmdirSync(rest[1]); });
     if (script.includes("stat -c")) return ok(rest.filter((d) => existsSync(d)).flatMap((d) => readdirSync(d).filter((f) => f.endsWith(".json")).map((f) => `1 ${d}/${f}`)).join("\n"));
     if (script.includes("n=1; to=")) {
       const [mark, folder, key] = rest;

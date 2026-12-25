@@ -4,6 +4,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, ScrollHandle } from "gpui-base";
 import * as K from "./kit.js";
+import { tooOld } from "./queue.js";
 import { spinner } from "./ui.js";
 import { small } from "./chatparts.js";
 
@@ -37,6 +38,12 @@ export function queueState(cx) {
   return state;
 }
 
+// Why a press did nothing, when nothing came with it (queue.js). "unsure": its row says it.
+const WHY = {
+  held: "It is being changed.", sending: "Another message is on its way: try this one again in a moment.", gone: "That chat is gone.",
+  blocked: "It is asking something: answer that first.", failed: "It wasn't sent: see the message.", empty: "That message is on its way, or gone.",
+};
+
 // One thing done to the queue: what fails is said in the strip. The view then reads the queue again.
 function act(state, on, cx, work, then) {
   state.error = "";
@@ -44,8 +51,8 @@ function act(state, on, cx, work, then) {
     let ok = false;
     try {
       const done = await work();
-      ok = done !== false && done?.why !== "failed";
-      if (!ok) state.error = String(done?.error?.message ?? (done?.why === "held" ? "It is being changed." : "That message is on its way, or gone."));
+      ok = done !== false && !done?.why;
+      if (!ok && done?.why !== "unsure") state.error = String(done?.error?.message ?? WHY[done?.why] ?? WHY.empty);
     } catch (e) { state.error = String(e?.message ?? e); }
     await then?.(ok, cx);
     await on.changed?.(cx);
@@ -110,9 +117,10 @@ const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, 300)
 function row(t, item, n, count, state, on) {
   const tone = K.tones(t), id = `queued-${item.id}`;
   if (state.editing?.id === item.id) return editor(t, state, false);
-  const sending = item.state === "sending", doubt = item.state === "unsure" || item.state === "failed";
+  const sending = item.state === "sending", doubt = item.state === "unsure" || item.state === "failed", old = tooOld(item);
   const note = sending ? "Sending…" : item.typed !== undefined ? `You were changing this: ${oneLine(item.typed)}. It waits until you save or cancel.` : item.state === "unsure" ? "It may have been sent already. It won't be sent again by itself."
-    : item.state === "failed" ? `Not sent: ${oneLine(item.error) || "something went wrong"}` : undefined;
+    : item.state === "failed" ? `Not sent: ${oneLine(item.error) || "something went wrong"}`
+    : old ? "It has waited for more than a day, so it isn't sent by itself." : undefined;
   const button = (key, icon, label, work, opts = {}) => K.iconButton(`${id}-${key}`, icon, label, t, (cx) => work(cx), opts);
   const line = K.listRow(id, t, {
     title: oneLine(item.text), tip: String(item.text).slice(0, 600),
@@ -123,7 +131,8 @@ function row(t, item, n, count, state, on) {
       button("edit", "pencil", "Edit", (cx) => edit(state, item, on, cx)),
       // It goes back to waiting its turn; it isn't sent by this press.
       doubt ? K.button(`${id}-again`, "Queue again", t, (cx) => act(state, on, cx, () => on.resend(item.id)), { size: "sm" })
-        : button("now", "send", "Send now", (cx) => act(state, on, cx, () => on.sendNow(item.id)), { disabled: item.typed !== undefined }),
+        : old ? K.button(`${id}-send`, "Send", t, (cx) => act(state, on, cx, () => on.sendNow(item.id)), { size: "sm", disabled: item.typed !== undefined })
+          : button("now", "send", "Send now", (cx) => act(state, on, cx, () => on.sendNow(item.id)), { disabled: item.typed !== undefined }),
       button("remove", "trash", "Remove", (cx) => {
         if (Date.now() - state.removed < AGAIN) return;
         state.removed = Date.now();
@@ -133,7 +142,7 @@ function row(t, item, n, count, state, on) {
   });
   // What happened to it is said in full, under the row: in a narrow chat it would be cut beside the buttons.
   if (!note) return line;
-  return v_flex().w_full().min_w(0).flex_none().child(line).child(div().w_full().min_w(0).px(K.SPACE.sm).pb(K.SPACE.xs).child(small(t, note, doubt ? tone.warn : undefined)));
+  return v_flex().w_full().min_w(0).flex_none().child(line).child(div().w_full().min_w(0).px(K.SPACE.sm).pb(K.SPACE.xs).child(small(t, note, doubt || old ? tone.warn : undefined)));
 }
 
 /**
@@ -153,7 +162,7 @@ export function queueStrip(t, queue, state, on, { high = 200 } = {}) {
   const tone = K.tones(t), small_ = high < HEAD + ROW, shown = !small_ || state.open;
   const head = h_flex().w_full().flex_none().items_center().gap(K.SPACE.sm).px(K.SPACE.sm)
     .child(div().flex_1().min_w(0).text_size(K.TEXT.xs).text_color(tone.sub)
-      .child(`${items.length} queued${queue?.paused ? " · paused" : " · sent one at a time when it is free"}`))
+      .child(`${items.length} queued${queue?.paused ? " · paused" : items.some((i) => (i.state === "waiting" && !tooOld(i)) || i.state === "sending") ? " · sent one at a time when it is free" : " · waits for you"}`))
     .when(Boolean(queue?.paused) && items.length > 0, (x) => x.child(K.button("queue-resume", "Go on", t, (cx) => act(state, on, cx, () => on.resume()), { size: "sm" })))
     .when(small_ && items.length > 0, (x) => x.child(K.button("queue-show", state.open ? "Hide" : "Show", t, (cx) => { state.open = !state.open; cx.notify(); }, { size: "sm", kind: "ghost" })));
   return v_flex().id("queue-strip").w_full().min_w(0).flex_none().gap(K.SPACE.hair).py(K.SPACE.xs).rounded(K.RADIUS.lg).border_1().border_color(t.border).bg(t.surface)

@@ -2,51 +2,10 @@
 // saved message, without pulling a reader who is up in it, and at no cost while nothing is written.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
-import { fake, mod, texts, walk } from "./support/harness.mjs";
+import { fake, mod, walk, fire, byId } from "./support/harness.mjs";
 import { view, bot, term, idle } from "./ui-helpers.mjs";
+import { said, line, sessions, wrote, shown, tick, textOf, times, live, sessionReads } from "./ui-stream-helpers.mjs";
 
-const said = new Map(); // session -> its lines
-const line = (id, who, text) => JSON.stringify(who === "user"
-  ? { type: "user", uuid: id, timestamp: "2026-01-01T10:00:00Z", message: { content: text } }
-  : { type: "assistant", uuid: id, timestamp: "2026-01-01T10:00:00Z", message: { content: [{ type: "text", text }] } });
-
-/** `sh` as the chat's reader uses it; everything else it is asked for finds nothing. */
-function sessions() {
-  said.clear();
-  const sh = async (args) => {
-    const script = String(args[1]), last = String(args.at(-1));
-    if (script.includes('ls "$HOME"/.claude')) return { code: 0, stdout: `/t/${last}.jsonl\n`, stderr: "" };
-    if (!script.includes("api-request")) return { code: 0, stdout: "", stderr: "" };
-    return { code: 0, stdout: (said.get(/([^/]+)\.jsonl$/.exec(last)[1]) ?? []).join("\n"), stderr: "" };
-  };
-  fake.commands = new Proxy(fake.commands, { get: (all, name) => (/(^|[\\/])sh(\.exe)?$/.test(String(name)) ? sh : all[name]) });
-}
-
-/** One batch, as the hook leaves it on disk (stream.js). */
-async function wrote(b, chat, n, delta, { message = "m1", prompt = "p1", final = false, index = n } = {}) {
-  const { filesOf } = await mod("bots/stream.js"), { dir } = filesOf(b, chat);
-  await mkdir(dir, { recursive: true });
-  await writeFile(`${dir}/${prompt}.${n}`, `${JSON.stringify({ transcript_path: "/t/s.jsonl", turn_id: "t", message_id: message, index, final, delta })}\n`);
-  await writeFile(`${dir}/head`, `${prompt}\n`);
-}
-
-/** The bot view on one bot whose Home Chat has one message. */
-async function shown(slug, status = "working") {
-  const m = await view("view");
-  const { v, cx } = m;
-  sessions();
-  said.set(`s-${slug}`, [line(`${slug}-1`, "user", "the question")]);
-  const b = bot(slug, { session: `s-${slug}` });
-  v.bots = [b]; v.itemsBy[slug] = []; v.workersBy[slug] = []; v.purpose[slug] = ""; v.listed = true; v.size = 1400;
-  fake.terminals = [term(slug, status, { chat: "home" })];
-  v.pick(slug, cx);
-  await idle();
-  return { ...m, b };
-}
-const tick = async (m) => { m.cx.tick(200); await idle(); return m.draw(); };
-const textOf = (el) => texts(el).join("\n");
-const times = (el, what) => textOf(el).split(what).length - 1;
 /** The markdown rows of the conversation, in order, with how the row holding each is styled. */
 const messages = (el) => walk(el).filter((e) => e.$kids.some((k) => k?.$tag === "markdown"))
   .map((e) => ({ text: e.$kids.find((k) => k?.$tag === "markdown").$args[1], style: JSON.stringify(e.$calls.filter(([n]) => n !== "child")) }));
@@ -81,6 +40,7 @@ test("a reader at the end goes with the reply; one up in the chat stays and is t
   await wrote(b, "home", 0, "first\n");
   await tick(m);
   assert.equal(h.scrolled.length, n + 1, "taken along");
+  fire(byId(draw(), "chat-rows-bea-home"), "on_scroll_wheel", { delta: { x: 0, y: 1300 } }, cx);
   h.y = 300; v.quick(cx);
   n = h.scrolled.length;
   await wrote(b, "home", 1, "second\n");
@@ -144,7 +104,7 @@ test("a write is read at once after a quiet second, then at most once a second, 
   const m = await shown("fay");
   const { v, cx } = m;
   const watch = () => fake.watchers.find((w) => w.path.includes(".claude/projects/") || w.path.includes(".claude\\projects\\"));
-  const reads = () => fake.log.exec.filter((x) => String(x.args[1]).includes("api-request")).length;
+  const reads = sessionReads;
   const look = async (ms) => { t.mock.timers.tick(ms); v.quick(cx); await idle(); }; // no 1.5 s timer runs
   await look(0);
   assert.ok(watch(), "watched");
@@ -176,7 +136,7 @@ test("a write is read at once after a quiet second, then at most once a second, 
   await write("not this chat's", "another");
   await look(1500);
   assert.equal(reads(), before);
-  // The turn ends just after a read: read again at once, and not watched any more.
+  // The turn ends just after a read: read again at once, and watched a little longer, for a late write.
   await write("nearly there");
   before = reads();
   said.get("s-fay").push(line("fay-end", "assistant", "THE-END"));
@@ -184,8 +144,9 @@ test("a write is read at once after a quiet second, then at most once a second, 
   await look(100);
   assert.equal(reads() - before, 1);
   assert.equal(times(m.draw(), "THE-END"), 1);
-  await look(100);
-  assert.equal(v.followed, null);
+  assert.ok(watch(), "still watched");
+  await look(6000); await look(100); await look(100);
+  assert.equal(v.followed, null, "the reply is there: watched no more");
 });
 
 test("a read the session file asked for draws only when the conversation changed", async () => {
@@ -200,8 +161,12 @@ test("a read the session file asked for draws only when the conversation changed
   said.get("s-kim").push(line("kim-2", "assistant", "A new step."));
   v.loadChat(cx, true); await idle();
   assert.equal(drawn, 1);
+  v.drewAt = 0; // not drawn for a while: the time it has worked moves on
   v.loadChat(cx); await idle();
   assert.equal(drawn, 2, "the regular read still draws while it works");
+  m.draw();
+  v.loadChat(cx); await idle();
+  assert.equal(drawn, 2, "but not right after a draw, with nothing new");
 });
 
 test("an idle chat's session folder is not watched", async () => {
@@ -316,4 +281,135 @@ test("a read the host interrupted is made again at the next look, not in thirty 
   fake.terminals = [term("jo", "working", { chat: "home" })];
   v.slow(cx); await idle();
   assert.equal(times(m.draw(), "LATER-STILL"), 0);
+});
+
+test("the clock is not drawn again right after the view was", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const m = await shown("lee");
+  const { v, cx } = m;
+  const look = async (ms) => { t.mock.timers.tick(ms); v.quick(cx); await idle(); };
+  const write = async () => {
+    const w = fake.watchers.find((x) => x.path.includes(".claude"));
+    fake.watchers = fake.watchers.filter((x) => x !== w);
+    w.done([`${w.path}/s-lee.jsonl`]);
+    await idle();
+  };
+  await look(0); await look(1500);
+  said.get("s-lee").push(line("lee-2", "assistant", "a step"));
+  await write(); m.draw(); // as the host does after the read asked for it
+  let drawn = 0;
+  const notify = cx.notify;
+  cx.notify = () => { drawn++; return notify.call(cx); };
+  const clock = async (ms) => { await look(ms); drawn = 0; v.slow(cx); await idle(); return drawn; };
+  assert.equal(await clock(300), 0, "drawn 300 ms ago");
+  await look(1200);
+  await write(); // a write with nothing new in it: read, not drawn
+  assert.equal(await clock(100), 1, "not drawn for a while: the time it has worked moves on");
+});
+
+// ---- after the turn ----
+
+/** `shown` turned into a room of that one bot, at work on a post. */
+async function inRoom(slug) {
+  const m = await shown(slug);
+  const { v, b } = m;
+  const chat = `g-r-${slug}`, g = { id: `r-${slug}`, name: "Pair", members: [slug], reply: { kind: "mentions" }, stopped: {} };
+  v.groups = [g]; v.group = g; v.room = g.id; v.roomAt.loadedKey = `room:${g.id}`;
+  v.roomItems = [{ id: "q1", author: "owner", text: "go", at: Date.now() }];
+  v.roomTurns = [{ bot: slug, at: Date.now(), root: 1 }];
+  fake.terminals = [term(slug, "working", { chat })];
+  const post = (text, more = {}) => ({ id: `a${v.roomItems.length}`, author: { bot: slug, name: b.name }, text, at: Date.now(), root: 1, ...more });
+  return { ...m, chat, post, madeUp: true };
+}
+
+for (const [how, head] of [["stopped", "Stopped."], ["asked again", "Got another message while working."]]) {
+  test(`in a room, a turn ${how} shows its words in one place at every moment`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const slug = how === "stopped" ? "cut" : "more", m = await inRoom(slug);
+    const { v, b, chat, post } = m;
+    await live(t, m, 1000);
+    await wrote(b, chat, 0, "FIRST-LINE\n> a quote of its own\n");
+    await live(t, m, 500);
+    await wrote(b, chat, 1, "HALF-A-LI", { index: 1 });
+    await live(t, m, 1000);
+    const once = (when) => () => assert.equal(times(m.draw(), "FIRST-LINE"), 1, when);
+    once("as it is written")();
+    fake.terminals = [term(slug, "idle", { chat })];
+    await live(t, m, 3000, once("interrupted"));
+    v.roomTurns = [];
+    await live(t, m, 1000, once("off the list, not posted yet"));
+    // As groups.js posts it: what was saved, quoted, which may be less than was shown.
+    v.roomItems = [...v.roomItems, post(`${head} Before that it had said:\n\n> FIRST-LINE\n> > a quote of its own`, { partial: true })];
+    once("posted, at once")();
+    await live(t, m, 12000, once("and after"));
+    // What it writes next is shown again.
+    v.roomTurns = [{ bot: slug, at: Date.now(), root: 2 }];
+    fake.terminals = [term(slug, "working", { chat })];
+    await live(t, m, 500);
+    await wrote(b, chat, 0, "NEXT-ANSWER\n", { prompt: "p2", message: "m2" });
+    await live(t, m, 1000);
+    assert.equal(times(m.draw(), "NEXT-ANSWER"), 1);
+    assert.equal(times(m.draw(), "FIRST-LINE"), 1);
+  });
+}
+
+test("in a room, what is written for two posts does not read as one message", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const m = await inRoom("duo");
+  const { v, b, chat } = m;
+  await live(t, m, 1000);
+  await wrote(b, chat, 0, "ONE-ANSWER\n", { final: true });
+  await live(t, m, 500);
+  v.roomTurns.push({ bot: "duo", at: Date.now(), root: 2 });
+  await wrote(b, chat, 0, "TWO-ANSWER\n", { prompt: "p2", message: "m2" });
+  await live(t, m, 1000);
+  const shownNow = textOf(m.draw());
+  const between = shownNow.slice(shownNow.indexOf("ONE-ANSWER"), shownNow.indexOf("TWO-ANSWER"));
+  assert.ok(between.includes(b.name), `a head of its own before the second: ${JSON.stringify(between)}`);
+});
+
+// ---- the cost of it ----
+
+test("a reply being written is drawn about once a second, its last words soon after they come", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const m = await shown("fast");
+  const { cx, b } = m;
+  await live(t, m, 2000);
+  let drawn = 0;
+  const notify = cx.notify;
+  cx.notify = () => { drawn++; m.draw(); return notify.call(cx); };
+  for (let i = 0; i < 25; i++) { await wrote(b, "home", i, `line ${i}\n`, { index: i }); await live(t, m, 200, null, 200); }
+  assert.ok(drawn >= 4 && drawn <= 9, `${drawn} draws in 5 s of writing`);
+  await live(t, m, 1200, null, 200);
+  assert.equal(times(m.draw(), "line 24"), 1);
+  // Finished, with no new words: nothing to draw.
+  drawn = 0;
+  await wrote(b, "home", 25, "", { index: 25, final: true });
+  await live(t, m, 1000, null, 200);
+  assert.ok(drawn <= 1, `${drawn} draws for nothing new (only the clock)`);
+});
+
+test("a reader at the end is taken there again once the new lines are laid out", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const m = await shown("tall");
+  const { v, b } = m;
+  await live(t, m, 2000);
+  const handle = v.at.handle;
+  handle.view = 400; handle.content = 1000; handle.y = 600;
+  await live(t, m, 200, null, 100);
+  await wrote(b, "home", 0, "new lines\n");
+  await live(t, m, 200, null, 100);
+  m.draw(); // the scroll asked for here is worked out before the new lines have their height
+  const asked = handle.scrolled.length;
+  handle.content = 1100;
+  await live(t, m, 300, null, 100);
+  assert.ok(handle.scrolled.length > asked, "asked again");
+  // Up in the chat, nobody is moved.
+  fire(byId(m.draw(), "chat-rows-tall-home"), "on_scroll_wheel", { delta: { x: 0, y: 500 } }, m.cx);
+  handle.y = 100;
+  await live(t, m, 500, null, 100);
+  const was = handle.scrolled.length;
+  handle.content = 1300;
+  await live(t, m, 1000, null, 100);
+  assert.equal(handle.scrolled.length, was);
 });

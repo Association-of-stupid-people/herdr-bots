@@ -5,14 +5,14 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, TextareaState } from "gpui-base";
-import { home, props, run, shared, setShared, closeOverlay, checking, knownAgents, spaces, panes, terminals, pickFolder, notify } from "herdr";
+import { home, props, run, setShared, closeOverlay, checking, knownAgents, spaces, panes, terminals, pickFolder, notify } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as M from "./memory.js";
 import * as G from "./groups.js";
 import { mail } from "./mail.js";
-import { slugify, templateSoul, proposalSoul } from "./bot.js";
-import { createBot, importExport, EXPORT_PROMPT, nameFromExport } from "./create.js";
+import { templateSoul, proposalSoul } from "./bot.js";
+import { createBot, importExport, EXPORT_PROMPT, nameFromExport, takenFolders, folderFor } from "./create.js";
 import { MASCOTS, TILES, QUICK, ic, picture, lookOf, isDark, copyWorked, setupCard } from "./ui.js";
 import { TEXT, SPACE, RADIUS, HEIGHT, tones, button, textField, dropdown, listRow, field, chip, menuState, menuList, dialogState, dialogFrame, loadingState, emptyState, windowSize } from "./kit.js";
 import { openPanel, openRoom, menuRows } from "./nav.js";
@@ -177,6 +177,7 @@ export function renderDialog(v, t) {
 // ---- New bot ----
 
 function initNew(v, cx) {
+  if (!checking()) cx.spawn(async (cx) => { v.taken = await takenFolders(); cx.notify(); });
   const p = props() ?? {};
   v.agents = ["claude"]; v.busy = false; v.template = null; v.offer = p.offer ?? null; v.models = {}; v.picking = false; v.pic = {};
   v.form = { agent: "claude", model: "", effort: "", permission: "edits", mascot: MASCOTS[Math.floor(Math.random() * MASCOTS.length)], color: TILES[0][1], outfit: "", image: null };
@@ -281,7 +282,7 @@ function renderNew(v, t) {
         ...(S.AGENTS[f.agent] != null ? [choose("new-model", "Model", v.menus.model, models, f.model, set("model"))] : [])),
       pair(...(efforts ? [choose("new-effort", "Effort", v.menus.effort, efforts, f.effort, set("effort"))] : []),
         choose("new-perm", "Permission", v.menus.perm, S.PERMISSIONS.map(([key, text, hint]) => [key, text, hint]), f.permission, set("permission"))),
-      words(t, `Runs on this computer. Folder: ~/.herdr/bots/${name ? slugify(name) : "{name}"}`),
+      words(t, `Runs on this computer. Folder: ~/.herdr/bots/${name ? folderFor(name, v.taken) : "{name}"}`),
       ...(v.note ? [problem(t, v.note)] : []),
       ...setupCard(v, t, "new"),
     ],

@@ -24,12 +24,15 @@ const ICONS = { read: "file-text", edit: "pencil", write: "square-pen", search: 
 
 // Shutting a group shuts what was opened in it: opened again, it is a short list. A card opened while
 // it stands by itself keeps its place when later steps end.
+// `state.changed(cx)`: something was opened, shut or paged by a press, so the view's height changes
+// under its reader.
 const toggle = (state, card, inRun) => (cx) => {
   if (!state.open.delete(card.id)) { state.open.add(card.id); if (card.kind !== "run" && !inRun) state.kept.add(card.id); }
   else for (const c of card.cards ?? []) state.open.delete(c.id);
+  state.changed?.(cx);
   cx.notify();
 };
-const goPage = (state, key) => (page, cx) => { state.page.set(key, page); cx.notify(); };
+const goPage = (state, key) => (page, cx) => { state.page.set(key, page); state.changed?.(cx); cx.notify(); };
 
 /**
  * Reads the whole input and output of a step from the session file into the state, for `stepRows`'

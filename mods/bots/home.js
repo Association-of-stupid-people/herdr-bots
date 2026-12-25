@@ -25,6 +25,8 @@ const SECTIONS = [["needs_you", "Needs you"], ["working", "In progress"], ["wait
 export const FOLDED = { planned: true, snoozed: true, stale: true, closed: true };
 const WORKER_NAME = { requested: "Starting", starting: "Starting", running: "Working", asked: "Asked a question", finished: "Finished", failed: "Failed", stopped: "Stopped", ended: "Ended", stop: "Stopping" };
 const closed = (i) => i.status === "done" || i.status === "canceled";
+// What a blocked terminal waits for (main.js `asksWhat`), in the words of its line.
+const waitsFor = (v, a) => (v.asks[a] === "trust" ? "asks to trust its folder" : v.asksWhat?.[a]?.question ? "has a question" : v.asksWhat?.[a]?.plan ? "has a plan" : "asks for permission");
 // Where an item belongs on Home: by its status, unless it is snoozed or stale.
 export const sectionOf = (i) => (closed(i) ? "closed" : i.snoozed ? "snoozed" : i.stale ? "stale" : i.status);
 const PAGE = { open: 5, needs: 20, closed: 50 };
@@ -140,7 +142,7 @@ function homeTab(v, b, t) {
         .child(`Cancel ${list.length} stale ${list.length === 1 ? "item" : "items"}? Reason sent to the bot: “No activity for ${S.staleDays(b)} days.” Nothing is deleted.`));
       for (const x of extra) out.add(`ask-${x.address}`, listRow(`ask-${x.address}`, t, {
         leading: glyph("needs_you", t), press: false, passive: true,
-        title: `${x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? "An automation run" : b.name} ${v.asks[x.address] === "trust" ? "asks to trust its folder" : "asks for permission"} (see the chat)`,
+        title: `${x.labels?.worker ? `Worker #${x.labels.worker}` : x.labels?.run ? "An automation run" : b.name} ${waitsFor(v, x.address)} (see the chat)`,
         onPress: (cx) => { v.narrowPanel = false; v.toEnd(); cx.notify(); },
       }), 32);
       // Needs you twenty at a time, Closed fifty, the others five.

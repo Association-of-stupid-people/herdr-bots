@@ -15,6 +15,8 @@ const windows = process.platform === "win32";
 const realPath = Object.entries(process.env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
 const it = (name, fn) => test(name, { skip: !windows && "needs Windows", timeout: 20000 }, fn);
 const show = (value) => JSON.stringify(value);
+// The clipboard is the person's: what writes it runs only where asked for, as on CI's own machines.
+const clipboard = (name, fn) => test(name, { skip: !(windows && process.env.HERDR_TEST_CLIPBOARD === "1") && "writes the real clipboard: set HERDR_TEST_CLIPBOARD=1", timeout: 20000 }, fn);
 const fwd = (path) => path.replaceAll("\\", "/");
 
 /** A new machine whose home has a space and Vietnamese letters, seeing the real PATH. */
@@ -116,7 +118,7 @@ it("the guard's own hook command allows reads and refuses the rest", async () =>
 
 // ---- clipboard, pictures, packages ----
 
-it("copyText puts Vietnamese text with new lines and quotes on the clipboard", async () => {
+clipboard("copyText puts Vietnamese text with new lines and quotes on the clipboard", async () => {
   const { copyText } = await fresh();
   const text = 'Tiếng Việt: "đã xong" & 100% %PATH%\ndòng hai với \'nháy đơn\' $env:x\ndòng ba';
   await copyText(text);

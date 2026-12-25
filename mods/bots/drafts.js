@@ -61,8 +61,10 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
   }
   async function save(path, draft) {
     if (isEmpty(draft)) { await remove(path); return; }
-    await exec("mkdir", ["-p", path.replace(/\/[^/]*$/, "")]);
-    await S.put(path, JSON.stringify(draft));
+    // (The folder is nearly always there, and a program to make sure takes longer than the write.)
+    const text = JSON.stringify(draft);
+    try { await S.put(path, text); }
+    catch { await exec("mkdir", ["-p", path.replace(/\/[^/]*$/, "")]); await S.put(path, text); }
   }
 
   /** The draft of a chat: what waits to be written, else what is on disk. */
