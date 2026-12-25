@@ -2,7 +2,7 @@
 // window does the lowering, so it goes through a second bot object.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, idle, command } from "./support/harness.mjs";
 import { view } from "./ui-helpers.mjs";
@@ -86,7 +86,7 @@ async function everywhere(make) {
     const w = await make();
     let n = 0, lowering = null;
     fake.after = async () => {
-      if (++n !== k || lowering) return;
+      if (++n !== k || lowering || (w.from && !w.from())) return;
       fake.after = null;
       // (It may have to wait for a file the paused start is writing: then both go on.)
       lowering = lower(w).then(() => null, (e) => e);
@@ -475,4 +475,69 @@ test("a message that reaches OpenCode's server after the lowering is stopped the
   await assert.rejects(w.S.send(w.b, "hello"), /may already have read your message/);
   assert.equal(working, false, "the turn goes on at the server");
   assert.ok(w.rules.at(-1).some((r) => r.action === "shell" && r.effect === "deny"));
+});
+
+// ---- a lowering waits for nothing ----
+
+/** Another window holds the settings lock, and does not let go. */
+const holdSettings = () => mkdirSync(join(fake.home, ".herdr", "bots-state", "settings-scout.lock", "by-other"), { recursive: true });
+
+test("a lowering is written while another window holds the settings lock", async () => {
+  const w = await world();
+  chat(w, "t-home", { chat: "home", rights: "claude:full" });
+  holdSettings();
+  await lower(w);
+  assert.deepEqual([kept().permission, meta().permission, w.killed], ["ask", "ask", ["t-home"]]);
+});
+
+test("an older change's late write of the mode never lands over a newer choice", async () => {
+  const older = [["edits", { permission: "full" }], ["full", { permission: "edits" }], ["edits", { agent: "omp", permission: "full" }]];
+  for (const [from, patch] of older) {
+    await everywhere(async () => {
+      const w = await world({ permission: from });
+      const counted = join(state(), "choices.json");
+      return { ...w, from: () => existsSync(counted), go: () => w.S.configure(w.b, patch) };
+    });
+  }
+});
+
+// ---- what a newer choice started is not ended by an older one ----
+
+test("a worker started under a mode chosen since is left to run", async () => {
+  const w = await world();
+  chat(w, "t-home", { chat: "home", rights: "claude:full" });
+  const slow = slowFirstKill(w);
+  const older = w.S.configure(w.b, { permission: "ask" });
+  await settle(slow.held);
+  await raise(w);
+  const k = await withWorker(w);
+  await w.W.tickWorkers(w.other, [{ name: "p", path: k.project }]);
+  chat(w, "t-new", { chat: "home", rights: "claude:full" });
+  slow.go();
+  await older;
+  const workers = live(w).filter((r) => r.labels.worker);
+  assert.deepEqual([workers.length, k.file().status, k.file().error ?? null], [1, "running", null], String(w.killed));
+  assert.ok(!w.killed.includes("t-new"), String(w.killed));
+  assert.equal(kept().permission, "full");
+});
+
+test("an OpenCode turn started under a mode chosen since is left to run", async () => {
+  const w = await world({ agent: "opencode", session: "ses_a1" });
+  let go, held = null, sent = false;
+  const gate = new Promise((r) => { go = r; }), after = [], was = fake.commands.opencode;
+  fake.commands.opencode = (args) => {
+    const [, method, path] = args;
+    if (sent && method !== "get" && args[0] === "api") after.push(`${method} ${path}`);
+    if (path === "/api/session/ses_a1/interrupt" && !held) return (held = gate.then(() => was(args)));
+    if (sent && path === "/api/session/active") return ok('{"data":{"ses_a1":{"type":"running"}}}');
+    return was(args);
+  };
+  const older = w.S.configure(w.b, { permission: "edits" });
+  await settle(() => held !== null);
+  await lower(w);
+  await w.S.send(w.b, "hello");
+  sent = true;
+  go();
+  await older;
+  assert.deepEqual([after, live(w).map((r) => r.labels.rights), kept().permission], [[], ["opencode:ask"], "ask"]);
 });

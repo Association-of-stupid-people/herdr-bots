@@ -16,7 +16,7 @@
 // Cleaning up only ever touches files with these names, at this depth.
 //
 // Text goes when its turn ends (Stop). A turn cut short has no Stop: its text goes when the next turn
-// writes or ends, when a poll finds the chat idle for a while, when the chat starts again or is closed
+// writes, when a poll finds the chat idle for a while, when the chat starts again or is closed
 // or removed, or by a sweep once the chat has been quiet ten minutes. No process is left behind to do it.
 // (That is the files. What a view has read of a finished reply stays until the saved one is drawn.)
 //
@@ -116,18 +116,17 @@ printf '{"transcript_path":"%s","turn_id":"%s\\n' "\${s%%'"'*}" "\${j#*'"turn_id
 exit 0
 `;
 // The turn is over and the conversation holds it: the reply doesn't stay in a second place. Only the
-// files of its own prompt are emptied, so a queued turn that has begun keeps its own. Run async: Claude
-// Code names a Stop hook it waits for in its spinner. It may start before the last batch's hook has
-// written, so it gives that a moment. What was there when it started is from this turn or an earlier one
-// (one cut short, whose text nothing else may have taken), and is emptied too; older turns' emptied
+// files of its own prompt are emptied: run async (Claude Code names a Stop hook it waits for in its
+// spinner), it may start long after its turn, when a queued one has written, and no other file says
+// whether it is older. (An earlier turn cut short: the next turn's first batch takes its text.) It may
+// also start before the last batch's hook has written, so it gives that a moment. Other turns' emptied
 // files are removed.
 export const STOP = `exec >/dev/null 2>&1
 PATH=/usr/bin:/bin:$PATH
 d=\${1% }
 ${CHAT}[ -d "$d" ] || exit 0
-set -- "$d"/*
 ${INPUT}${BATCH}sleep 1
-for x in "$d/$p".* "$@"; do batch "$x" && echo x > "$x"; done
+for x in "$d/$p".*; do batch "$x" && echo x > "$x"; done
 set --
 for x in "$d"/*; do
   batch "$x" || continue
@@ -439,6 +438,9 @@ export async function poll(b, chat, items = [], { busy = false, room = null, clo
   const state = chats.get(key) ?? fresh();
   chats.set(key, state);
   state.late ||= now - state.polled >= AWAY;
+  // In a room a reply is nowhere but here until it is posted, which may be a while after it is done: an
+  // asking that was on screen before a look away keeps its newest message, to be judged like any other.
+  const seen = new Set(room ? [...state.messages.values()].map((m) => m.prompt) : []);
   const head = String((await read(`${dir}/head`)) ?? "").trim();
   if (/^[0-9A-Za-z-]+$/.test(head) && !state.turns.has(head)) state.turns.set(head, 0);
   // The last two turns seen: a late hook of the one before may have set `head` back.
@@ -446,10 +448,13 @@ export async function poll(b, chat, items = [], { busy = false, room = null, clo
   keep(state.turns, 4);
   if (chats.get(key) !== state) return ++changes; // cleared meanwhile
   // What finished while no one looked is saved, maybe further back than `items` reach, and a preview of
-  // it would sit under newer steps. Only a message still being written is kept: the newest.
+  // it would sit under newer steps. Only a message still being written is kept: the newest. (And nothing
+  // was found idle while nobody looked.)
   if (state.late) {
-    const newest = [...state.messages.keys()].at(-1);
-    for (const m of [...state.messages.values()]) if (m.done || m.id !== newest) drop(state, m.id);
+    const all = [...state.messages.values()], newest = all.at(-1)?.id;
+    const last = new Map(all.map((m) => [m.prompt, m.id])); // of each asking: what a room shows
+    for (const m of all) if (!(seen.has(m.prompt) && last.get(m.prompt) === m.id) && (m.done || m.id !== newest)) drop(state, m.id);
+    if (room) state.idle = 0;
     state.late = false;
   }
   await lookUp(state);

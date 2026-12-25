@@ -20,7 +20,7 @@ import { exec, find, argvOf, within, CMD_REFUSED, IS_WINDOWS } from "./win.js";
 import { need, noteAgents } from "./env.js";
 import { launchArgs, clear, sweep } from "./stream.js";
 import { entryOf, opencodeRules, opencodeModels, modeOf, modesOf, screenArgs, cached, remember } from "./harness.js";
-import { rightsOf, writeRights, markAdopted, claudeRules, checkFolder, toolsPath, safeId } from "./rights.js";
+import { rightsOf, writeRights, choiceOf, markAdopted, claudeRules, checkFolder, toolsPath, safeId } from "./rights.js";
 import { home, readTextFile, writeTextFile, terminals } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 
@@ -292,6 +292,16 @@ function oneByOne(b, fn) {
 
 // ---- starting with the rights the owner gives now ----
 
+// bot.json only shows the mode: what is kept is copied there, and again if it changed meanwhile.
+async function showMode(b) {
+  for (let i = 0; i < 3; i++) {
+    await rightsNow(b);
+    const mode = b.permission;
+    b.said = mode;
+    await saveMeta(b, { permission: mode });
+    if ((await rightsOf(b.slug, b)).permission === mode) return;
+  }
+}
 const rankOf = (mode) => PERMISSIONS.findIndex(([key]) => key === mode);
 /** What the owner gives the bot now, read from its file and put on `b`: never what an object remembers. */
 export async function rightsNow(b) {
@@ -364,7 +374,8 @@ let workerStopping = async () => null;
 /** work.js: called before a lowering ends a worker; gives what to call after, with the error if it lives on. */
 export const onWorkerStopped = (fn) => { workerStopping = fn; };
 // Ends a terminal; a worker that has more than the bot may do now says why, and `tell` gets what tells its bot.
-const endFor = (b, tell) => async (t) => {
+const endFor = (b, tell, spare) => async (t) => {
+  if (await spare?.([t])) return;
   if (!t.labels?.worker || !exceeds(t, permissionOf(b)[0])) return signal(t);
   const after = await workerStopping(b, t.labels.worker).catch(() => null);
   try { await signal(t); } catch (e) { await after?.(e); throw e; }
@@ -958,7 +969,7 @@ export async function interrupt(b, chat = HOME) {
 // background outlives both. `over`: the chat's programs are ended, so those commands are too, as
 // ending Claude Code's terminal ends its own. `lock`: the bot's rights are being lowered, so each
 // session is first told to ask about everything: nothing goes on under the old rules.
-async function endTurn(b, session, { lock = false, over = lock } = {}) {
+async function endTurn(b, session, { lock = false, over = lock, spare = async () => false } = {}) {
   if (!String(session ?? "").startsWith("ses_")) return;
   const oc = await find("opencode");
   if (!oc) return;
@@ -978,6 +989,7 @@ async function endTurn(b, session, { lock = false, over = lock } = {}) {
   const kin = kinOf(api, session, () => { failed ??= "it didn't say what else is running"; });
   const tell = async (id) => { if (lock) await api("patch", `/api/session/${id}`, { permissions: opencodeRules("ask") }); };
   const end = (id) => api("post", `/api/session/${id}/interrupt`);
+  if (await spare()) return;
   await tell(session);
   await end(session);
   const ended = new Set([session]);
@@ -985,11 +997,12 @@ async function endTurn(b, session, { lock = false, over = lock } = {}) {
   for (let pass = 0; pass < 2; pass++) {
     const under = [];
     for (const id of Object.keys((await list("/api/session/active")) ?? {})) if (!ended.has(id) && await kin(id)) under.push(id);
+    if (under.length && (await spare())) return;
     for (const id of under) await tell(id);
     for (const id of under) { await end(id); ended.add(id); }
     if (!under.length) break;
   }
-  if (over) {
+  if (over && !(await spare())) {
     const where = `location%5Bdirectory%5D=${encodeURIComponent(b.home)}`;
     for (const x of (await list(`/api/shell?${where}`)) ?? []) {
       if (x.status === "running" && /^sh_\w+$/.test(x.id) && await kin(x.metadata?.sessionID)) await api("delete", `/api/shell/${x.id}?${where}`);
@@ -1026,10 +1039,11 @@ export async function stop(b, chat = HOME) {
 }
 // Ending a terminal leaves an OpenCode turn going: each chat's is ended at the server, all of them
 // whatever fails for one.
-async function endTurns(b, how) {
+async function endTurns(b, how, spare) {
   if (driverOf(b) !== "opencode") return;
   const chats = allChats(b);
-  const done = await Promise.allSettled(chats.map((c) => endTurn(b, c.session, { over: true, ...how })));
+  const its = (c) => spare && (() => spare(chatTerms(b).filter((t) => (t.labels?.chat ?? HOME) === c.id)));
+  const done = await Promise.allSettled(chats.map((c) => endTurn(b, c.session, { over: true, ...how, spare: its(c) })));
   const bad = chats.filter((_, i) => done[i].status === "rejected");
   if (bad.length) throw new Error(`${done.find((d) => d.status === "rejected").reason.message} (${bad.map((c) => c.title).join(", ")})`);
 }
@@ -1045,11 +1059,11 @@ async function endEach(b, terms, before = null, end = signal) {
 // Ends every chat of the bot (its workers go on), so the next message starts with what changed.
 // With a terminal of one shown, a turn that can't be ended stops the change. With none, what kept
 // the turns from being ended is returned, and the change goes on.
-async function stopChats(b, how) {
+async function stopChats(b, how, spare) {
   const shown = chatTerms(b).length;
   let unended = null;
-  try { await endTurns(b, how); } catch (e) { unended = e; }
-  await endEach(b, chatTerms(b), shown ? unended : null);
+  try { await endTurns(b, how, spare); } catch (e) { unended = e; }
+  await endEach(b, chatTerms(b), shown ? unended : null, async (t) => { if (!(await spare?.([t]))) await signal(t); });
   return unended;
 }
 /** Ends the terminals that still run with other rights; their next message starts them with these. */
@@ -1081,49 +1095,55 @@ export async function configure(b, patch) {
   // The mode is written at once and never again: a stricter one holds from now on, whatever ending
   // the old run does. (Only a raise that comes with another harness waits for that one.)
   const early = patch.permission !== undefined && (lowered || !harness);
-  const mine = await oneByOne(b, async () => {
-    await exec("mkdir", ["-p", stateDir(b)]);
-    const names = [...Object.keys(patch), ...(harness ? ["model", "effort"] : [])]; // another harness takes these with it
-    const counted = await update(choicesPath(b), (all) => ({ ...all, ...Object.fromEntries(names.map((k) => [k, (all[k] ?? 0) + 1])) }), {});
-    if (early) {
-      const mode = { permission: patch.permission };
-      b.said = patch.permission || "edits";
-      await writeRights(b.slug, mode, b);
-      await saveMeta(b, mode);
-      await rightsNow(b);
-    }
-    return counted;
-  });
+  // Counting it and writing the mode take no lock, so a lowering waits for nothing.
+  await exec("mkdir", ["-p", stateDir(b)]);
+  const names = [...Object.keys(patch), ...(harness ? ["model", "effort"] : [])]; // another harness takes these with it
+  const floor = names.includes("permission") ? await choiceOf(b.slug) : 0; // above the kept one, also when the count was lost
+  const mine = await update(choicesPath(b), (all) => ({ ...all, ...Object.fromEntries(names.map((k) => [k, Math.max(all[k] ?? 0, k === "permission" ? floor : 0) + 1])) }), {});
+  if (early) {
+    await writeRights(b.slug, { permission: patch.permission }, b, mine.permission);
+    await showMode(b);
+  }
   // The rest is written when the chats are ended: what nobody has chosen again since.
   const save = () => oneByOne(b, async () => {
     const now = await choicesOf(b), last = (k) => now[k] === mine[k];
     if (harness && !last("agent")) return;
     const keep = Object.fromEntries(Object.entries(patch).filter(([k]) => last(k) && !(k === "permission" && early)));
-    if (keep.permission !== undefined) b.said = keep.permission || "edits";
     if (harness) {
       Object.assign(b, { agent: patch.agent });
       Object.assign(keep, { agent: patch.agent }, last("model") ? { model: patch.model ?? "" } : {}, last("effort") ? { effort: "" } : {});
     }
     if (!Object.keys(keep).length) return;
-    await writeRights(b.slug, keep, b);
+    await writeRights(b.slug, keep, b, keep.permission === undefined ? undefined : mine.permission);
+    const { permission, ...shown } = keep;
     // (The chats are read as they are now: one added meanwhile stays.)
-    await saveMeta(b, harness ? (meta) => ({ ...keep, session: newSession(b), chats: (meta.chats ?? []).map((c) => ({ ...c, session: newSession(b) })),
-      rooms: (meta.rooms ?? []).map((c) => ({ ...c, session: newSession(b) })) }) : keep);
+    await saveMeta(b, harness ? (meta) => ({ ...shown, session: newSession(b), chats: (meta.chats ?? []).map((c) => ({ ...c, session: newSession(b) })),
+      rooms: (meta.rooms ?? []).map((c) => ({ ...c, session: newSession(b) })) }) : shown);
+    if (permission !== undefined) await showMode(b);
     if (keep.model) await remember(agentOf(b), keep.model, put).catch(() => {});
     await rightsNow(b);
   });
+  // Chosen again meanwhile (something that ends the chats as this does), this change ends only what
+  // has more than the bot may do now: the newer one ends what else it has to.
+  const ending = ["permission", "agent", "effort", ...(driverOf(b) === "screen" ? [] : ["model"])];
+  const spare = async (terms) => {
+    const now = await choicesOf(b);
+    if (!ending.some((k) => now[k] > (mine[k] ?? 0))) return false;
+    await rightsNow(b);
+    return !terms.some((t) => exceeds(t, permissionOf(b)[0]));
+  };
   let unended = null;
   const also = (e) => { unended = unended ? new Error(`${unended.message} ${e.message}`) : e; };
-  try { if (!waits) { const e = await stopChats(b, { lock: lowered }); if (e) also(e); } }
+  try { if (!waits) { const e = await stopChats(b, { lock: lowered }, spare); if (e) also(e); } }
   catch (e) {
     if (lowered) also(e);
     else throw early ? new Error(`Saved the mode. ${e.message}`) : e;
   }
   // Workers run with the rights the bot had when they started, and are no chats: lowering ends them.
   const tell = [];
-  if (lowered) await endEach(b, termsOf(b).filter((t) => t.labels?.worker && exceeds(t, permissionOf(b)[0])), null, endFor(b, tell)).catch(also);
+  if (lowered) await endEach(b, termsOf(b).filter((t) => t.labels?.worker && exceeds(t, permissionOf(b)[0])), null, endFor(b, tell, spare)).catch(also);
   const kept = !(lowered && harness && unended);
-  if (kept) await save();
+  if (kept && !(early && Object.keys(patch).every((k) => k === "permission"))) await save();
   await tellAll(tell); // the bot is told once it is all saved
   if (lowered && unended) throw new Error(`${kept ? "Saved." : "Saved the stricter mode, not the new harness."} ${unended.message}`);
 }

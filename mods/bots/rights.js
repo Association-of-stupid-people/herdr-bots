@@ -89,15 +89,29 @@ export async function rightsOf(slug, meta) {
   return { ...mine, tools: Boolean(tools) && Object.keys(tools).length > 0, said: MODES.includes(meta?.permission) ? meta.permission : "" };
 }
 
-/** The owner changes it. `patch`: any of agent, permission, model, effort. `meta`: the bot as it is. */
-export async function writeRights(slug, patch, meta = {}) {
+/** The number of the choice the kept mode was written with (store.js counts them). */
+export async function choiceOf(slug) { return Number(parse(await read(rightsPath(slug)))?.choice) || 0; }
+
+/**
+ * The owner changes it. `patch`: any of agent, permission, model, effort. `meta`: the bot as it is.
+ * `choice`: the number of the choice a mode in `patch` comes from.
+ */
+export async function writeRights(slug, patch, meta = {}, choice) {
   const keys = Object.keys(clean(null)).filter((k) => patch[k] !== undefined);
   if (!keys.length) return;
   await exec("mkdir", ["-p", stateOf(slug)]);
-  const raw = await read(rightsPath(slug));
-  const had = raw != null ? clean(parse(raw)) : clean(meta);
-  const next = clean({ ...had, ...Object.fromEntries(keys.map((k) => [k, patch[k] === "" && k === "permission" ? "edits" : patch[k]])) });
-  await writeTextFile(rightsPath(slug), `${JSON.stringify(next)}\n`, raw);
+  // Nothing locks it: written over what was read, and again when that changed meanwhile. A mode
+  // chosen before the one that is there is not written: the later choice stays.
+  for (let i = 0; ; i++) {
+    const raw = await read(rightsPath(slug));
+    const now = raw != null ? parse(raw) : null;
+    const older = choice < now?.choice;
+    const set = keys.filter((k) => !(older && k === "permission")).map((k) => [k, patch[k] === "" && k === "permission" ? "edits" : patch[k]]);
+    const next = clean({ ...(raw != null ? clean(now) : clean(meta)), ...Object.fromEntries(set) });
+    const at = older ? now.choice : choice ?? now?.choice;
+    try { return await writeTextFile(rightsPath(slug), `${JSON.stringify(at ? { ...next, choice: at } : next)}\n`, raw); }
+    catch (e) { if (i >= 5) throw e; }
+  }
 }
 
 /** A new bot: what the owner chose for it, and no MCP server a removed one of its name had. */
