@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { fake, mod, texts, walk, byId, fire, makeBot } from "./support/harness.mjs";
 import { command } from "./support/herdr.mjs";
 import { view, bot, idle } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const item = (n, more = {}) => ({ n, title: `Item ${n}`, status: "planned", asks: [], links: [], activity: [], description: "", chat: "home", mtime: Date.now(), ...more });
 async function shown(items) {

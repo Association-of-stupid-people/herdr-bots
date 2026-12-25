@@ -6,6 +6,9 @@ import assert from "node:assert/strict";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { fake, reset, mod, mount, makeBot, idle, texts } from "./support/harness.mjs";
 import { env, LAYOUT } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const slash = (p) => p.replaceAll("\\", "/");
 /** The two ways a watch names a file. */

@@ -1,13 +1,18 @@
 // asks.js and permits.js: what a bot asks, as one list. A permission, a question or a plan is answered
 // only through Claude Code's own PermissionRequest hook, so a press can only do what its label says,
 // or nothing. The hook here is run for real, with sh, as Claude Code runs it.
-import test from "node:test";
+import { split } from "./support/parts.mjs";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake } from "./support/harness.mjs";
 import * as sc from "./support/screens.mjs";
 import { A, P, S, world, sleep, asked, end, drawn, bash, press, within, one } from "./support/asks.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+const test = split(3); // in parts side by side
+
+quick();
 
 test("a permission is shown whole and answered through the hook: allow once, or deny", async () => {
   const w = await world();

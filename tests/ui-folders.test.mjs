@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { readFile, writeFile, mkdir, readdir } from "node:fs/promises";
 import { fake, mod, texts, walk, byId, fire, renderOps, resetOps, command, makeBot } from "./support/harness.mjs";
 import { view, bot, term, idle } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const F = await mod("bots/folders.js");
 const keys = (rows) => rows.map((r) => (r.kind === "folder" ? r.folder.id : r.in ? `${r.in}/${r.key}` : r.key));

@@ -7,6 +7,9 @@ import { deflateSync, crc32 } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, idle, createContext, byId, TextareaState } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 globalThis.window = { viewport_size: () => ({ width: 1200, height: 900 }) };
 

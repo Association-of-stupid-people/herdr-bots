@@ -5,6 +5,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
 import * as L from "./support/lines.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const Q = await mod("bots/queue.js");
 const S = await mod("bots/store.js");

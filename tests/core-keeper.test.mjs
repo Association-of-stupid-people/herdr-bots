@@ -1,11 +1,16 @@
 // keeper.js: what is done for every bot, shown or not, by one copy of the mod at a time: queued
 // messages go out, hooks are told a window is there, and a removed chat leaves nothing.
-import test from "node:test";
+import { split } from "./support/parts.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, mod, makeBot, createContext, idle } from "./support/harness.mjs";
 import { A, S, world, asked, press, within, bash } from "./support/asks.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+const test = split(2); // in parts side by side
+
+quick({ real: ["lock"] }); // the locks are what this file is about: theirs run for real
 
 const K = await mod("bots/keeper.js"), Q = await mod("bots/queue.js"), D = await mod("bots/drafts.js");
 

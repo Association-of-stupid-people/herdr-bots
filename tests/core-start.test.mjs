@@ -6,6 +6,9 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, idle } from "./support/harness.mjs";
 import { view, bot, term, env } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick({ real: ["lock"] }); // the locks are what this file is about: theirs run for real
 
 const ok = (stdout = "{}") => ({ code: 0, stdout, stderr: "" });
 /** A mounted copy whose sends are only recorded. */

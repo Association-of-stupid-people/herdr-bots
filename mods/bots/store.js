@@ -913,11 +913,14 @@ export async function configure(b, patch) {
   // The mode is written at once and never again: a stricter one holds from now on, whatever ending
   // the old run does. (Only a raise that comes with another agent waits for that one.)
   const early = patch.permission !== undefined && (lowered || !agent);
+  // A chat saving its session writes bot.json too, without this lock, and a host that compares and
+  // writes in two steps lets it put the old mode back: looked at again, and written once more.
+  const hold = async () => { if (permissionOf(await rightsNow(b))[0] !== (patch.permission || "edits")) await saveMeta(b, { permission: patch.permission }); };
   const mine = await oneByOne(b, async () => {
     await exec("mkdir", ["-p", stateDir(b)]);
     const names = [...Object.keys(patch), ...(agent ? ["model", "effort"] : [])]; // another agent takes these with it
     const counted = await update(choicesPath(b), (all) => ({ ...all, ...Object.fromEntries(names.map((k) => [k, (all[k] ?? 0) + 1])) }), {});
-    if (early) await saveMeta(b, { permission: patch.permission });
+    if (early) { await saveMeta(b, { permission: patch.permission }); await hold(); }
     return counted;
   });
   // The rest is written when the chats are ended: what nobody has chosen again since.
@@ -946,6 +949,8 @@ export async function configure(b, patch) {
   if (lowered) await endEach(b, termsOf(b).filter((t) => t.labels?.worker && exceeds(t, permissionOf(b)[0])), endFor(b, tell)).catch(also);
   const kept = !(lowered && agent && unended);
   if (kept) await save();
+  // (Again once all is ended: a save that was under way has landed by now.)
+  if (early) await oneByOne(b, async () => { if ((await choicesOf(b)).permission === mine.permission) await hold(); });
   await tellAll(tell); // the bot is told once it is all saved
   if (lowered && unended) throw new Error(`${kept ? "Saved." : "Saved the stricter mode, not the new agent."} ${unended.message}`);
 }

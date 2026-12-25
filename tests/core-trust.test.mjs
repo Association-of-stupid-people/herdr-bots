@@ -6,6 +6,9 @@ import { existsSync, mkdirSync, readFileSync, rmdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, mount, makeBot, idle, texts } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const RULE = "─".repeat(100);
 // As Claude Code 2.1.355 draws it.

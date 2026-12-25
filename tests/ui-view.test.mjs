@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fake, mod, texts, walk, byId, fire } from "./support/harness.mjs";
 import { view, bot, term, never, idle, type } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 /** The bot view with two bots, "scout" shown. */
 async function shown() {

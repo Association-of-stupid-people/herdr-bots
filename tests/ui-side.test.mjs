@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { fake, mod, texts, walk, byId, fire, renderOps, resetOps } from "./support/harness.mjs";
 import { command } from "./support/herdr.mjs";
 import { view, bot, term, env, idle } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 // `count` bots with 5 chats and 10 workers each, all running something.
 function crowd(v, count, unfolded) {

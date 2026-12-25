@@ -6,6 +6,9 @@ import assert from "node:assert/strict";
 import { fake, fire, walk, byId } from "./support/harness.mjs";
 import { term, idle } from "./ui-helpers.mjs";
 import { said, line, wrote, shown, textOf, times, live } from "./ui-stream-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 /** The ids of the markdown elements drawn, with what each says. */
 const marks = (el) => walk(el).filter((e) => e.$tag === "markdown").map((e) => ({ id: e.$args[0], text: e.$args[1] }));

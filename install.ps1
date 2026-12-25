@@ -322,7 +322,9 @@ function Install-Mods {
   $running = $false
   if ($app) { try { & $app status | Out-Null; $running = $LASTEXITCODE -eq 0 } catch { Say "note: herdr-app did not run: $($_.Exception.Message)" } }
   if ($running) {
-    & $app check (Join-Path $AppHome 'mods/bots')
+    # Piped, so it is waited for: herdr-app.exe is a window program, and run bare it leaves the exit
+    # code of the call before it.
+    & $app check (Join-Path $AppHome 'mods/bots') | Out-Host
     if ($LASTEXITCODE -ne 0) { Say 'herdr-app check reported a problem with mods/bots (see above).' }
     & $app do layout.switch --name main-bots | Out-Null
     if ($LASTEXITCODE -eq 0) { Say 'Switched Herdr to the main-bots layout.'; return }

@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fake, texts, walk, byId, fire } from "./support/harness.mjs";
 import { view, bot, term, env, idle, type } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 async function shown(role = "view") {
   const m = await view(role);

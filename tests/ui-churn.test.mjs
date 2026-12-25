@@ -6,6 +6,9 @@ import assert from "node:assert/strict";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { fake, reset, mod, mount, makeBot, idle } from "./support/harness.mjs";
 import { env, LAYOUT, term } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 /** A view of the mod over bots that are really on disk. */
 async function mounted(role, bots = ["ada", "bea"]) {

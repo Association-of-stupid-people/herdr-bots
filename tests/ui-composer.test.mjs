@@ -7,6 +7,9 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, byId, fire, texts, walk, mod } from "./support/harness.mjs";
 import { view, bot, term, idle, type } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 async function shown() {
   const m = await view("view");

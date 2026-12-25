@@ -5,6 +5,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const MINUTE = 60000;
 /** Scout and Clerk, both at their prompts. `hc.fail(args)` answers in hc's place. */

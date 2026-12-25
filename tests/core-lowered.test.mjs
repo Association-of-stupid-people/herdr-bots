@@ -20,7 +20,7 @@ const TYPED = ["omp", "codex"].map((key) => ({ key, name: key, installed: true, 
 /** A Full bot, and a machine whose hc and OpenCode record what they are asked. */
 async function world(meta = {}, { status = "idle" } = {}) {
   reset();
-  fake.tools = inProcess(fake);
+  fake.tools = inProcess(fake, { nowait: true });
   await makeBot("scout", { first: false, permission: "full", ...meta });
   const S = await mod("bots/store.js"), W = await mod("bots/work.js"), R = await mod("bots/runs.js");
   fake.knownAgents = TYPED;
@@ -430,3 +430,23 @@ test("a new worker that is ended says why, wherever the lowering fell", async ()
   });
 });
 
+// ---- a session saved over the mode ----
+
+test("a session saved over the mode just written does not bring the old one back", async () => {
+  // A chat that starts saves its session in bot.json too, without the settings' lock. Where the host
+  // compares and writes in two steps, one that compared before the lowering may land after it.
+  const file = () => join(fake.home, ".herdr", "bots", "scout", "bot.json");
+  for (const when of ["at once", "while the chats are ended"]) {
+    const w = await world();
+    chat(w, "t-home", { chat: "home", rights: "claude:full" });
+    const stale = JSON.stringify({ ...meta(), session: "s-new" });
+    let landed = false;
+    const land = () => { landed = true; writeFileSync(file(), stale); };
+    if (when === "at once") fake.afterWrite = (path) => { if (!landed && path.endsWith("bot.json") && meta().permission === "ask") land(); };
+    else { const was = fake.commands.hc; fake.commands.hc = (args) => { if (args[0] === "kill" && !landed) land(); return was(args); }; }
+    await lower(w);
+    fake.afterWrite = null;
+    assert.ok(landed, when);
+    assert.deepEqual([meta().permission, meta().session], ["ask", "s-new"], when);
+  }
+});

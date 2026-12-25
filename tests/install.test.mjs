@@ -262,3 +262,34 @@ test("install.ps1: a PATH keeps its %VAR% entries and gets a folder once", { ski
   const r = spawnSync("pwsh", ["-NoProfile", "-Command", script], { encoding: "utf8", env: { ...process.env, SCRIPT: join(repo, "install.ps1") } });
   assert.deepEqual(r.stdout.trim().split(/\r?\n/), ["1=%HBHOME%/tools;/x;/y", "2=True", "3=/y"], r.stderr);
 });
+
+// herdr-app.exe is a window program: PowerShell does not wait for one that is run bare, and keeps the
+// exit code of the program before it. A console or .cmd stand-in would hide that, so one is compiled.
+const csc = join(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+test("install.ps1: a window-program herdr-app is waited for, and its check is reported", { skip: unix || !existsSync(csc) }, () => {
+  const root = mkdtempSync(join(own(), "install-"));
+  const bin = join(root, "bin"), app = join(root, "app"), home = join(root, "home");
+  for (const dir of [bin, app, home]) mkdirSync(dir);
+  writeFileSync(join(root, "stub.cs"), `class P { static int Main(string[] a) {
+  if (a.Length == 0 || a[0] != "check") return 0;
+  System.Threading.Thread.Sleep(500);
+  System.Console.WriteLine("bots/main.js: a problem");
+  System.Console.Error.WriteLine("on stderr too");
+  return int.Parse(System.Environment.GetEnvironmentVariable("STUB_CHECK"));
+} }`);
+  const built = spawnSync(csc, ["/nologo", "/target:winexe", `/out:${join(bin, "herdr-app.exe")}`, join(root, "stub.cs")], { encoding: "utf8" });
+  assert.equal(built.status, 0, built.stdout);
+  // Nothing of this PC's own: the stand-in is the only herdr-app there is to find.
+  const system = join(process.env.SystemRoot || "C:\\Windows", "System32");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(path|psmodulepath)$/i.test(k)));
+  Object.assign(env, { Path: [bin, system, join(system, "WindowsPowerShell", "v1.0")].join(";"), HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "local"), HERDR_APP_HOME: app });
+  for (const code of [1, 0]) {
+    const r = spawnSync(join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(repo, "install.ps1"), "-NoDeps"], { encoding: "utf8", input: "", env: { ...env, STUB_CHECK: String(code) } });
+    const out = r.stdout + r.stderr;
+    assert.equal(r.status, 0, out);
+    assert.match(out, /a problem[\s\S]*Switched Herdr/, out);
+    assert.match(out, /on stderr too/, out);
+    assert.equal(out.includes("herdr-app check reported a problem"), code === 1, `check exits ${code}: ${out}`);
+  }
+  assert.ok(existsSync(join(app, "mods", "bots", "main.js")));
+});

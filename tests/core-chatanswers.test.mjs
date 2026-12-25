@@ -4,6 +4,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { reset, mod, makeBot, idle, createContext, walk, texts, byId, fire } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 globalThis.window = { viewport_size: () => ({ width: 1200, height: 900 }) };
 

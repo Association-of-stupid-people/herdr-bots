@@ -2,7 +2,7 @@
 // (PowerShell is not on the test machine's PATH: a test stands in for it, or nothing runs.)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -92,21 +92,27 @@ test("the look guard reads only", async () => {
   // As Claude Code runs a hook on Windows: by Git's sh, with nothing of Git on PATH.
   const sh = windows ? await (await mod("bots/win.js")).find("sh") : "/bin/sh";
   const env = windows ? { SystemRoot: process.env.SystemRoot, PATH: join(process.env.SystemRoot, "System32") } : { PATH: "/nowhere" };
-  const shell = (command) => spawnSync(sh, [hook], { input: JSON.stringify({ tool_input: { command } }), env }).status;
-  for (const ok of ["gh pr view 12 --repo a/b", "gh pr view 1 -R github.com/a/b", "gh pr view https://github.com/a/b/pull/1", "gh pr list --repo=a/b",
+  const shell = (command) => new Promise((done, failed) => {
+    const child = spawn(sh, [hook], { env, stdio: ["pipe", "ignore", "ignore"] });
+    child.on("error", failed).on("close", done);
+    child.stdin.end(JSON.stringify({ tool_input: { command } }));
+  });
+  // Eight at a time: each is a program to start.
+  const answers = async (list, status) => { for (let i = 0; i < list.length; i += 8) await Promise.all(list.slice(i, i + 8).map(async (c) => assert.equal(await shell(c), status, c))); };
+  await answers(["gh pr view 12 --repo a/b", "gh pr view 1 -R github.com/a/b", "gh pr view https://github.com/a/b/pull/1", "gh pr list --repo=a/b",
     'gh pr list --search "is:open review-requested:@me"', "gh pr diff 3 --exclude '*.js'", "gh issue list --label=bug -L 5 --json number,title",
-    "gh pr list --search 'author:@me (draft) ~1 !x *'", 'gh issue list --search "Nguyễn Văn A"', "gh run view 7 --log-failed", "gh pr list --author=@me"]) assert.equal(shell(ok), 0, ok);
+    "gh pr list --search 'author:@me (draft) ~1 !x *'", 'gh issue list --search "Nguyễn Văn A"', "gh run view 7 --log-failed", "gh pr list --author=@me"], 0);
   // git has no place in a look, in any form.
-  for (const bad of ["git status", "git log -5 --oneline", "git diff HEAD", "git branch -a", "git -C x log", "git ls-files", "git show HEAD~1", "git diff *=/x/run.sh p1 p2"]) assert.equal(shell(bad), 2, bad);
+  await answers(["git status", "git log -5 --oneline", "git diff HEAD", "git branch -a", "git -C x log", "git ls-files", "git show HEAD~1", "git diff *=/x/run.sh p1 p2"], 2);
   // What the shell would expand after the check.
-  for (const bad of ["gh pr list *.com/a/b", "gh pr list -R a/b *", "gh pr view ?", "gh pr view [ab]", "gh pr view a]", "gh pr view ~/x", "gh pr view a~1", "gh pr view (a)", "gh pr view !x",
+  await answers(["gh pr list *.com/a/b", "gh pr list -R a/b *", "gh pr view ?", "gh pr view [ab]", "gh pr view a]", "gh pr view ~/x", "gh pr view a~1", "gh pr view (a)", "gh pr view !x",
     "gh pr view ^x", "gh pr view =ls", "gh pr list {a,b}", "gh pr list --search 'x' *", "gh pr list --search 'x'*", "gh pr list 'x", 'gh pr list "x', `gh pr list "a'" * "'b"`,
-    "gh pr view Nguyễn"]) assert.equal(shell(bad), 2, bad);
-  for (const bad of ["gh pr view 1 -R evil.com/o/r # --hostname github.com", "gh pr list -R a/b -R evil.com/a/b", "gh pr list -dR evil.com/a/b",
+    "gh pr view Nguyễn"], 2);
+  await answers(["gh pr view 1 -R evil.com/o/r # --hostname github.com", "gh pr list -R a/b -R evil.com/a/b", "gh pr list -dR evil.com/a/b",
     "gh pr view https://evil.com/o/r/pull/1", "gh pr view 1 -cw", "gh pr view https://github.com.evil.com/o/r/pull/1", "gh pr list --repo a/b --repo=evil.com/a/b",
     "gh pr list -R", "gh pr list -Revil.com/a/b", "gh pr view -w", "gh pr view --web=true", "gh pr view -w=true", "gh pr checks 1 --watch", "gh pr checks 1 --watch=true",
     "gh pr checks 1 -i 5", "gh pr checks 1 --interval=5", "gh pr checks 1 --fail-fast", "gh pr diff 1 --allow-escape-sequences", "gh pr merge 1", "gh alias list",
-    "gh pr view 1\t--web", "gh pr view\r-w", "gh pr view \u002dw", "gh pr list; rm x", 'gh pr view "-R" evil.com/a/b']) assert.equal(shell(bad), 2, bad);
+    "gh pr view 1\t--web", "gh pr view\r-w", "gh pr view \u002dw", "gh pr list; rm x", 'gh pr view "-R" evil.com/a/b'], 2);
 });
 
 test("the guard's hook command survives a quote in the path and refuses when it can't run", async () => {
