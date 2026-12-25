@@ -101,7 +101,9 @@ async function sidebar(slugs = ["scout"]) {
   const S = await mod("bots/store.js");
   return { ...m, v: m.view, S, bot: m.view.bots.find((b) => b.slug === slugs[0]) };
 }
-const round = async (v, cx) => { v.trustNext = {}; cx.tick(2000); await idle(); };
+// A copy that has not looked for the job in 8 s (SILENT, keeper.js) leaves a round out and has it on the
+// next, 2 s on. On a busy machine that long can pass between the mount and here: it looks first.
+const round = async (v, cx) => { await v.keeper.elect(); v.trustNext = {}; cx.tick(2000); await idle(); };
 
 test("with its view closed, every bot's own chats, side chats, rooms and runs are answered", async () => {
   const { v, cx } = await sidebar(["scout", "clerk"]);

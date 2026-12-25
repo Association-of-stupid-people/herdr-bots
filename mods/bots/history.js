@@ -8,7 +8,7 @@ import { chatsOf, closedChats, chatOf, addChat, saveMeta, sessionFile, statusOf,
 import { uuid } from "./bot.js";
 import { prepare, match, asked, fold } from "./find.js";
 import { claudeLine, REJECTED } from "./cards.js";
-import { hide, hideKeys, HIDDEN } from "./secrets.js";
+import { hide, hideKeys, finds, HIDDEN } from "./secrets.js";
 
 const claude = (b) => driverOf(b) === "claude";
 const claudes = (session) => /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(String(session ?? ""));
@@ -439,9 +439,10 @@ const ended = (r) => (!r ? "no result" : !r.isError ? "done" : REJECTED.test(tex
 const textOf = (content) => (typeof content === "string" ? content
   : (Array.isArray(content) ? content : []).map((c) => (c?.type === "text" ? c.text : c?.type === "image" ? "(an image)" : "")).filter(Boolean).join("\n"));
 // Looking for secrets is the slow part of an export (a few ms a KB in the app's engine), and Herdr ends
-// a script that takes too long: a stretch is given little to look through (`pacer`), a long message goes
-// in pieces, and of a step no more is looked through than could be shown.
-const HIDING = 12288, PIECE = 4096, NEAR = 400, LOOKED = 2 * SHOWN;
+// a script that takes too long: a stretch is given little to look through (`pacer`), a long text goes in
+// pieces, and of a step no more is gone through than is shown. What is shown is hidden first and cut
+// after: a cut can take from a secret the very part that tells it is one.
+const HIDING = 12288, PIECE = 4096, NEAR = 400, LONGEST = 2 * PIECE;
 const pacer = (pause) => {
   let spent = 0, began = Date.now();
   return async (size) => {
@@ -449,65 +450,73 @@ const pacer = (pause) => {
     spent += size;
   };
 };
-// The start of a text, to a line's end or a space where one is near, so that no key is cut in two.
-const upTo = (text, n) => (text.length <= n ? text : text.slice(0, Math.max(0, n - 500, text.lastIndexOf("\n", n), text.lastIndexOf(" ", n))));
-// The next piece of `text` from `from`: [its end, what finding it looked through]. It ends with a line;
-// in a line longer than a piece, at a space or a comma that nothing to hide lies across. (With no such
-// place the line goes whole.)
-function pieceEnd(text, from) {
-  if (text.length - from <= PIECE) return [text.length, 0];
+// Where the next piece of `text` from `from` ends. It ends with a line;
+// in a line longer than a piece, after the last space or comma that no pattern finds anything across.
+// (With no such place the line goes whole.)
+async function pieceEnd(text, from, pace) {
+  if (text.length - from <= PIECE) return text.length;
   const line = text.lastIndexOf("\n", from + PIECE - 1);
-  if (line >= from) return [line + 1, 0];
-  let looked = 0;
-  for (let at = from + PIECE - 1; at > from; at--) {
-    if (text[at] !== " " && text[at] !== ",") continue;
-    const before = text.slice(Math.max(from, at + 1 - NEAR), at + 1), after = text.slice(at + 1, at + 1 + NEAR);
-    looked += 4 * NEAR;
-    if (hide(before + after) === hide(before) + hide(after)) return [at + 1, looked];
+  if (line >= from) return line + 1;
+  const some = text.slice(from, from + PIECE + NEAR);
+  await pace(some.length); // looking for the finds is a look through it too
+  const found = finds(some);
+  for (let at = PIECE - 1; at > 0; at--) {
+    if ((some[at] !== " " && some[at] !== ",") || some[at + 1] === " " || some[at + 1] === "\t") continue;
+    if (!found.some(([a, b]) => a <= at && at + 1 < b)) return from + at + 1;
   }
   const end = text.indexOf("\n", from);
-  return [end < 0 ? text.length : end + 1, looked];
+  return end < 0 ? text.length : end + 1;
 }
-/** `hide`, a stretch at a time. */
-async function hidden(text, pace) {
-  const whole = hideKeys(text), out = [];
-  for (let from = 0; from < whole.length;) {
-    const [to, looked] = pieceEnd(whole, from);
-    await pace(to - from + looked);
-    out.push(hide(whole.slice(from, to)));
+/**
+ * `hide`, a stretch at a time: { text, cut }. With `most`, it stops once that much is there (`cut`),
+ * and before a run too long to hide in one go.
+ */
+async function hidden(text, pace, most = Infinity) {
+  const whole = hideKeys(text);
+  let out = "", from = 0;
+  while (from < whole.length && out.length <= most) {
+    const to = await pieceEnd(whole, from, pace);
+    if (most < Infinity && to - from > LONGEST) break;
+    await pace(to - from);
+    out += hide(whole.slice(from, to));
     from = to;
   }
-  return out.join("");
+  return { text: out, cut: from < whole.length };
 }
 
-// A block of its own that nothing in it can end. (Hidden first, then cut: half a key has no shape.)
-function block(text) {
-  let shown = hide(upTo(text, LOOKED)).replace(/\r\n?/g, "\n").trimEnd();
-  if (shown.length > SHOWN || text.length > LOOKED) shown = `${shown.slice(0, SHOWN)}\n… (cut)`;
+// A block of its own that nothing in it can end.
+async function block(text, pace) {
+  const some = await hidden(text, pace, SHOWN);
+  let shown = some.text.replace(/\r\n?/g, "\n").trimEnd();
+  if (shown.length > SHOWN || some.cut) shown = `${shown.slice(0, SHOWN)}\n… (cut)`;
   const fence = "`".repeat(Math.max(3, ...(shown.match(/`+/g) ?? []).map((x) => x.length + 1)));
   return [fence, shown, fence];
 }
-const inputOf = ({ input }) => {
+// What a step was given: the command, or all of it as JSON, with its texts hidden until enough is there.
+async function inputOf({ input }, pace) {
   if (typeof input?.command === "string") return input.command;
-  let left = LOOKED;
-  return JSON.stringify(input ?? {}, (_k, v) => {
-    if (typeof v !== "string") return v;
-    const some = upTo(v, Math.max(0, left));
-    left -= some.length;
-    return some.length < v.length ? `${hide(some)}…` : hide(some);
-  }, 2);
-};
+  let left = SHOWN;
+  const safe = async (v) => {
+    if (typeof v === "string") {
+      if (left < 0) return "…";
+      const some = await hidden(v, pace, left);
+      left -= some.text.length;
+      return some.cut ? `${some.text}…` : some.text;
+    }
+    if (!v || typeof v !== "object") return v;
+    const out = Array.isArray(v) ? [] : {};
+    for (const [k, x] of Object.entries(v)) out[k] = await safe(x);
+    return out;
+  };
+  return JSON.stringify(await safe(input ?? {}), null, 2);
+}
 async function toolLines(tool, results, commands, pace) {
   const r = results.get(tool.call), line = `- *${String(tool.name).replace(/[*_`<>[\]]/g, "\\$&")}*: ${ended(r)}`;
   if (!commands) return [line];
   const output = r ? textOf(r.content) : "";
-  if (typeof tool.input?.command !== "string") await pace(Math.min(JSON.stringify(tool.input ?? {}).length, LOOKED));
-  const input = inputOf(tool);
-  await pace(Math.min(input.length, LOOKED));
-  const out = [line, "", ...block(input)];
+  const out = [line, "", ...(await block(await inputOf(tool, pace), pace))];
   if (!output.trim()) return out;
-  await pace(Math.min(output.length, LOOKED));
-  return [...out, "", "Output:", "", ...block(output)];
+  return [...out, "", "Output:", "", ...(await block(output, pace))];
 }
 const stamp = (ms) => { if (!ms) return ""; const d = new Date(ms), t = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${t(d.getMonth() + 1)}-${t(d.getDate())} ${t(d.getHours())}:${t(d.getMinutes())}`; };
 // Who wrote a turn: what Herdr sent by itself is not the owner's, though it came as theirs.
@@ -545,7 +554,7 @@ export async function markdown(b, chat, { commands = false, pause = null } = {})
   for (const m of said) {
     const name = author(b, m);
     if (name !== who) { out.push(`## ${name}${m.at ? ` · ${stamp(m.at)}` : ""}`, ""); who = name; listing = false; }
-    if (m.text) { out.push(await hidden(m.text, pace), ""); listing = false; }
+    if (m.text) { out.push((await hidden(m.text, pace)).text, ""); listing = false; }
     if (!m.tools.length) continue;
     // Steps one after another make one list.
     if (listing && !commands) out.pop();

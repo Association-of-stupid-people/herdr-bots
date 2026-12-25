@@ -17,7 +17,7 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile, terminals } from "herdr";
-import { put, start, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, isoNow, isDeleted, present, HOME } from "./store.js";
+import { put, startAllowed, claudeHad, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, isoNow, isDeleted, present, HOME } from "./store.js";
 import { uuid, identity, quiet } from "./bot.js";
 import { parse, latestDue } from "./cron.js";
 import { mail } from "./mail.js";
@@ -126,10 +126,11 @@ export async function runAutomation(b, a) {
     await brief(b);
     await exec("mkdir", ["-p", stateDir(b)]);
     await update(runsPath(b), (list) => [...list, { id, name: a.name, file: a.file, session, at: Date.now(), react: a.react }]);
-    await start([`bot=${b.slug}`, `run=${id}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name), "--session-id", session,
-      "--", `[Herdr time: ${isoNow().replace("T", " ").slice(0, 16)}]\n${ownRun(a)}`]);
+    const claude = await resolve("claude"), asked = `[Herdr time: ${isoNow().replace("T", " ").slice(0, 16)}]\n${ownRun(a)}`;
+    await startAllowed(b, async (x) => ({ labels: [`bot=${b.slug}`, `run=${id}`], cwd: b.home, argv: [claude, ...claudeFlags(x), "--append-system-prompt", identity(x.name), "--session-id", session, "--", asked] }),
+      { had: () => claudeHad(session), what: "what it was given, so it was not started again" });
   } catch (e) {
-    if (e?.unsure) { // it may be running: it stays on the list, with longer to show up
+    if (e?.unsure && !e.lowered) { // it may be running: it stays on the list, with longer to show up
       await update(runsPath(b), (list) => list.map((r) => (r.id === id ? { ...r, unsure: true } : r)));
       throw e;
     }

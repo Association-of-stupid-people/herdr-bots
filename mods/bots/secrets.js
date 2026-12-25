@@ -45,21 +45,47 @@ const AFTER = [
   [/(\bcurl\b[^\n|;&]{0,200}?[ \t](?:-u|--user)[ \t=]*["']?[^\s"':]+:)([^\s"']+)/g, (v) => !nothing(v)],
   [/((?:^|[ \t])(?:-u|--user)[ \t=]+["']?[^\s"':]+:)([^\s"']+)/gm, secretish],
   [/((?:login|token|password|passwd)[^\n]{0,200}?<<<[ \t]*["']?)([^\s"']+)/gi, (v) => !nothing(v)],
-  [/(\becho[ \t]+(?:-n[ \t]+)?["']?)([^\s"'|]+)(?=["']?[ \t]*\|[^\n]{0,200}(?:password-stdin|with-token))/g, (v) => !nothing(v)],
+  [/(\becho[ \t]+(?:-n[ \t]+)?["']?)([^\s"'|]+)(?=["']?[ \t]*\|[^\n]{0,200}(?:password-stdin|with-token))/g, (v) => !nothing(v), 230],
   // In the address of a request.
   [/([?&](?:key|sig|signature|auth|access_token|api_key|apikey|token)=)([^&\s"'#\\]+)/gi, secretish],
 ];
+
+// Name and password, or a key, in front of a host.
+const USER_PASS = /([a-z][a-z0-9+.-]{0,30}:\/\/)[^/\s:@"']+:[^/\s@"']+@/gi;
+const USER = /([a-z][a-z0-9+.-]{0,30}:\/\/)([^/\s:@"']+)@/gi;
+// Keys that say what they are.
+const SHAPED = /\b(?:sk-(?=[\w-]*\d)[\w-]{6,}|gh[pousr]_\w{6,}|github_pat_\w{6,}|glpat-[\w-]{12,}|xox[abeoprs]-[\w-]{6,}|(?:AKIA|ASIA)[0-9A-Z]{12,}|AIza[\w-]{30,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,})/g;
+
+// What may still turn out to be one past the end of the text looked at: a quoted value with no end yet,
+// a name in front of a host with no "@" yet, and what `echo` says before it is known where it goes.
+const OPEN_QUOTE = /(?<![\w-])([\w-]{0,60}(?:pass|secret|token|key|sig|credential|pwd)[\w-]{0,60})["']?[ \t]*[:=][ \t]*(["'])(?:\\.|(?!\2)[^\\\n])*\\?$/gi;
+const OPEN_HOST = /:\/\/[^/\s@"']*$/g;
+const OPEN_ECHO = /\becho[ \t]+(?:-n[ \t]+)?["']?[^\s"'|]*["']?[ \t]*(?:\|[^\n]{0,200})?$/g;
+
+/**
+ * Where a pattern of `hide` finds something in `text`, the start of a longer one, whether or not it
+ * turns out to be a secret: [[from, to]]. A long text is cut into pieces only outside these, so that
+ * the pieces hide what the whole would.
+ */
+export function finds(text) {
+  const out = [];
+  for (const [pattern, reach = 0] of [[USER_PASS], [USER], [SHAPED], ...AFTER.map(([p, , far]) => [p, far]), [PAIR]]) {
+    for (const m of text.matchAll(pattern)) out.push([m.index, m.index + m[0].length + reach]);
+  }
+  for (const m of text.matchAll(OPEN_QUOTE)) if (secretName(m[1])) out.push([m.index, Infinity]);
+  for (const m of text.matchAll(OPEN_HOST)) out.push([Math.max(0, m.index - 31), Infinity]);
+  for (const m of text.matchAll(OPEN_ECHO)) out.push([m.index, Infinity]);
+  return out;
+}
 
 /** The one find that goes over lines, a private key: a text to be hidden in pieces is rid of it first. */
 export const hideKeys = (text) => String(text ?? "").replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g, HIDDEN);
 
 export function hide(text) {
   let out = hideKeys(text)
-    // Name and password, or a key, in front of a host.
-    .replace(/([a-z][a-z0-9+.-]{0,30}:\/\/)[^/\s:@"']+:[^/\s@"']+@/gi, `$1${HIDDEN}@`)
-    .replace(/([a-z][a-z0-9+.-]{0,30}:\/\/)([^/\s:@"']+)@/gi, (all, lead, user) => (user.length >= 8 && /\d/.test(user) && /[a-z]/i.test(user) ? `${lead}${HIDDEN}@` : all))
-    // Keys that say what they are.
-    .replace(/\b(?:sk-(?=[\w-]*\d)[\w-]{6,}|gh[pousr]_\w{6,}|github_pat_\w{6,}|glpat-[\w-]{12,}|xox[abeoprs]-[\w-]{6,}|(?:AKIA|ASIA)[0-9A-Z]{12,}|AIza[\w-]{30,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,})/g, HIDDEN);
+    .replace(USER_PASS, `$1${HIDDEN}@`)
+    .replace(USER, (all, lead, user) => (user.length >= 8 && /\d/.test(user) && /[a-z]/i.test(user) ? `${lead}${HIDDEN}@` : all))
+    .replace(SHAPED, HIDDEN);
   for (const [pattern, is] of AFTER) out = out.replace(pattern, (all, lead, v) => (v !== HIDDEN && is(v) ? `${lead}${HIDDEN}` : all));
   return out.replace(PAIR, pair);
 }

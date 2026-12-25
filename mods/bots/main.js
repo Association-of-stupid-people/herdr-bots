@@ -2178,6 +2178,7 @@ export default class Bots extends View {
     else if (what === "chat") { if (more !== S.HOME) this.deleteChat(b, more, cx); }
     else if (what === "fresh") this.freshChat(b, cx, more);
     else if (what === "agent") this.configure(b, { agent: more }, cx);
+    else if (what === "lower") this.configure(b, { permission: more }, cx, true);
     else if (what !== "bot") return;
     else if (this.role === "panel") this.remove(b, cx);
     else this.act(cx, async () => { await Trash.deleteBot(b, stamp()); if (shared("bots.shown") === slug) { setShared("bots.shown", null); if (viewOpen()) closeView(); } });
@@ -2730,8 +2731,11 @@ export default class Bots extends View {
   }
 
   // The composer's agent, model and effort, and the settings' permission.
-  configure(b, patch, cx) {
+  configure(b, patch, cx, sure = false) {
     this.shutModels(); this.note = null;
+    // A stricter mode ends workers at work: the owner is told before it is saved.
+    const workers = sure || patch.permission === undefined ? 0 : S.workersToStop(b, patch.permission);
+    if (workers) return this.confirm(b, `${workers} worker${workers > 1 ? "s" : ""} will be stopped`, "They run with more rights than this mode gives. What they did so far stays in their folders.", "loweryes", patch.permission);
     const other = patch.agent && patch.agent !== S.agentOf(b), chat = this.chat;
     cx.spawn(async (cx) => {
       try {
@@ -2822,10 +2826,10 @@ export default class Bots extends View {
 
   peek(address) { run("terminal.peek", { terminal: address }); }
 
-  // Asks first, then does `command` ("deleteyes", "newchatyes" or "switchyes", `to` the agent) to what
+  // Asks first, then does `command` ("deleteyes", "newchatyes", "switchyes" or "loweryes", `to` the agent or mode) to what
   // was asked about: the bot, and the chat in view now, whatever is in view when it is answered.
   confirm(b, title, detail, command, to) {
-    const [what, more] = { deleteyes: ["bot"], newchatyes: ["fresh", this.chat], switchyes: ["agent", to] }[command];
+    const [what, more] = { deleteyes: ["bot"], newchatyes: ["fresh", this.chat], switchyes: ["agent", to], loweryes: ["lower", to] }[command];
     sureDialog(this, { title, detail }, what, more ? `${b.slug}~${more}` : b.slug);
   }
 

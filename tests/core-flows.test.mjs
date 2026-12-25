@@ -49,7 +49,7 @@ test("a message isn't dropped silently when no terminal appears", async () => {
   const [S, b] = await bots("scout");
   // A made-up agent, named by a full path so nothing has to be on PATH; hc is faked, so nothing runs.
   S.registerAgents([{ key: "nobody", installed: true, run: [join(fake.bin, "nobody")] }]);
-  b.agent = "nobody";
+  await S.saveMeta(b, { agent: "nobody" }); // a start reads the agent from its file, not from the object
   await assert.rejects(S.send(b, "hi"), /not sent/);
 });
 
