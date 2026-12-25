@@ -2,17 +2,38 @@
 // Herdr made, or what a bot in another app wrote out for the move. Also a bot's own picture.
 
 import { exec, find, platform, powershell, IS_WINDOWS } from "./win.js";
-import { home, appHome, readTextFile } from "herdr";
-import { put, saveMeta, isoNow } from "./store.js";
+import { home, appHome, readTextFile, writeTextFile } from "herdr";
+import { put, saveMeta, isoNow, removedDir } from "./store.js";
 import { root, slugify, soulStarter, MEMORY_STARTER } from "./bot.js";
 
-/** A folder name for a new bot that none of these bots has. */
-export function freeSlug(name, bots) {
-  const taken = new Set(bots.map((b) => b.slug)), base = slugify(name);
-  let slug = base;
-  for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
-  return slug;
+// The first of base, base-2, base-3… that was never a bot's: no folder under the bots root, whatever
+// is in it, no run state and nothing in bots-removed by that name (run state and old chats go by the
+// folder's name). `mkdir` without -p is the claim, so two windows never get the same one, and it
+// comes before the history is looked at, so no bot can be put away under the name meanwhile.
+const CLAIM = `mkdir -p "$1" || exit 2
+s=$4 n=2
+while [ "$n" -le 1000 ]; do
+  if mkdir "$1/$s" 2>/dev/null; then
+    used=
+    [ -e "$2/$s" ] && used=1
+    for f in "$3/$s"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*; do [ -e "$f" ] && used=1; done
+    [ -z "$used" ] && { printf %s "$s"; exit 0; }
+    rmdir "$1/$s" || exit 2
+  else
+    [ -e "$1/$s" ] || [ -L "$1/$s" ] || exit 2
+  fi
+  s=$4-$n n=$((n+1))
+done
+exit 2`;
+
+/** Makes a new bot's folder, empty, and returns its name (the slug). */
+async function claimFolder(name) {
+  const r = await exec("sh", ["-c", CLAIM, "sh", root(home()), `${home()}/.herdr/bots-state`, removedDir(), slugify(name)]);
+  if (r.code !== 0 || !r.stdout.trim()) throw new Error(`Couldn't make the bot's folder${r.stderr.trim() ? `: ${r.stderr.trim()}` : "."}`);
+  return r.stdout.trim();
 }
+// A new bot's own files are only ever made: it is refused if one is there.
+const make = (path, text) => writeTextFile(path, text, null);
 
 /** What the owner pastes into a bot in another app, so it writes out its setup for the move (Orca's words). */
 export const EXPORT_PROMPT = "I'm moving to another assistant and need a complete copy of your setup. Don't change, pause or delete anything. If you keep your setup in files (persona or soul, memory, user notes, skills, routines), save copies of those files, unchanged, into a folder in my Downloads called <your name>-export, then list what you saved. Write out in full in your reply anything that isn't in a file. Never include passwords, API keys, tokens or cookies.";
@@ -31,15 +52,15 @@ export async function createBot(spec, bots) {
   const name = String(spec.name ?? "").trim();
   if (!name) throw new Error("Add a name");
   if (bots.some((b) => b.name.toLowerCase() === name.toLowerCase())) throw new Error("Another bot already has that name.");
-  const slug = freeSlug(name, bots), dir = `${root(home())}/${slug}`;
+  const slug = await claimFolder(name), dir = `${root(home())}/${slug}`;
   await exec("mkdir", ["-p", `${dir}/memory`, `${dir}/items`, `${dir}/automations`, `${dir}/outbox`, `${dir}/workers`, `${dir}/requests`, `${dir}/.claude/skills`]);
   const tp = spec.template ?? null;
   const meta = { name, agent: spec.agent || "claude", ...(spec.model ? { model: spec.model } : {}), ...(spec.effort ? { effort: spec.effort } : {}),
     ...(spec.permission ? { permission: spec.permission } : {}), avatar: spec.picture ? "image" : `mascot:${spec.mascot}`, color: spec.color,
     ...(spec.outfit ? { outfit: spec.outfit } : {}), ...(spec.picture ? { picture: spec.picture } : {}), created: new Date().toISOString(), first: true,
     ...(tp ? { template: tp.id } : {}), ...(spec.kick ? { kick: spec.kick } : {}) };
-  await put(`${dir}/SOUL.md`, soulStarter(name, spec.about));
-  await put(`${dir}/MEMORY.md`, MEMORY_STARTER);
+  await make(`${dir}/SOUL.md`, soulStarter(name, spec.about));
+  await make(`${dir}/MEMORY.md`, MEMORY_STARTER);
   if (tp) {
     // A template brings its skills (the ones left switched on), and its schedules turned off.
     for (const skill of spec.skills ?? tp.skills ?? []) if (spec.templates?.skills?.[skill]) {
@@ -56,7 +77,7 @@ export async function createBot(spec, bots) {
     if (r.code !== 0) throw new Error(`Couldn't copy the old bot's files: ${r.stderr.trim() || "cp failed"}`);
   }
   if (spec.picture) await exec("cp", [`${appHome()}/${spec.picture}`, `${dir}/avatar.png`]);
-  await put(`${dir}/bot.json`, JSON.stringify(meta, null, 2) + "\n");
+  await make(`${dir}/bot.json`, JSON.stringify(meta, null, 2) + "\n");
   return slug;
 }
 
@@ -97,20 +118,21 @@ export async function importPackage(path, bots) {
   if (!manifest && !old && (await readTextFile(`${dir}/SOUL.md`)) == null) throw new Error("That is not a bot: it has no manifest.json, bot.json or SOUL.md.");
   const from = manifest ?? old ?? {};
   let name = String(from.name ?? "").trim() || nameFromExport(path.replace(/\.zip$/i, "").replace(/-bot$/, "")) || "Imported bot";
-  for (let n = 2; bots.some((b) => b.name.toLowerCase() === name.toLowerCase()); n++) name = `${String(from.name ?? "Imported bot").trim()} ${n}`;
-  const slug = freeSlug(name, bots), home_ = `${root(home())}/${slug}`;
+  const plain = name;
+  for (let n = 2; bots.some((b) => b.name.toLowerCase() === name.toLowerCase()); n++) name = `${plain} ${n}`;
+  const slug = await claimFolder(name), home_ = `${root(home())}/${slug}`;
   await exec("mkdir", ["-p", `${home_}/memory`, `${home_}/items`, `${home_}/automations`, `${home_}/outbox`, `${home_}/workers`, `${home_}/requests`, `${home_}/.claude/skills`]);
   const copied = await exec("sh", ["-c", `cd "$1" || exit 1; cp SOUL.md "$2/" 2>/dev/null; cp avatar.png "$2/" 2>/dev/null
 [ -d skills ] && cp -R skills/. "$2/.claude/skills/"; [ -d .claude/skills ] && cp -R .claude/skills/. "$2/.claude/skills/"
 for f in memory/*.md; do [ -f "$f" ] && cp "$f" "$2/memory/"; done; [ -f MEMORY.md ] && cp MEMORY.md "$2/"; true`, "sh", dir, home_], { timeout: 5 * 60000 });
   if (copied.code !== 0) throw new Error(`Couldn't copy the package: ${copied.stderr.trim() || "cp failed"}`);
-  if ((await readTextFile(`${home_}/SOUL.md`)) == null) await put(`${home_}/SOUL.md`, soulStarter(name, from.purpose ?? ""));
-  if ((await readTextFile(`${home_}/MEMORY.md`)) == null) await put(`${home_}/MEMORY.md`, MEMORY_STARTER);
+  if ((await readTextFile(`${home_}/SOUL.md`)) == null) await make(`${home_}/SOUL.md`, soulStarter(name, from.purpose ?? ""));
+  if ((await readTextFile(`${home_}/MEMORY.md`)) == null) await make(`${home_}/MEMORY.md`, MEMORY_STARTER);
   for (const s of manifest?.schedules ?? []) if (s?.name && s?.cron) await put(`${home_}/automations/${slugify(s.name)}.json`,
     JSON.stringify({ name: s.name, cron: s.cron, prompt: String(s.prompt ?? ""), ...(s.runs_in ? { runs_in: s.runs_in } : {}), ...(s.react ? { react: true } : {}), enabled: false }, null, 2) + "\n");
   let picture = null;
   if ((await exec("test", ["-f", `${home_}/avatar.png`])).code === 0) { try { picture = await makePicture(`${home_}/avatar.png`, slug); } catch {} }
-  await put(`${home_}/bot.json`, JSON.stringify({ name, agent: from.agent || "claude", avatar: picture ? "image" : from.avatar ?? "mascot:A1", color: from.color ?? "#b3dbf4",
+  await make(`${home_}/bot.json`, JSON.stringify({ name, agent: from.agent || "claude", avatar: picture ? "image" : from.avatar ?? "mascot:A1", color: from.color ?? "#b3dbf4",
     ...(from.outfit ? { outfit: from.outfit } : {}), ...(picture ? { picture } : {}), created: new Date().toISOString(), first: true,
     kick: "You were brought over from a package: your soul, skills and notes came with you, and your schedules arrived turned off. In your first reply, say in one line what you are for, then ask whether to turn each schedule on.", imported: isoNow() }, null, 2) + "\n");
   if (dir !== path) await exec("rm", ["-rf", dir]);

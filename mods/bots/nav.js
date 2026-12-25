@@ -44,7 +44,15 @@ const dialog = (spec) => { stepOut(); openOverlay(spec); };
 export const newBotDialog = (template, offer) => dialog({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", width: 520 });
 // A dialog with a list has a size of its own, less where the window is smaller.
 const within = (width, height) => { const s = windowSize(); return { width: Math.min(width, Math.floor(s.width) - 24), height: Math.min(height, Math.floor(s.height) - 24) }; };
-export const templatesDialog = () => dialog({ mod: "bots", props: { role: "templates" }, kind: "dialog", ...within(920, 620) });
+/** `at`: the template picked when it opens. */
+export const templatesDialog = (at) => dialog({ mod: "bots", props: { role: "templates", ...(at ? { at } : {}) }, kind: "dialog", ...within(920, 620) });
+/** Finds a bot, chat, item or action. */
+export const findDialog = () => dialog({ mod: "bots", props: { role: "find" }, kind: "dialog", ...within(560, 420) });
+// A bot's lists are as high as what is in them (kit `listHeight`), and a click beside them doesn't drop them.
+const tall = (props) => dialog({ mod: "bots", props, kind: "dialog", modal: true, width: within(560, 0).width });
+/** `at`: { file } opens one's editor, { fresh: true } a new one's. */
+export const automationsDialog = (slug, at = {}) => tall({ role: "automations", slug, ...at });
+export const chatsDialog = (slug) => tall({ role: "chats", slug });
 /**
  * A menu's [[label, command, danger?, hint?]] as the kit's items: a line with no command heads the menu
  * when it is first, and the choices under it when they are indented; "✓ " marks the choice.
@@ -82,5 +90,21 @@ export const reviewDialog = (slug) => dialog({ mod: "bots", props: { role: "revi
 export const handDialog = (space) => dialog({ mod: "bots", props: { role: "hand", space }, kind: "dialog", width: 460 });
 /** Brings a bot over from another app: what to paste into it, then the folder it wrote. */
 export const importDialog = () => dialog({ mod: "bots", props: { role: "importapp" }, kind: "dialog", width: 520 });
-/** Asks before something destructive: `command` = { name, args } runs on Confirm. */
+/** Shows a confirmation: `command` = { name, args } runs on Confirm. */
 export const confirmDialog = (spec) => dialog({ mod: "bots", props: { role: "confirm", ...spec }, kind: "dialog", ...within(440, 132 + 20 * Math.ceil(spec.detail.length / 56)) });
+
+// A confirmation's answer says what it is for: `yes-<once>-<what>-<id>`. `once` is that dialog's own, and
+// only the copy that asked holds it, so one copy acts, once, and on what the answer names. A dialog that
+// was cancelled or closed leaves nothing that a later Confirm could set off.
+/** Asks before something destructive. `asker`: the view that will act (`answered`). */
+export function sureDialog(asker, { title, detail }, what, id) {
+  asker.asking = Math.random().toString(36).slice(2, 10);
+  confirmDialog({ title, detail, command: { name: `bots.yes-${asker.asking}-${what}-${id}`, args: {} } });
+}
+/** `c` as the yes to what this copy asked: { what, id }; else null. */
+export function answered(asker, c) {
+  const [, once, what, id] = /^yes-([a-z0-9]+)-([a-z]+)-(.+)$/.exec(c) ?? [];
+  if (!once || once !== asker.asking) return null;
+  asker.asking = null;
+  return { what, id };
+}

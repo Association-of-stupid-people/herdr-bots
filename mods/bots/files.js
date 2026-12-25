@@ -5,7 +5,8 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Textarea, TextView } from "gpui-base";
-import { home, shared, setShared } from "herdr";
+import { home, readTextFile, shared, setShared, writeTextFile } from "herdr";
+import { exec } from "./win.js";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as M from "./memory.js";
@@ -16,6 +17,50 @@ import { pickerRows } from "./pictures.js";
 import { setPicture } from "./create.js";
 import { reviewDialog } from "./nav.js";
 import { dayName, time } from "./time.js";
+import { keepWords, PAUSE } from "./unsaved.js";
+
+// Unsaved words of Soul and Memory, word for word, in the bot's run state: not in its folder, so the
+// bot doesn't come upon what was not saved, and in a directory only this user opens (where the system
+// can). `shared` only notes that there are some.
+const wordsDir = (b) => `${S.stateDir(b)}/unsaved`;
+const wordsPath = (b, side) => `${wordsDir(b)}/${side}.json`;
+const pending = new Map(); // path -> { b, value: what to write, or null to drop }
+let writing = Promise.resolve(), turn = 0;
+
+/** Keeps what is typed over `disk`; the same words drop it. With `cx` (typing) it is written after a pause. */
+export function keepFile(b, side, text, disk, cx) {
+  const value = text === disk ? null : { born: b.created ?? null, text, disk };
+  keepWords(`file:${b.slug}/${side}`, value && true, cx, b.created);
+  pending.set(wordsPath(b, side), { b, value });
+  if (!cx || !value) return flushFiles();
+  const mine = ++turn;
+  cx.timer.after(PAUSE, () => { if (mine === turn) flushFiles(); });
+  return writing;
+}
+/** Writes down what is waiting, one write after another. */
+export function flushFiles() {
+  const now = [...pending];
+  pending.clear();
+  writing = writing.then(async () => {
+    for (const [path, { b, value }] of now) {
+      try {
+        if (!value) { await exec("rm", ["-f", "--", path]); continue; }
+        await exec("sh", ["-c", 'mkdir -p "$1" && chmod 700 "$1"', "sh", wordsDir(b)]);
+        await writeTextFile(path, JSON.stringify(value), await readTextFile(path));
+      } catch {}
+    }
+  });
+  return writing;
+}
+/** What was kept for this very bot's file, against the file as it is `now`: { text, disk } or null. */
+export async function keptFile(b, side, now) {
+  const path = wordsPath(b, side);
+  await writing;
+  let k = pending.has(path) ? pending.get(path).value : undefined;
+  if (k === undefined) { try { k = JSON.parse((await readTextFile(path)) ?? "null"); } catch { k = null; } }
+  if (!k || k.born !== (b.created ?? null) || k.text === k.disk || k.text === now) return null;
+  return { text: k.text, disk: k.disk };
+}
 
 const HINT = "Who it is, what it is for, how it talks, what it must never do. Loaded into every chat.";
 
@@ -31,7 +76,7 @@ const area = (id, scroll, out) => v_flex().id(id).flex_1().min_h(0).overflow_y_s
 function editor(v, t, file) {
   const ink = tones(t);
   // What these press goes away with the press: the keyboard goes to the text.
-  const then = (run) => (cx) => { v.editor.focus(); run(cx); cx.notify(); };
+  const then = (run) => (cx) => { v.editor.focus(); run(cx); v.noteFile(cx); cx.notify(); };
   return v_flex().flex_1().min_h(0).px(SPACE.md).pb(SPACE.sm).gap(SPACE.sm)
     .when(Boolean(v.theirs != null && v.dirty), (el) => el.child(card("file-changed", t, {
       tone: "attention", children: [div().w_full().min_w(0).text_size(TEXT.sm).child(`${file} changed on disk.`)],
@@ -319,7 +364,7 @@ export function settingsTab(v, b, t) {
 
   part("danger", "Danger zone");
   out.add("delete", line().child(button("set-delete", "Delete bot…", t,
-    () => v.confirm(b, `Delete ${b.name}?`, `Its folder is moved to ${S.removedDir().replace(home(), "~")}, with its soul and memory. Nothing is erased.`, "deleteyes"),
+    () => v.confirm(b, `Delete ${b.name}?`, `Its folder is moved to ${S.removedDir().replace(home(), "~")}, with its soul and memory. Nothing is erased, and it can be undone for a minute.`, "deleteyes"),
     { kind: "danger", icon: "trash" })), undefined, SPACE.xs);
   out.add("end", div().h(SPACE.lg), SPACE.lg, 0);
   return area("set-rows", v.setScroll, out);

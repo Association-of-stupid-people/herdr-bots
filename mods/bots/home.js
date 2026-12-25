@@ -9,13 +9,15 @@ import { shared, home } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
-import { describe, next } from "./cron.js";
+import { next } from "./cron.js";
+import { summary, whenOf } from "./schedule.js";
 import { ORANGE, CLEAR, QUICK, ago, ic, picture, lookOf, spinner, guard, openPath, awaited } from "./ui.js";
 import { TEXT, SPACE, tones, column, button, iconButton, listRow, sectionHeader, segmented, checkbox, textField, composer, card, emptyState } from "./kit.js";
 import { upcoming, past, time } from "./time.js";
 import { matchOf } from "./side.js";
 import { soulTab, memoryTab, settingsTab } from "./files.js";
-import { reviewDialog } from "./nav.js";
+import { reviewDialog, automationsDialog } from "./nav.js";
+import { goingAway, deleteAutomation, automationUndo } from "./screens.js";
 
 const SECTIONS = [["needs_you", "Needs you"], ["working", "In progress"], ["waiting", "Waiting"], ["planned", "Planned"],
   ["snoozed", "Snoozed"], ["stale", "Stale"], ["closed", "Closed"]];
@@ -207,7 +209,7 @@ function workerRows(v, b, t, out, header, more) {
 
 // Automations: memory upkeep and Look around first, then its schedules, then what it waits for.
 function automationRows(v, b, t, out, more, cant, shut) {
-  const autos = v.autos ?? [], look = W.lookOf(b), lastRun = (name) => [...(v.runs ?? [])].reverse().find((r) => r.name === name && r.outcome !== "started");
+  const autos = (v.autos ?? []).filter((a) => !goingAway(v, b, a.file)), undo = automationUndo(v, b, t), look = W.lookOf(b), lastRun = (name) => [...(v.runs ?? [])].reverse().find((r) => r.name === name && r.outcome !== "started");
   const ran = (r) => (r ? (r.outcome === "failed" ? "Failed" : r.outcome === "skipped" ? "Skipped" : `Ran ${past(r.at)}`) : "");
   const rows = [];
   if (b.tidy && b.tidy !== "off") rows.push({ key: "tidy", name: "Tidy memory", line: v.running?.[b.slug] === "tidy" ? "Tidying…" : `${b.tidy === "weekly" ? "Once a week" : "Each night"}, after ${W.tidyAtLabel?.(b) ?? "3 AM"}${v.tidy?.last ? ` · last ${past(v.tidy.last)}` : ""}`, rank: 2, icon: "archive",
@@ -217,12 +219,12 @@ function automationRows(v, b, t, out, more, cant, shut) {
     const last = lastRun(a.name), at = a.at ?? (a.enabled && a.valid ? next(a.cron, Date.now()) : null);
     const state = !a.valid ? "invalid" : !a.enabled ? "paused" : last?.outcome === "failed" ? "failed" : "on";
     rows.push({ key: a.file, a, name: a.name, rank: state === "failed" ? 0 : state === "paused" ? 9 : a.at != null ? 5 : 3, at: at ?? Infinity, state,
-      line: !a.valid ? "Its time can't be read" : a.at != null ? `Waiting · until ${upcoming(a.at)}` : `${a.enabled ? (at ? `Next: ${upcoming(at)} · ` : "") : "Paused · "}${describe(a.cron)}${last ? ` · ${ran(last)}` : ""}`,
+      line: !a.valid ? "Its time can't be read" : a.at != null ? `Waiting · until ${upcoming(a.at)}` : `${a.enabled ? (at ? `Next: ${upcoming(at)} · ` : "") : "Paused · "}${summary(whenOf(a.cron)) || a.cron}${last ? ` · ${ran(last)}` : ""}`,
       icon: a.at != null ? "alarm" : state === "paused" ? "pause" : "calendar-clock" });
   }
   rows.sort((x, y) => x.rank - y.rank || (x.at ?? 0) - (y.at ?? 0));
   if (shut("automations")) cant("automations", "automations");
-  if (!rows.length && !v.adding) return;
+  if (!rows.length && !v.adding && !undo) return;
   const paused = rows.filter((r) => r.state === "paused").length, cap = v.more?.autos ?? 5, ink = tones(t);
   out.add("sec-autos", sectionHeader("sec-autos", "Automations", t, { action: iconButton("auto-add", "plus", "New automation", t, (cx) => v.addAutomation(b, cx)) }), 28, 6);
   for (const r of rows.slice(0, cap)) {
@@ -233,13 +235,15 @@ function automationRows(v, b, t, out, more, cant, shut) {
     if (a) {
       controls.push(iconButton(`auto-run-${r.key}`, "play", "Run now", t, (cx) => v.act(cx, () => R.runAutomation(b, a), `run-${r.key}`)));
       if (a.at == null) controls.push(button(`auto-toggle-${r.key}`, a.enabled ? "Pause" : "Resume", t, (cx) => v.act(cx, () => R.saveAutomation(b, { ...a, enabled: !a.enabled })), { size: "sm" }));
-      controls.push(iconButton(`auto-del-${r.key}`, "trash", a.at != null ? "Cancel this wait" : "Delete", t, (cx) => { v.bodyFocus.focus(); v.act(cx, () => R.removeAutomation(b, a)); }));
+      controls.push(iconButton(`auto-del-${r.key}`, "trash", a.at != null ? "Cancel this wait" : "Delete", t, (cx) => deleteAutomation(v, b, a, cx)));
     }
     out.add(`auto-${r.key}`, listRow(`auto-${r.key}`, t, {
       leading: ic(r.icon, 14, bad ? ink.danger : ink.sub), title: r.name, sub: r.line, subColor: bad ? ink.danger : undefined,
       muted: r.state === "paused", trailing: controls,
+      ...(a ? { onPress: () => automationsDialog(b.slug, { file: a.file }) } : {}),
     }), 44);
   }
+  if (undo) out.add("undo-autos", undo, 64);
   if (rows.length > cap) more("more-autos", `All ${rows.length} automations${paused ? ` · ${paused} paused` : ""}`, (cx) => { v.more = { ...(v.more ?? {}), autos: 100 }; cx.notify(); });
 }
 

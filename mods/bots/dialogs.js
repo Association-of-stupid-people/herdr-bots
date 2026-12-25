@@ -19,8 +19,9 @@ import { openPanel, openRoom, menuRows } from "./nav.js";
 import { faces } from "./side.js";
 import { pickerRows } from "./pictures.js";
 import { dayTime, upcoming } from "./time.js";
+import { SCREENS, initScreen, drawScreen } from "./screens.js";
 
-export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "confirm"];
+export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "confirm", ...SCREENS];
 const close = () => closeOverlay(props()?.overlay);
 // Closed with nothing else taking over: the view that opened it takes the keyboard back. A dialog that
 // leads somewhere (a new bot's chat, a room, the next dialog) uses `close`.
@@ -72,6 +73,7 @@ export function initDialog(v, cx) {
     if (!checking()) cx.timer.after(30, () => v.menu.focus.focus());
     return;
   }
+  if (SCREENS.includes(role)) return initScreen(v, cx, () => v.templates());
   initFields(v, cx, role, p);
   const first = v[FIRST[role]];
   v.dlg = dialogState(cx, { focus: role === "confirm" ? "frame" : first });
@@ -87,7 +89,7 @@ function initFields(v, cx, role, p) {
     if (checking()) return;
     v.loading = true;
     cx.spawn(async (cx) => {
-      try { v.list = (await v.templates()).templates; v.at = v.list[0]?.id ?? null; }
+      try { v.list = (await v.templates()).templates; v.at = (v.list.find((x) => x.id === p.at) ?? v.list[0])?.id ?? null; }
       finally { v.loading = false; cx.notify(); }
     });
     cx.timer.after(400, (cx) => cx.notify()); cx.timer.after(1200, (cx) => cx.notify());
@@ -168,7 +170,7 @@ function renderConfirm(v, t) {
 }
 
 export function renderDialog(v, t) {
-  const drawn = { confirm: renderConfirm, new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport }[v.role](v, t);
+  const drawn = { confirm: renderConfirm, new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport, find: drawScreen, automations: drawScreen, chats: drawScreen }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
 }
 

@@ -126,6 +126,9 @@ Cost per redraw, kit / today's hand-made row, at 60 and 240 rows (script + build
 
 The host says nothing when an overlay closes and leaves the keyboard nowhere. So:
 
+- A command reaches every copy of the mod, sidebar and views alike. So a confirmation is `sureDialog`: its answer
+  names what it is for and the dialog's own id, and only the copy that asked (`answered`) acts. Never keep the
+  target in a field for the answer to pick up.
 - Open every dialog through `nav.js` (it notes the control that asked: `stepOut`). Ask before something destructive
   with `confirmDialog`, not the app's `confirm` mod: that one is silent when cancelled.
 - In the dialog, `dismiss()` when nothing else takes over (Cancel, X, Esc, saved); plain `close()` when it leads
@@ -133,6 +136,22 @@ The host says nothing when an overlay closes and leaves the keyboard nowhere. So
 - A row that is gone gives the keyboard to the row beside it. A field replaced by a key (rename) calls `handBack`.
 - Esc is bound in the dialog's and menu's key context, and the frame itself holds the keyboard, so Esc is heard
   from blank room too. A click beside a dialog closes it without a word; nothing is moved then.
+
+## Screens (`screens.js`)
+
+Find, a bot's automations and its chats are dialogs of their own. `findview.js`, `autoview.js` and `chatsview.js`
+draw from plain data; `screens.js` reads it and leads their controls somewhere.
+
+- A screen with steps of its own gives `dialogFrame` an `onEscape`, else Esc on a button closes the whole dialog.
+- A press's `cx` is dead once the press is answered: work that goes on uses the `cx` of `cx.spawn`, or none
+  (`deleteNow` draws again itself).
+- Automations and chats are as high as their rows: `dialogFrame` with `fit: bodyRoom(chrome)` and a `floor`, so that
+  reading and searching don't move the dialog. A form holds all the room (`floor = fit`).
+- Deletes are undone from a line in the same place (`undo.js`): a dialog's foot, or under Home's automations.
+- Ctrl+K is bound in the sidebar's and the view's key context only, never app wide: terminals use it. Closing Find hands the
+  keyboard back to the field being typed in (`holdPlace`, kit.js; the host reports focus only while
+  the window is active).
+- A deleted bot has its Undo line under the Bots list; `heightOf` (side.js) counts it, folded too.
 
 ## Times (`time.js`)
 

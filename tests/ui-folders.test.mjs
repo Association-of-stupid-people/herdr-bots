@@ -78,7 +78,7 @@ test("a folder is made from a bot's menu, named in place, folded, and deleted wi
   v.searching = false; v.query.set_value("");
   await send(`fdelete-${f.id}`);
   assert.match(fake.log.openOverlay.at(-1).props.title, /Delete Work\?/);
-  await send("deleteyes");
+  await send(fake.log.openOverlay.at(-1).props.command.name.replace(/^bots\./, ""));
   assert.deepEqual(await saved(), []);
   assert.ok(texts(draw()).includes("Bot1"));
 });

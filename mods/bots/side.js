@@ -8,12 +8,15 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, HoverCard } from "gpui-base";
-import { run, shared, setShared, terminals, theme } from "herdr";
+import { notify, run, shared, setShared, terminals, theme } from "herdr";
 import * as S from "./store.js";
 import * as W from "./work.js";
 import { ORANGE, CLEAR, TILES, QUICK, clip, ago, dayTime, ic, picture, lookOf, spinner, setupCard, setupHeight, awaited } from "./ui.js";
 import { TEXT, SPACE, RADIUS, tones, cut, inView, button, iconButton, textField, listRow, emptyState } from "./kit.js";
 import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
+import { findable } from "./screens.js";
+import * as Trash from "./trash.js";
+import { undoState, undoLines } from "./undo.js";
 import { time } from "./time.js";
 
 /** What a row and what one nested line take of the section's height: the kit's rows (44 and 24) and what parts them. */
@@ -398,8 +401,8 @@ function folderRow(v, e, t, ctx) {
 
 /** How tall the section is for what it shows now, in pixels (up to about nine rows; past that it scrolls). */
 export function heightOf(v) {
-  if (shared("bots.folded")) return 40;
-  const extra = setupHeight(v);
+  if (shared("bots.folded")) return 40 + undoHeight(v);
+  const extra = setupHeight(v) + undoHeight(v);
   if (!v.bots.length) return (v.listed && !v.listError ? 180 : 40 + ROW + 4) + extra; // not read yet: no welcome card
   const s = snapshot(v);
   const list = v.searching && v.query.value().trim() ? v.results(s) : v.rows(s);
@@ -440,7 +443,7 @@ export function renderSidebar(v, t) {
   const s = snapshot(v);
   const front = v.shown(), room = s.get("bots.view") === true ? s.get("bots.room") ?? null : null;
   const folded = Boolean(s.get("bots.folded"));
-  const root = v_flex().id("bots-side").size_full().text_color(t.foreground).track_focus(v.sideFocus) // where the keyboard goes when a row goes
+  const root = findable(v_flex().id("bots-side"), "BotsSide", v).size_full().text_color(t.foreground).track_focus(v.sideFocus) // where the keyboard goes when a row goes
     .on_size_change((size, cx) => { v.width = size.width; cx.notify(); })
     // A row dragged past the list's edge can still be let go anywhere in the section.
     .on_mouse_up("left", (_e, cx) => v.dragUp(cx))
@@ -465,6 +468,7 @@ export function renderSidebar(v, t) {
   }
   const q = v.searching ? v.query.value().trim() : "";
   const list = q ? v.results(s) : v.rows(s);
+  const undo = botUndo(v, t);
   const filters = (s.get("bots.hidePaused") ? 1 : 0) + (s.get("bots.hideSleeping") ? 1 : 0);
   const anyOpen = v.bots.some((b) => Boolean((s.get("bots.unfolded") ?? {})[b.slug]));
   const hiddenPaused = q && s.get("bots.hidePaused") ? v.bots.filter((b) => b.paused && (matchOf(b.name, q) || matchOf(v.purpose[b.slug] ?? "", q))).length : 0;
@@ -524,5 +528,28 @@ export function renderSidebar(v, t) {
     .when(!folded && v.bots.length > 0, (el) => el.child(v_flex().id("bots-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(v.sideScroll).px(SPACE.xs + SPACE.hair)
       // Leaving the list keeps a drag: at its edge the pointer goes out and back in.
       .on_mouse_move((e, cx) => v.dragMove(e, cx)).on_mouse_up("left", (_e, cx) => v.dragUp(cx)).on_hover((inside, cx) => v.dragHover(inside, cx))
-      .children(inView("side", v.sideScroll, rows.map(([, row]) => row), { gap: (i) => gaps[i], tall, keys: rows.map(([key]) => key) }))));
+      .children(inView("side", v.sideScroll, rows.map(([, row]) => row), { gap: (i) => gaps[i], tall, keys: rows.map(([key]) => key) }))))
+    .when(Boolean(undo), (el) => el.child(undo));
+}
+
+const undoable = (v) => (v.deletedBots ?? []).filter((m) => !Trash.expired(m.at));
+// What the lines of botUndo take: its padding, and a line a bot (undo.js shows two and a button for more).
+function undoHeight(v) {
+  const n = undoable(v).filter((m) => !v.botUndo?.undone.has(`${m.key}@${m.at}`)).length;
+  return n ? 12 + 30 * (v.botUndo?.all ? n : Math.min(n, 3)) : 0;
+}
+
+/** The Undo lines of deleted bots, or null. `v.deletedBots`: what is marked (main.js). */
+export function botUndo(v, t) {
+  const marks = undoable(v);
+  const lines = undoLines("side-bot", t, (v.botUndo ??= undoState()), marks, {
+    restore: async (entry, cx) => {
+      const as = await Trash.restoreBot(entry);
+      if (as) notify({ title: `“${entry.name}” is back as “${as}”`, body: "Another bot has its name now." });
+      await v.reload(cx);
+    },
+    failed: (text) => { v.note = text; v.listError = text; },
+    keep: () => (v.sideFocus ?? v.bodyFocus)?.focus(),
+  });
+  return lines && div().w_full().flex_none().px(SPACE.sm).pt(SPACE.xs).pb(SPACE.sm).child(lines);
 }

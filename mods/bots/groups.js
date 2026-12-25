@@ -14,7 +14,7 @@
 
 import { exec } from "./win.js";
 import { home, readTextFile, writeTextFile } from "herdr";
-import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir, sessionFile } from "./store.js";
+import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir, sessionFile, gone } from "./store.js";
 import { uuid } from "./bot.js";
 
 export const groupsRoot = () => `${home()}/.herdr/bot-groups`;
@@ -270,7 +270,7 @@ export async function post(g, text, bots) {
   // Every bot it is for takes its turn at once.
   await Promise.all(to.bots.map(async (slug) => {
     const b = bots.find((x) => x.slug === slug);
-    if (!b || b.paused) return;
+    if (!b || b.paused || (await gone(b))) return;
     if (!roomsOf(b).some((r) => r.id === roomChat(g))) await joinRoom(b, roomChat(g), g.name);
     try { const ask = await deliver(g, b, message, all); started.push({ bot: slug, root: message.seq, ask, at: Date.now() }); }
     catch (e) { await append(g, { author: { bot: slug, name: b.name }, text: `Not started: ${e?.message ?? e}`, root: message.seq, line: true }); }
@@ -295,6 +295,7 @@ export async function tick(g, bots) {
   for (const t of list) {
     const b = bots.find((x) => x.slug === t.bot);
     if (!b || !g.members.includes(t.bot)) continue; // it left: its turn is dropped
+    if (await gone(b)) { left.push(t); continue; } // deleted: its turn waits for an Undo
     const st = statusOf(b, chat);
     if (busy(st) || Date.now() - t.at < 8000 || noting.get(`${g.id}/${t.bot}`) > Date.now()) left.push(t); else over.push({ t, b });
   }
@@ -363,7 +364,7 @@ async function settleTurn(g, bots, members, t, b, pending) {
   for (const slug of mentionsOf(said, members).everyone ? [] : asked) {
     const target = members.find((m) => m.slug === slug);
     const fresh = await readGroup(g);
-    if (!target || target.paused || ((fresh.stopped ?? {})[slug] ?? 0) >= t.root || ((fresh.stopped ?? {})[b.slug] ?? 0) >= t.root) continue;
+    if (!target || target.paused || (await gone(target)) || ((fresh.stopped ?? {})[slug] ?? 0) >= t.root || ((fresh.stopped ?? {})[b.slug] ?? 0) >= t.root) continue;
     await line(`${b.name} asked ${target.name}`);
     try { const ask = await deliver(g, target, rootPost, await messages(g, CONTEXT.messages + 5), b); next.push({ bot: slug, root: t.root, ask, at: Date.now(), by: b.slug }); }
     catch (e) { await append(g, { author: { bot: slug, name: target.name }, text: `Not started: ${e?.message ?? e}`, root: t.root, line: true }); }

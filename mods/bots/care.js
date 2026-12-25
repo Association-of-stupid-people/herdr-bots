@@ -9,11 +9,12 @@
 
 import { exec, isAbsolute } from "./win.js";
 import { home, readTextFile, shared } from "herdr";
-import { put, update, stateDir, readJsonDir, listDirs, listItems, resolve, patchItem, chatsOf, closeChat, statusOf, term, driverOf, sessionFile, transcript, unanswered, isoNow, STATUS_NAMES } from "./store.js";
+import { put, update, stateDir, readJsonDir, listDirs, listItems, resolve, patchItem, chatsOf, closeChat, statusOf, term, driverOf, sessionFile, transcript, unanswered, isoNow, gone, STATUS_NAMES } from "./store.js";
 import { listWorkers, workerLive, prOf } from "./work.js";
 import { listAutomations } from "./runs.js";
 import { mail } from "./mail.js";
 import { quiet } from "./bot.js";
+import { waits } from "./queue.js";
 
 const DAY = 86400000;
 const closed = (i) => i.status === "done" || i.status === "canceled";
@@ -120,6 +121,7 @@ const CHECK_BACK = 3 * DAY;
 
 /** Once per wait: after three days on only a note (no worker, no wait set for it), the bot is asked to look again. */
 export async function checkBacks(b, items = [], workers = []) {
+  if (await gone(b)) return; // a deleted bot's waits stay as they are
   const path = `${stateDir(b)}/waiting.json`;
   const waiting = items.filter((i) => i.status === "waiting");
   const was = await json(path, null);
@@ -159,7 +161,7 @@ const selected = (key) => Object.values(shared("bots.views") ?? {}).some((v) => 
 // Whether a reply's last lines ask something: the owner may still answer.
 const asks = (text) => quiet(text).text.trim().split("\n").slice(-6).some((l) => /[?？][\s"'”’)\]*_`]*$/.test(l));
 
-// Whether a chat owes nothing to anyone: no turn, question, open item, held mail, peer request or unanswered message.
+// Whether a chat owes nothing to anyone: no turn, question, open item, held mail, queued message, peer request or unanswered message.
 async function owesNothing(b, c, workers) {
   const st = statusOf(b, c.id);
   if (st && st !== "idle" && st !== "done") return false; // working, starting, or asking in its terminal
@@ -170,6 +172,7 @@ async function owesNothing(b, c, workers) {
   if (mine.some((i) => !closed(i)) || workers.some((w) => workerLive(w) && mine.some((i) => i.n === w.item))) return false;
   const queue = ((await readTextFile(`${stateDir(b)}/mail-queue.jsonl`)) ?? "").split("\n").filter(Boolean);
   if (queue.some((l) => l.includes(`"chat":"${c.id}"`))) return false;
+  if (await waits(b, c.id)) return false;
   if ((await json(`${stateDir(b)}/requests.json`, [])).some((r) => r.chat === c.id)) return false;
   if (await unanswered(b, c.id)) return false;
   // Something said to it that it never answered, or a question it put to the owner.

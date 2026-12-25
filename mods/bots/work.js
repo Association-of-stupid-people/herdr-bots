@@ -17,7 +17,7 @@
 import { exec, isAbsolute, argvOf, powershell, IS_WINDOWS } from "./win.js";
 import { need } from "./env.js";
 import { home, appHome, readTextFile, writeTextFile, terminals } from "herdr";
-import { put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
+import { gone, present, put, readJsonDir, start, resolve, claudeFlags, statusAt, sessionFile, claudeTranscript, stateDir, saveMeta, newChat, statusOf, addRider,
   isoNow, driverOf, listItems, patchItem, reassignItem, chatsOf, limitOf, claim, recover, update, failed, samePath, HOME, STATUS_NAMES } from "./store.js";
 import { uuid, identity, MEMORY_CAP, LOOK_AROUND } from "./bot.js";
 export { LOOK_AROUND };
@@ -236,6 +236,7 @@ export async function tickWorkers(b, projects) {
 }
 
 async function tickWorker(b, w, projects) {
+  if (await gone(b)) return; // a deleted bot's workers are left as they are
   const path = `${b.home}/workers/${w.file}`;
   if (w.status === "requested") {
     if (b.paused) return; // a paused bot starts nothing
@@ -280,6 +281,7 @@ async function tickWorker(b, w, projects) {
     if (!(await patch(path, w.raw, (d) => { d.message = null; d.status = "running"; d.launched = Date.now(); }))) return;
     try {
       if (t) {
+        await present(b);
         const r = await exec("hc", ["send", "--", t.address, w.message]);
         if (r.code !== 0) throw failed(r, "hc send failed");
       } else {
@@ -805,7 +807,8 @@ export async function processRequests(b, bots = []) {
         did.push({ kind: "offer", offer });
       } else if (/^reassign[\w-]*\.json$/.test(name)) {
         const want = String(data.to ?? "").trim().toLowerCase();
-        const to = want === "owner" ? "owner" : bots.find((x) => x.name.toLowerCase() === want || x.slug === want);
+        const found = bots.find((x) => x.name.toLowerCase() === want || x.slug === want);
+        const to = want === "owner" ? "owner" : found && !(await gone(found)) ? found : null;
         const item = (await listItems(b)).find((i) => i.n === Number(data.item));
         const why = !item ? `You have no item ${data.item}.` : !to ? `There is no bot named "${data.to}" (bots.md lists them; "owner" hands it to your owner).` : "";
         try {

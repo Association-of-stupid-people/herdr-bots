@@ -120,6 +120,8 @@ const scripted = (px) => px / (settings().zoom || 1);
 const tallness = (size) => scripted(size.height);
 /** The window in the pixels a script writes. */
 export const windowSize = () => { const { width, height } = window.viewport_size(); return { width: scripted(width), height: scripted(height) }; };
+/** The most a `dialogFrame`'s body may take in an overlay sized by its content; `chrome`: its head and foot. */
+export const bodyRoom = (chrome) => Math.max(120, Math.round(windowSize().height * 0.92) - chrome);
 
 /** Whether `top`..`top + tall` of a scrolling area's `total` high content is on screen. */
 function within(scroll, top, tall, total) {
@@ -216,7 +218,7 @@ let hung = null, actor = null;
  * own, which takes the keyboard when the control it was to go back to is no longer drawn.
  */
 export function hangState(cx, spare) {
-  const h = { menu: menuState(cx), back: cx.focus_handle(), open: false, owner: null, chain: null, drawn: false, seen: false, had: false, list: null, rows: [], order: null,
+  const h = { spare, menu: menuState(cx), back: cx.focus_handle(), open: false, owner: null, chain: null, drawn: false, seen: false, had: false, list: null, rows: [], order: null,
     later: (fn) => cx.timer.after(30, fn) };
   // gpui lets go of the keyboard the moment its element goes, so whether it was there is noted beforehand.
   cx.timer.every(200, (cx) => {
@@ -258,9 +260,19 @@ const shutHung = (h, cx) => { h.open = false; h.had = true; h.back.focus(); cx.n
 // A dialog is a copy of its own, and the host says nothing when it closes. So ours say so, and the view
 // that opened one gives the keyboard back to the control it came from. A click beside one says nothing.
 
-let last = null, away = null;
+let last = null, away = null, held = null;
+// The control the keyboard arrived at last, and its view: where it is while no field has it.
+let at = null;
+/**
+ * A key, not a press, is about to open a dialog from the view `h`: the keyboard is in `field`, or
+ * else on the control it arrived at last, or somewhere in the view. It goes back there.
+ */
+export function holdPlace(h, field) {
+  held = h ? { h, field, id: at?.h === h ? at.id : null } : null;
+}
 /** Before a dialog is opened: note the control that asked. None that can be told: the last note stands. */
 export function stepOut() {
+  if (held) { away = { ...held, rows: held.h.rows.slice() }; held = null; return; }
   const from = actor && hung ? { h: hung, id: actor } : last && Date.now() - last.at < 2000 ? last : null;
   if (from) away = { h: from.h, id: from.id, rows: from.h.rows.slice() };
 }
@@ -270,7 +282,9 @@ export function comeBack(cx) {
   if (!a || a.h !== hung) return false;
   away = null;
   a.h.order = a.rows;
-  takeBack(a.h, a.id, cx);
+  if (a.field) a.h.later(() => a.field.focus());
+  else if (a.id) takeBack(a.h, a.id, cx);
+  else a.h.later(() => a.h.spare?.focus());
   return true;
 }
 /** The keyboard to the control `id` of this view, which a field or a dialog had taken it from. */
@@ -332,8 +346,9 @@ const menuChord = (e) => e.key === "menu" || (e.key === "f10" && Boolean(e.modif
 
 /** `own(e)`: what a key of the control's own would do, or nothing when the key isn't its own. */
 function ringed(el, id, focus, press, own) {
+  const view = hung, here = (cx) => { at = { h: view, id }; arrive(id, cx); };
   el.on_mouse_down("left", (e, cx) => {
-    arrive(id, cx); veto = null;
+    here(cx); veto = null;
     // A press reaches the control and then whatever holds it (a row): the control under the pointer has it.
     const at = e?.position;
     if (at && taken && taken.id !== id && taken.x === at.x && taken.y === at.y) return;
@@ -355,7 +370,7 @@ function ringed(el, id, focus, press, own) {
   // Tab lands here: the keyboard is in use, so the ring shows.
   el.on_key_up((e, cx) => {
     if (e.key !== "tab") return;
-    arrive(id, cx);
+    here(cx);
     if (pressed === id) { pressed = null; cx.notify(); }
   });
   return focus ? el.focus(pressed !== id ? focus : unringed) : el;
@@ -1142,13 +1157,14 @@ function turn(state, forward, cx) {
  * that is the head instead: a colored band with a face), tools (at the head's end), top (a row that
  * stays under the head: a search), body: [], aside: { width, children } (a second pane beside the
  * body, each scrolling), actions: [], lead (at the foot's start), hint, onClose(cx), fit (the overlay is
- * sized by its content, so the body takes its own height up to `fit` px), onTab(cx) (Tab was pressed; the
- * focus moves after), state (`dialogState(cx)`) }.
+ * sized by its content, so the body takes its own height up to `fit` px), floor (with `fit`: and at least
+ * this much, so what comes later doesn't move the dialog), onTab(cx) (Tab was pressed; the
+ * focus moves after), state (`dialogState(cx)`), onEscape(cx) (what Esc does, when that is not closing) }.
  * In a short window the body gives up height and the head and foot stay. Each of `body` and of the
  * aside's `children` is one control row, or a list of rows that sit together (`inView`) — not a `stack`. The foot wraps when it is narrow. `title` always
  * names the dialog for a screen reader.
  */
-export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top, body = [], aside, actions = [], lead, hint, onClose, fit, onTab, onKey }) {
+export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top, body = [], aside, actions = [], lead, hint, onClose, onEscape = onClose, fit, floor, onTab, onKey }) {
   if (!state) throw new Error(`dialogFrame "${id}" needs state: dialogState(cx), made in init()`);
   const p = palette(t);
   const pane = (name, scroll, children) => v_flex().id(`${id}-${name}`).min_w(0).min_h(0).px(SPACE.lg).track_scroll(scroll).children(inView(`${id}-${name}`, scroll, children, { gap: SPACE.md, pad: SPACE.sm }));
@@ -1159,7 +1175,7 @@ export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top
   // Under a max_h only the plain variant scrolls; a pane that fills its overlay gets the scrollbar.
   const scrolls = (el) => (fit ? el.overflow_y_scroll() : el.overflow_y_scrollbar());
   // Takes what is left: its own height up to `fit`, or all of it.
-  const rest = (el) => (fit ? el.flex_shrink_1().max_h(fit) : el.flex_1());
+  const rest = (el) => (fit ? el.flex_shrink_1().max_h(fit).when(Boolean(floor), (x) => x.min_h(Math.min(floor, fit))) : el.flex_1());
   const content = scrolls(pane("body", state.scroll, body));
   let panes;
   if (aside) panes = rest(h_flex().w_full().min_h(0).items_stretch()).child(content.flex_1())
@@ -1189,7 +1205,7 @@ export function dialogFrame(id, t, { state, title, detail, hero, tools = [], top
     .on_key_up((e, cx) => { if (e.key === "tab") turn(state, !e.modifiers?.shift, cx); });
   // Never taller than what the overlay gives: a short window takes it from the body.
   return v_flex().id(`${id}~${fixed.n}`).w_full().min_h(0).max_h_full().when(!fit, (x) => x.h_full()).bg(t.surface).text_color(t.foreground).text_size(TEXT.md).role("dialog").accessibility_label(title)
-    .key_context("BotsDialog").on_action(TAB, (_e, cx) => { onTab?.(cx); turn(state, true, cx); }).on_action(BACK, (_e, cx) => { onTab?.(cx); turn(state, false, cx); }).on_action(CLOSE, (_e, cx) => onClose?.(cx))
+    .key_context("BotsDialog").on_action(TAB, (_e, cx) => { onTab?.(cx); turn(state, true, cx); }).on_action(BACK, (_e, cx) => { onTab?.(cx); turn(state, false, cx); }).on_action(CLOSE, (_e, cx) => onEscape?.(cx))
     .on_size_change((size) => { fixed.frame = tallness(size); })
     // A press on blank room leaves the keyboard here, inside the context Escape is bound in.
     .track_focus(state.self).when(Boolean(onKey), (x) => x.on_key_down(onKey))

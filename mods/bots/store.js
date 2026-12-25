@@ -19,6 +19,7 @@
 import { exec, find, argvOf, within, CMD_REFUSED, IS_WINDOWS } from "./win.js";
 import { need, noteAgents } from "./env.js";
 import { launchArgs, clear, sweep } from "./stream.js";
+import { dropWords } from "./unsaved.js";
 import { home, readTextFile, writeTextFile, terminals } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 
@@ -115,7 +116,40 @@ let lastBots = [];
  * Every folder under the bots root that has a bot.json. Newest first, as Orca lists them.
  * `listBots.problems`: [{ slug, error }] for the ones that can't be read ("" for the whole folder).
  */
-export async function listBots() {
+// ---- a deleted bot (trash.js) ----
+
+// The mark in bot.json counts only with its record in the run state, made for that very deletion.
+// The final move turns the record to `removed`, so a folder brought back by hand is a living bot.
+export const deletionPath = (slug) => `${home()}/.herdr/bots-state/${slug}/deleted.json`;
+/** The record of a bot's deletion, { at, final?, undoing?, removed? }, or null. */
+export async function deletion(slug) {
+  try { return JSON.parse((await readTextFile(deletionPath(slug))) ?? "null"); } catch { return null; }
+}
+async function marked(slug, at) {
+  const record = at ? await deletion(slug) : null;
+  return Boolean(record) && record.at === at && !record.removed;
+}
+async function unmarked(slug, meta) {
+  if (meta.deletedAt && !(await marked(slug, meta.deletedAt))) delete meta.deletedAt;
+  return meta;
+}
+/**
+ * True when the bot is not there to be sent anything: marked deleted, or moved away, as the disk says
+ * now (`b` may be from a list read before). Asked right before anything goes out.
+ */
+export async function gone(b) {
+  const raw = await readTextFile(`${b.home}/bot.json`);
+  if (raw == null) return Boolean((await deletion(b.slug))?.removed);
+  let meta = null;
+  try { meta = JSON.parse(raw); } catch {}
+  return marked(b.slug, meta?.deletedAt);
+}
+export async function present(b) {
+  if (await gone(b)) throw Object.assign(new Error(`${b.name ?? b.slug} has been deleted.`), { gone: true });
+}
+
+// `deleted`: the ones waiting to be put away (trash.js), which are otherwise left out; `all`: both.
+export async function listBots({ deleted = false, all = false } = {}) {
   sweep(); // what a chat left of a reply being written goes (stream.js); not waited for
   const dir = root(home());
   const r = await exec("sh", ["-c", 'if [ -e "$1" ]; then ls "$1" >/dev/null || exit 2; fi; for d in "$1"/*/; do [ -f "${d}bot.json" ] && basename "$d"; done; true', "sh", dir]);
@@ -127,21 +161,24 @@ export async function listBots() {
     try {
       const meta = JSON.parse((await readTextFile(`${dir}/${slug}/bot.json`)) ?? "{}");
       if (!meta || typeof meta !== "object" || Array.isArray(meta)) throw new Error("it is not a JSON object");
-      found.push({ ...meta, slug, home: `${dir}/${slug}`, name: String(meta.name || slug) });
+      found.push({ ...(await unmarked(slug, meta)), slug, home: `${dir}/${slug}`, name: String(meta.name || slug) });
     } catch (e) { problems.push({ slug, error: `bot.json can't be read (${e?.message ?? e}). Fix or remove ${dir}/${slug}/bot.json.` }); }
   }
   listBots.problems = problems;
-  lastBots = found.sort((a, b) => String(b.created ?? "").localeCompare(String(a.created ?? "")) || a.name.localeCompare(b.name));
-  return lastBots;
+  found.sort((a, b) => String(b.created ?? "").localeCompare(String(a.created ?? "")) || a.name.localeCompare(b.name));
+  lastBots = found.filter((b) => !b.deletedAt);
+  listBots.deleted = found.filter((b) => b.deletedAt);
+  return all ? found : deleted ? found.filter((b) => b.deletedAt) : lastBots;
 }
 listBots.problems = [];
+listBots.deleted = [];
 /** One bot as listBots gives it, or null when its bot.json isn't there or can't be read. No program is started. */
 export async function readBot(slug) {
   const dir = root(home());
   try {
     const meta = JSON.parse(await readTextFile(`${dir}/${slug}/bot.json`));
     if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
-    return { ...meta, slug, home: `${dir}/${slug}`, name: String(meta.name || slug) };
+    return { ...(await unmarked(slug, meta)), slug, home: `${dir}/${slug}`, name: String(meta.name || slug) };
   } catch { return null; }
 }
 
@@ -220,6 +257,8 @@ function sessionOf(b, chat) {
 
 /** Starts a program in a core terminal that has no pane, with these labels. */
 export async function start(labels, cwd, argv) {
+  const slug = labels.find((l) => l.startsWith("bot="))?.slice(4);
+  if (slug) await present({ slug, home: `${root(home())}/${slug}` });
   argv = [...argvOf(argv[0]), ...argv.slice(1)];
   // A bare agent name would be found as its .cmd on Windows, and cmd.exe would read the message.
   if (IS_WINDOWS && /(^(claude|opencode)$)|\.(cmd|bat)$/i.test(argv[0]) && argv.some((a) => /[\r\n]/.test(a))) throw new Error(CMD_REFUSED);
@@ -414,6 +453,7 @@ export const isCommand = (text) => { const name = SLASH.exec(text)?.[1]; return 
  */
 export function send(b, message, chat = HOME, opts = {}) {
   return inLane(`${b.home}\n${chat}`, async () => {
+    await present(b);
     await inRoom(b, chat); // first: a room chat its bot no longer has would go to its Home Chat below
     // A side chat that was removed: the Home Chat, its label and its session alike.
     if (chat !== HOME) {
@@ -462,6 +502,7 @@ async function deliver(b, message, chat, opts) {
   const text = command ? body : `${stamp()}\n${carried}`;
   const driver = driverOf(b);
   await inRoom(b, chat); // again, right before it goes: a member may have been taken out meanwhile
+  await present(b); // or the bot deleted
   if (driver !== "opencode" && running) return type(running, text);
   if (driver === "opencode" && running) throw new Error(`${b.name} is still working. Send this when it has finished.`);
   // Kept until a turn logs it: if the agent never gets that far, Try again sends this.
@@ -764,6 +805,8 @@ export async function reopenChat(b, chat) {
 
 /** Where a deleted bot's folder is kept: ~/.herdr/bots-removed. */
 export const removedDir = () => `${home()}/.herdr/bots-removed`;
+/** Ends every terminal of the bot. */
+export async function endBot(b) { for (const t of termsOf(b)) await signal(t); }
 /**
  * Deletes a bot: ends what it runs and moves its folder (soul, memory, items, automations) to
  * `removedDir()`, where it stays. Only a folder directly under the bots root that holds a bot.json is moved.
@@ -772,10 +815,17 @@ export async function removeBot(b) {
   const dir = root(home());
   if (!b.slug || b.slug.includes("/") || b.slug.startsWith(".") || b.home !== `${dir}/${b.slug}`) throw new Error("Not a bot folder.");
   if ((await readTextFile(`${b.home}/bot.json`)) == null) throw new Error("Not a bot folder.");
-  for (const t of termsOf(b)) await signal(t);
+  await endBot(b);
   await exec("mkdir", ["-p", removedDir()]);
-  const r = await exec("mv", ["--", b.home, `${removedDir()}/${b.slug}-${isoNow().replace("T", "-").replace(/:/g, "")}`]);
+  const kept = `${removedDir()}/${b.slug}-${isoNow().replace("T", "-").replace(/:/g, "")}`;
+  const r = await exec("mv", ["--", b.home, kept]);
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't move the folder.");
+  // The mark no longer counts, and the words not saved go with the bot.
+  await exec("rm", ["-rf", "--", `${stateDir(b)}/unsaved`]);
+  await exec("mkdir", ["-p", stateDir(b)]);
+  await put(deletionPath(b.slug), JSON.stringify({ at: b.deletedAt ?? Date.now(), removed: true }) + "\n");
+  await update(`${kept}/bot.json`, (meta) => (meta?.deletedAt ? { ...meta, deletedAt: undefined } : undefined), null);
+  dropWords(`file:${b.slug}/`, `auto:${b.slug}:`);
   await clear(b);
 }
 

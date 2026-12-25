@@ -27,15 +27,19 @@ import { sawNow } from "./context.js";
 import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton, copyWorked, setupProblems, LEAD, EARLIER, FOOT_SHORT } from "./ui.js";
 import * as Env from "./env.js";
 import { trustFor } from "./trust.js";
-import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog, confirmDialog } from "./nav.js";
-import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
+import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog, sureDialog, answered, automationsDialog } from "./nav.js";
+import { renderSidebar, botUndo, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
 import { hangIn, hangState, hangLet, menuIn, menuState, comeBack, handBack } from "./kit.js";
 import * as G from "./groups.js";
 import { poll, partial } from "./stream.js";
 import { composerSays } from "./room.js";
-import { settingsSays } from "./files.js";
+import { settingsSays, keepFile, keptFile, flushFiles } from "./files.js";
 import * as F from "./folders.js";
 import { DIALOGS, initDialog, renderDialog, snoozePresets } from "./dialogs.js";
+import { screenCommand, findable, bindFind, closeScreen } from "./screens.js";
+import * as Trash from "./trash.js";
+import { stamp } from "./undo.js";
+import { kept, flush } from "./unsaved.js";
 import { upcoming } from "./time.js";
 import { importPackage, chooseZip, clipboardImage } from "./create.js";
 import { FOLDED, sectionOf } from "./home.js";
@@ -105,6 +109,7 @@ export default class Bots extends View {
       if (this.role === "new" && !checking()) this.watchSetup(cx);
       return;
     }
+    bindFind(cx);
     if (this.role === "panel") this.initPanel(cx);
     this.groups = []; this.suggBy = {}; this.waitsBy = {}; this.liveStep = {};
     // Where each outfit sits on each mascot: pictures draw their outfits once this is read.
@@ -486,12 +491,13 @@ export default class Bots extends View {
         // Only those bots: their bot.json and folders, and no look for new ones.
         const now = new Map(await Promise.all([...only.keys()].map(async (slug) => [slug, await S.readBot(slug)])));
         if (this.reloading !== r) return;
-        if ([...now.values()].every(Boolean)) { this.bots = this.bots.map((b) => now.get(b.slug) ?? b); } else only = null;
+        if ([...now].every(([slug, b]) => b && !b.deletedAt && this.bots.some((x) => x.slug === slug))) { this.bots = this.bots.map((b) => now.get(b.slug) ?? b); } else only = null;
       } else only = null;
       if (!only) {
         const [bots, groups] = await Promise.all([S.listBots(), G.listGroups().catch((e) => { failed = `Couldn't read your groups: ${e?.message ?? e}`; return this.groups; })]);
         if (this.reloading !== r) return; // it hung, and a newer read took over
         this.bots = bots; this.groups = groups;
+        this.deletedBots = (S.listBots.deleted ?? []).map((b) => ({ key: b.slug, at: b.deletedAt, name: b.name }));
         this.problems = S.listBots.problems ?? [];
         this.listed = true;
         this.listError = bots.length ? null : this.problems.find((p) => p.slug === "")?.error ?? null;
@@ -561,6 +567,7 @@ export default class Bots extends View {
     const listed = await S.listDirs(this.bots.flatMap((b) => ["requests", "automations", "outbox", "workers", "items"].map((f) => `${b.home}/${f}`)));
     for (const b of this.bots) {
       if (lost()) return;
+      if (await S.gone(b)) continue; // deleted since the list was read
       const open = { name: `bots.open-${b.slug}` }, holds = (folder) => listed?.get(`${b.home}/${folder}`)?.length !== 0;
       try {
         for (const d of holds("requests") ? await W.processRequests(b, this.bots) : []) if (d.kind === "offer") notify({ title: `${b.name} proposes a new bot`, body: `${d.offer.name}: ${d.offer.purpose}`, action: open });
@@ -774,6 +781,7 @@ export default class Bots extends View {
         const b = this.bots.find((x) => x.slug === slug);
         const g = (this.groups ?? []).find((x) => x.id === arg);
         if (c === "back") comeBack(cx);
+        screenCommand(this, c);
         if (c === "new") newBotDialog();
         else if (c === "templates") templatesDialog();
         else if (verb === "newfrom") newBotDialog(arg);
@@ -795,10 +803,7 @@ export default class Bots extends View {
         else if (verb === "fadd") this.folderAddMenu(arg);
         else if (verb === "fdelete") {
           const f = this.folderList().find((x) => x.id === arg);
-          if (f) {
-            this.confirmFor = F.folderKey(f.id);
-            confirmDialog({ title: `Delete ${f.name}?`, detail: "Its bots and groups go back to the list. Nothing else is deleted.", command: { name: "bots.deleteyes", args: {} } });
-          }
+          if (f) sureDialog(this, { title: `Delete ${f.name}?`, detail: "Its bots and groups go back to the list. Nothing else is deleted." }, "folder", f.id);
         }
         else if (verb === "sort") setShared("bots.sort", arg);
         else if (c === "hidepaused") setShared("bots.hidePaused", !shared("bots.hidePaused"));
@@ -811,33 +816,20 @@ export default class Bots extends View {
         else if (c === "closeview") { /* the bot view's own copy leaves */ }
         else if (verb === "reopen" && b) this.chatCommand(verb, b, chat, cx);
         else if (verb === "hand" && b) handDialog({ bot: b.slug });
-        else if (verb === "pause" && b) this.act(cx, () => S.saveMeta(b, { paused: !b.paused }));
+        else if ((verb === "pause" || verb === "resume") && b) this.act(cx, () => S.saveMeta(b, { paused: verb === "pause" }));
         else if (verb === "copy" && b) copyWorked(b.home);
         else if ((verb === "read" || verb === "unread") && b) setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [b.slug]: verb === "read" ? Date.now() : 0 });
         else if ((verb === "up" || verb === "down") && b) this.move(b.slug, verb === "up" ? -1 : 1, cx);
         else if (verb === "chatopen" && b) openPanel({ slug: b.slug, chat }, b.name);
         else if (verb === "chatclose" && b && chat !== S.HOME) this.act(cx, () => S.closeChat(b, chat));
         else if (verb === "chatdel" && b && chat !== S.HOME) this.askDeleteChat(b, chat);
-        else if (verb === "chatdelyes" && b && chat !== S.HOME) this.deleteChat(b, chat, cx);
         else if (verb === "grename" && g) this.startRename(`g:${g.id}`, g.name, cx);
         else if (verb === "gmembers" && g) groupDialog(g.id);
         else if ((verb === "gread" || verb === "gunread") && g) setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [`g:${g.id}`]: verb === "gread" ? Date.now() : 0 });
-        else if (verb === "gdelete" && g) {
-          this.confirmFor = `g:${g.id}`;
-          confirmDialog({ title: `Delete ${g.name}?`, detail: "Its bots are not deleted.", command: { name: "bots.deleteyes", args: {} } });
-        }
-        else if (verb === "delete" && b) {
-          this.confirmFor = b.slug;
-          confirmDialog({ title: `Delete ${b.name}?`,
-            detail: `Its folder is moved to ${S.removedDir().replace(home(), "~")}, with its soul and memory. Nothing is erased.`, command: { name: "bots.deleteyes", args: {} } });
-        } else if (c === "deleteyes" && this.confirmFor) {
-          const key = this.confirmFor;
-          this.confirmFor = null;
-          const gone = this.bots.find((x) => x.slug === key), group = (this.groups ?? []).find((x) => `g:${x.id}` === key);
-          if (key.startsWith("folder:")) this.editFolders(cx, (list) => list.filter((f) => F.folderKey(f.id) !== key));
-          else if (gone) this.act(cx, async () => { await G.botLeft(gone, this.bots); await S.removeBot(gone); await this.unfile(gone.slug); if (shared("bots.shown") === gone.slug) { setShared("bots.shown", null); if (viewOpen()) closeView(); } });
-          else if (group) this.act(cx, async () => { await G.removeGroup(group, this.bots); await this.unfile(key); if (shared("bots.room") === group.id) { setShared("bots.room", null); if (viewOpen()) closeView(); } });
-        }
+        else if (verb === "gdelete" && g) sureDialog(this, { title: `Delete ${g.name}?`, detail: "Its bots are not deleted." }, "group", g.id);
+        else if (verb === "delete" && b) sureDialog(this, { title: `Delete ${b.name}?`,
+          detail: `Its folder is moved to ${S.removedDir().replace(home(), "~")}, with its soul and memory. Nothing is erased, and it can be undone for a minute.` }, "bot", b.slug);
+        else if (verb === "yes") this.confirmed(answered(this, c), cx);
         } catch (e) { this.failed("That didn't work: ", e, cx); } // the next command is still heard
         cx.notify();
       }
@@ -1147,7 +1139,7 @@ export default class Bots extends View {
   }
   botMenu(b) {
     const unread = this.unread(b);
-    menu([["Rename", `rename-${b.slug}`], [this.unfolded(b.slug) ? "Hide chats" : "Show chats", `fold-${b.slug}`], ["Bot settings…", `settings-${b.slug}`], [b.paused ? "Resume bot" : "Pause bot", `pause-${b.slug}`],
+    menu([["Rename", `rename-${b.slug}`], [this.unfolded(b.slug) ? "Hide chats" : "Show chats", `fold-${b.slug}`], ["All chats…", `chats-${b.slug}`], ["Automations…", `automations-${b.slug}`], ["Bot settings…", `settings-${b.slug}`], [b.paused ? "Resume bot" : "Pause bot", `${b.paused ? "resume" : "pause"}-${b.slug}`],
       ["Hand a space to it…", `hand-${b.slug}`], ["Copy path", `copy-${b.slug}`], [unread ? "Mark read" : "Mark unread", `${unread ? "read" : "unread"}-${b.slug}`],
       ["Move to folder…", `tofolder-${b.slug}`], ["Move up", `up-${b.slug}`], ["Move down", `down-${b.slug}`], ["Delete bot…", `delete-${b.slug}`, true]]);
   }
@@ -1248,7 +1240,7 @@ export default class Bots extends View {
     this.models = {}; // agent -> [[key, label]], asked of the agent when first shown
     this.editor = TextareaState.new({ placeholder: "", value: "" });
     this.editor.set_auto_grow(14, 60);
-    this.typing(this.editor, "editor");
+    this.typing(this.editor, "editor", (cx) => this.noteFile(cx));
     this.msg = TextareaState.new({ placeholder: "Ask anything; drop or paste files and images", value: "" });
     this.msg.on("paste_other", (_e, cx) => this.pasteImage(cx));
     this.msg.set_auto_grow(1, 10);
@@ -1273,12 +1265,14 @@ export default class Bots extends View {
     this.typing(this.toolIn, "toolIn");
     this.pic.hex = InputState.new({ placeholder: "#rrggbb", value: "" });
     this.pic.hex.on("change", (_e, cx) => cx.notify());
+    this.pic.hex.on("focus", (_e, cx) => { this.writing = "hex"; cx.notify(); });
+    this.pic.hex.on("blur", (_e, cx) => { if (this.writing === "hex") this.writing = null; cx.notify(); });
     this.sName = InputState.new({ placeholder: "Name", value: "" });
     this.typing(this.sName, "settings");
     this.sFocus = InputState.new({ placeholder: "What to look for (optional)", value: "" });
     this.typing(this.sFocus, "settings");
     // Which field of Settings, Memory or Soul has the keyboard: it wears the accent border.
-    for (const name of ["editor", "sName", "sFocus", "sTidyAt", "toolIn", "memAdd", "factInput"]) {
+    for (const name of ["editor", "sName", "sFocus", "sTidyAt", "toolIn", "memAdd", "factInput", "msg", "roomMsg"]) {
       this[name].on("focus", (_e, cx) => { this.writing = name; cx.notify(); });
       this[name].on("blur", (_e, cx) => { if (this.writing === name) this.writing = null; cx.notify(); });
     }
@@ -1307,29 +1301,27 @@ export default class Bots extends View {
         if (c === "pick") { this.quick(cx); continue; }
         if (c === "back") { comeBack(cx); continue; }
         if (c === "closeview") { this.leave(cx); continue; }
+        if (!this.leadsElsewhere()) screenCommand(this, c, true);
         if (c === "new" && !this.leadsElsewhere()) newBotDialog();
         // What one dialog asks to have opened in its place.
         if (c === "templates" && !this.leadsElsewhere()) templatesDialog();
         if (c.startsWith("newfrom-") && !this.leadsElsewhere()) newBotDialog(c.slice(8));
-        const target = this.bots.find((x) => x.slug === this.confirmFor);
-        if (c === "newchatyes" && target) this.freshChat(target, cx);
-        if (c === "deleteyes" && target) this.remove(target, cx);
-        if (c === "stalecancel" && target) this.cancelStale(target, cx);
-        if (c === "switchyes" && target && this.switchTo) { this.configure(target, { agent: this.switchTo }, cx); this.switchTo = null; }
-        if (["newchatyes", "deleteyes", "stalecancel", "switchyes"].includes(c)) this.confirmFor = null;
+        if (c.startsWith("yes-")) this.confirmed(answered(this, c), cx);
         // What a menu on items chose, for the items it was opened on.
-        const mb = this.bots.find((x) => x.slug === this.menuItems?.slug);
+        const mine = this.menuItems && this.menuItems.id === shared("bots.itemMenu");
+        const mb = mine ? this.bots.find((x) => x.slug === this.menuItems.slug) : null;
         const picked = mb ? (this.itemsBy[mb.slug] ?? []).filter((i) => this.menuItems.ns.includes(i.n)) : [];
         if (c.startsWith("move-") && picked.length) this.moveItems(mb, picked, c.slice(5), cx);
         else if (c.startsWith("snz-") && picked.length) { const at = snoozePresets(new Date(), true).find((x) => x.key === c.slice(4))?.at; if (at) { this.clearPicks(); this.act(cx, () => S.snoozeItem(mb, picked, at)); } }
-        else if (c === "snzpick" && picked.length) { const id = `a${Date.now()}`; this.asked = { id, then: (at, cx) => { this.clearPicks(); this.act(cx, () => S.snoozeItem(mb, picked, at)); } }; snoozeDialog(id, picked.length === 1 ? picked[0].title : `${picked.length} items`); }
+        else if (c === "snzpick" && picked.length) { const id = `a${Date.now()}-${Math.random().toString(36).slice(2, 7)}`; this.asked = { id, then: (at, cx) => { this.clearPicks(); this.act(cx, () => S.snoozeItem(mb, picked, at)); } }; snoozeDialog(id, picked.length === 1 ? picked[0].title : `${picked.length} items`); }
         else if (c === "unsnooze" && picked.length) { this.clearPicks(); this.act(cx, () => S.snoozeItem(mb, picked.filter((i) => i.snoozed), null)); }
         else if (c === "reassign" && picked.length === 1) this.reassignMenu(mb, picked[0]);
         else if (c === "giveme" && picked.length === 1) this.reassign(mb, picked[0], "owner", cx);
         else if (c === "pickitem" && picked.length === 1) this.pickItem(mb, picked[0], null, cx);
         else if (c.startsWith("giveto-") && picked.length === 1) this.reassign(mb, picked[0], this.bots.find((x) => x.slug === c.slice(7)), cx);
         // Its group's reply mode, from the Replies menu.
-        if (c.startsWith("reply-") && this.group) { const key = c.slice(6); this.act(cx, () => G.setReply(this.group, key === "all" ? { kind: "all" } : key === "mentions" ? { kind: "mentions" } : { kind: "bot", bot: key })); }
+        const asked = this.replies?.id === shared("bots.replies") ? (this.groups ?? []).find((x) => x.id === this.replies?.group) : null;
+        if (c.startsWith("reply-") && asked) { const key = c.slice(6); this.act(cx, () => G.setReply(asked, key === "all" ? { kind: "all" } : key === "mentions" ? { kind: "mentions" } : { kind: "bot", bot: key })); }
         // The next menu opens where the last one was: in the view whose menu asked for it.
         if (c.startsWith("closed-") && (this.hung.chain || !this.leadsElsewhere())) {
           const [slug, page] = c.slice(7).split("~"), cb = this.bots.find((x) => x.slug === slug);
@@ -1342,8 +1334,7 @@ export default class Bots extends View {
           else if (verb === "chatopen" && hb) openPanel({ slug: hb.slug, chat: arg }, hb.name);
           else if (verb === "chatclose" && hb && arg !== S.HOME) this.closeChat(hb, arg, cx);
           else if (verb === "chatdel" && hb && arg !== S.HOME) this.askDeleteChat(hb, arg);
-          else if (verb === "chatdelyes" && hb && arg !== S.HOME) this.deleteChat(hb, arg, cx);
-          else if (verb === "pause" && hb) this.act(cx, () => S.saveMeta(hb, { paused: !hb.paused }));
+          else if ((verb === "pause" || verb === "resume") && hb) this.act(cx, () => S.saveMeta(hb, { paused: verb === "pause" }));
           else if (verb === "copy" && hb) copyWorked(hb.home);
           else if (verb === "hand" && hb) handDialog({ bot: hb.slug });
         }
@@ -1387,8 +1378,12 @@ export default class Bots extends View {
     // The same bot, already in view: only what its panel shows changes. Else the view comes in afresh.
     const same = !justOpened && this.anim === 1 && !pick.room && !this.room && pick.slug === this.sel;
     if (pick.room) this.openGroup(pick.room, cx);
-    else if (pick.slug) this.pick(pick.slug, cx, pick.chat, pick.side, pick);
+    else if (pick.slug) { this.takeDraft(pick); this.pick(pick.slug, cx, pick.chat, pick.side, pick); }
     if (same) this.swap(cx); else this.enter(cx);
+  }
+
+  takeDraft({ slug, chat, draft }) {
+    if (draft) this.drafts[`${slug}/${chat}`] = draft;
   }
 
   // The view comes in with a short fade and rise, and leaves with a shorter fade before the app is shown again.
@@ -1717,7 +1712,7 @@ export default class Bots extends View {
     this.memAdd.set_value(this.fields[slug]?.mem ?? ""); this.toolIn.set_value(this.fields[slug]?.tool ?? "");
     this.factEdit = null; this.picking = false; this.hoverFact = null; this.historyLimit = null; this.staleAsk = false; this.factPage = 0;
     // Another bot's Soul is read first; one with words of its own unsaved opens where they are.
-    this.soulEdit = Boolean(this.fileDrafts[`${slug}/soul`] || (this.shownFile === `${slug}/soul` && this.editor.value() !== this.disk));
+    this.soulEdit = Boolean(this.fileDrafts[`${slug}/soul`] || kept(`file:${slug}/soul`, this.bot?.created) || (this.shownFile === `${slug}/soul` && this.editor.value() !== this.disk));
     const b = this.bot;
     if (b) this.settingsFields(b); else for (const input of [this.sName, this.sFocus, this.sTidyAt]) input.set_value("");
   }
@@ -1833,11 +1828,11 @@ export default class Bots extends View {
       if (!changed || changed.has(folder) || !this.panelBy[b.slug] || had.unreadable?.[part]) return or(read(), otherwise, part);
       return Promise.resolve(kept);
     };
-    const [autos, runs, results, history, topics, offers, tools, skills, workers, sugg, tidy] = await Promise.all([
-      or(R.listAutomations(b, listed), []), or(R.runHistory(b), []), or(R.results(b), []), or(M.history(b), null, "history"), unless("memory", "topic files", had.topics, [], () => M.topicFiles(b)),
+    const [autos, deletedAutos, runs, results, history, topics, offers, tools, skills, workers, sugg, tidy] = await Promise.all([
+      or(R.listAutomations(b, listed), []), or(Trash.deletedAutomations(b, listed), []), or(R.runHistory(b), []), or(R.results(b), []), or(M.history(b), null, "history"), unless("memory", "topic files", had.topics, [], () => M.topicFiles(b)),
       or(W.offers(b), []), or(S.listTools(b), []), unless(".claude/skills", "skills", had.skills, null, () => S.listSkills(b)), or(W.listWorkers(b, listed), []),
       or(W.suggestions(b), had.sugg), or(W.tidyState(b), had.tidy)]);
-    return { autos, runs, results, history, topics, offers, tools, skills, workers, sugg, tidy, unreadable };
+    return { autos, deletedAutos, runs, results, history, topics, offers, tools, skills, workers, sugg, tidy, unreadable };
   }
 
   // Loads the shown file into the editor. An edit in progress is kept unless `force`.
@@ -1848,6 +1843,8 @@ export default class Bots extends View {
     let text;
     try { text = (await readTextFile(`${b.home}/${FILES[side]}`)) ?? ""; }
     catch (e) { this.fileError = { key, text: `Couldn't read ${FILES[side]}: ${e?.message ?? e}` }; return; }
+    // Words kept from before the app stopped are offered again.
+    const stored = !this.fileDrafts[key] && key !== this.shownFile ? await keptFile(b, side, text) : null;
     if (this.sel !== b.slug || this.side !== side) return; // another one is shown by now
     if (this.fileError?.key === key) this.fileError = null;
     const edited = this.editor.value() !== this.disk;
@@ -1855,7 +1852,7 @@ export default class Bots extends View {
     if (!force && key === this.shownFile && edited) { this.theirs = text !== this.disk ? text : null; return; }
     // One made to another file is put aside until that file is shown again.
     if (this.shownFile && key !== this.shownFile && edited) this.fileDrafts[this.shownFile] = { text: this.editor.value(), disk: this.disk };
-    const draft = this.fileDrafts[key];
+    const draft = this.fileDrafts[key] ?? stored;
     delete this.fileDrafts[key];
     this.shownFile = key; this.theirs = draft && text !== draft.disk ? text : null;
     this.disk = draft ? draft.disk : text;
@@ -1882,7 +1879,7 @@ export default class Bots extends View {
     setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [slug]: Date.now() });
     if (this.at.following) this.at.jump = true;
     cx.spawn(async (cx) => {
-      if (!this.bot) { try { this.bots = await S.listBots(); } catch (e) { this.failed("Couldn't read your bots: ", e, cx); } } // one made a moment ago
+      if (!this.bot || (chat && !S.chatsOf(this.bot).some((c) => c.id === chat))) { try { this.bots = await S.listBots(); } catch (e) { this.failed("Couldn't read your bots: ", e, cx); } } // one made a moment ago
       const b = this.bot;
       if (!b) return;
       this.settingsFields(b);
@@ -1928,8 +1925,24 @@ export default class Bots extends View {
   askDeleteChat(b, id) {
     const title = S.chatsOf(b).find((c) => c.id === id)?.title;
     if (title == null) return;
-    confirmDialog({ title: `Delete ${clip(title, 40)}?`,
-      detail: "It leaves the bot for good: it is not kept with the closed chats, and can't be opened again here.", command: { name: `bots.chatdelyes-${b.slug}~${id}`, args: {} } });
+    sureDialog(this, { title: `Delete ${clip(title, 40)}?`,
+      detail: "It leaves the bot for good: it is not kept with the closed chats, and can't be opened again here." }, "chat", `${b.slug}~${id}`);
+  }
+  // Confirm on something this copy asked (nav.js sureDialog): what to do is all in the answer.
+  confirmed(yes, cx) {
+    if (!yes) return;
+    const { what, id } = yes, [slug, more] = id.split("~"), b = this.bots.find((x) => x.slug === slug);
+    if (what === "folder") this.editFolders(cx, (list) => list.filter((f) => f.id !== id));
+    else if (what === "group") {
+      const group = (this.groups ?? []).find((x) => x.id === id);
+      if (group) this.act(cx, async () => { await G.removeGroup(group, this.bots); await this.unfile(`g:${id}`); if (shared("bots.room") === id) { setShared("bots.room", null); if (viewOpen()) closeView(); } });
+    } else if (!b) return;
+    else if (what === "chat") { if (more !== S.HOME) this.deleteChat(b, more, cx); }
+    else if (what === "fresh") this.freshChat(b, cx, more);
+    else if (what === "agent") this.configure(b, { agent: more }, cx);
+    else if (what !== "bot") return;
+    else if (this.role === "panel") this.remove(b, cx);
+    else this.act(cx, async () => { await Trash.deleteBot(b, stamp()); if (shared("bots.shown") === slug) { setShared("bots.shown", null); if (viewOpen()) closeView(); } });
   }
   deleteChat(b, id, cx) {
     cx.spawn(async (cx) => {
@@ -2238,7 +2251,9 @@ export default class Bots extends View {
   // `from`: the control it hangs from, where the one pressed goes away with the pointer.
   itemMenu(b, items, kind, from) {
     if (!items.length) return;
-    this.menuItems = { slug: b.slug, ns: items.map((i) => i.n) };
+    // A menu's command reaches every copy: only the one whose menu was opened last acts on its items.
+    this.menuItems = { slug: b.slug, ns: items.map((i) => i.n), id: Math.random().toString(36).slice(2, 10) };
+    setShared("bots.itemMenu", this.menuItems.id);
     const open = items.some((i) => i.status !== "done" && i.status !== "canceled");
     const snooze = open ? [...snoozePresets(new Date()).map((x) => [`${kind === "snooze" ? "" : "Snooze: "}${x.label} · ${upcoming(x.at)}`, `snz-${x.key}`]), [kind === "snooze" ? "Pick a time…" : "Snooze: pick a time…", "snzpick"],
       ...(items.some((i) => i.snoozed) ? [["Unsnooze", "unsnooze"]] : [])] : [];
@@ -2273,12 +2288,12 @@ export default class Bots extends View {
     if (a && this.asked && a.id === this.asked.id) { const then = this.asked.then; this.asked = null; setShared("bots.answer", null); then(a.value, cx); }
   }
   ask(spec, then) {
-    const id = `a${Date.now()}`;
+    const id = `a${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     this.asked = { id, then };
     askDialog({ ...spec, id });
   }
   tell(text, cx) { this.said = text; notify({ title: text }); cx.notify(); }
-  headMenu(b) { menu([[b.paused ? "Resume bot" : "Pause bot", `pause-${b.slug}`], ["Copy path", `copy-${b.slug}`], ["Hand a space to it…", `hand-${b.slug}`], ...(S.closedChats(b).length ? [["Reopen a closed chat…", `closed-${b.slug}`]] : [])]); }
+  headMenu(b) { menu([["Find… (Ctrl+K)", "find"], ["All chats…", `chats-${b.slug}`], ["Automations…", `automations-${b.slug}`], [b.paused ? "Resume bot" : "Pause bot", `${b.paused ? "resume" : "pause"}-${b.slug}`], ["Copy path", `copy-${b.slug}`], ["Hand a space to it…", `hand-${b.slug}`], ...(S.closedChats(b).length ? [["Reopen a closed chat…", `closed-${b.slug}`]] : [])]); }
   // Side chats closed for being finished or quiet, latest first, a screenful at a time.
   closedMenu(b, page = 0) {
     const list = [...S.closedChats(b)].reverse(), from = page * 12;
@@ -2292,15 +2307,9 @@ export default class Bots extends View {
   // Another agent starts new conversations, so the owner is asked first.
   switchAgent(b, key, cx) {
     if (key === S.agentOf(b)) return;
-    this.switchTo = key;
-    this.confirm(b, `Switch ${b.name} to ${S.agentName(key)}?`, "Kept: its soul, memory, items, automations and tools. Not kept: the current conversations, which stay with the agent that had them.", "switchyes");
+    this.confirm(b, `Switch ${b.name} to ${S.agentName(key)}?`, "Kept: its soul, memory, items, automations and tools. Not kept: the current conversations, which stay with the agent that had them.", "switchyes", key);
   }
-  addAutomation(b, cx) {
-    this.narrowPanel = false; this.selectChat(S.HOME, cx);
-    const had = this.msg.value(), start = "Set up an automation: every weekday at 9, ";
-    this.msg.set_value(had && had !== start ? `${had}\n${start}` : start); this.msg.focus();
-    cx.notify();
-  }
+  addAutomation(b) { automationsDialog(b.slug, { fresh: true }); }
   // An image on the clipboard, pasted into the message box: saved in the bot's folder and named in the message.
   pasteImage(cx) {
     const b = this.bot;
@@ -2405,6 +2414,9 @@ export default class Bots extends View {
   repliesMenu() {
     const g = this.group;
     if (!g) return;
+    // A pick reaches every copy: only the one whose menu this is acts, on the group it was opened on.
+    this.replies = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, group: g.id };
+    setShared("bots.replies", this.replies.id);
     const on = (x) => (x ? "✓ " : "   "), members = g.members.map((s) => this.bots.find((b) => b.slug === s)).filter(Boolean);
     menu([["Who answers your messages", null], ...members.map((b) => [`${on(g.reply?.kind === "bot" && g.reply.bot === b.slug)}${b.name}`, `reply-${b.slug}`]),
       [`${on(g.reply?.kind === "all")}All bots`, "reply-all"], [`${on(g.reply?.kind === "mentions")}Only when mentioned`, "reply-mentions"]]);
@@ -2454,6 +2466,7 @@ export default class Bots extends View {
         else await S.put(`${b.home}/${file}`, text);
         if (this.shownFile === `${b.slug}/${side}`) { this.disk = text; this.theirs = null; this.editor.set_value(text); }
         else delete this.fileDrafts[`${b.slug}/${side}`];
+        keepFile(b, side, text, text); // nothing unsaved
         this.note = null;
         done?.(cx);
       }
@@ -2486,18 +2499,18 @@ export default class Bots extends View {
 
   peek(address) { run("terminal.peek", { terminal: address }); }
 
-  // Asks first (Herdr's own confirm dialog), then runs "bots.<command>", which comes back to this copy.
-  confirm(b, title, detail, command) {
-    this.confirmFor = b.slug;
-    // A height, so the dialog's detail text has room: it sizes itself to nothing otherwise.
-    confirmDialog({ title, detail, command: { name: `bots.${command}`, args: {} } });
+  // Asks first, then does `command` ("deleteyes", "newchatyes" or "switchyes", `to` the agent) to what
+  // was asked about: the bot, and the chat in view now, whatever is in view when it is answered.
+  confirm(b, title, detail, command, to) {
+    const [what, more] = { deleteyes: ["bot"], newchatyes: ["fresh", this.chat], switchyes: ["agent", to] }[command];
+    sureDialog(this, { title, detail }, what, more ? `${b.slug}~${more}` : b.slug);
   }
 
   remove(b, cx) {
     cx.spawn(async (cx) => {
       try {
-        await S.removeBot(b);
-        await this.unfile(b.slug);
+        // Gone from every list at once; put away, out of its groups and folder, once Undo is over.
+        await Trash.deleteBot(b, stamp());
         this.sel = null; this.item = null; this.items = []; this.pending = []; this.msg.set_value("");
         if (shared("bots.shown") === b.slug) setShared("bots.shown", null);
         await this.reload(cx);
@@ -2517,8 +2530,8 @@ export default class Bots extends View {
     this.act(cx, () => W.resolveSuggestion(b, sug.id, true), `sg-${sug.id}`);
   }
 
-  freshChat(b, cx) {
-    const chat = this.chat, turn = this.take("fresh-chat", HANG.act);
+  freshChat(b, cx, chat = this.chat) {
+    const turn = this.take("fresh-chat", HANG.act);
     if (!turn) return;
     cx.spawn(async (cx) => {
       try { await S.newChat(b, chat); if (this.sel === b.slug && this.chat === chat) { this.openChat(); this.pending = []; this.note = null; this.loadChat(cx); } } catch (e) { this.failed("Couldn't start a new chat: ", e, cx); }
@@ -2540,9 +2553,28 @@ export default class Bots extends View {
     if (part === "settings") return this.bot ? JSON.stringify(settingsSays(this, this.bot)) : "";
     return some(this[part]);
   }
-  typing(input, part) {
+  typing(input, part, also) {
     (this.typedParts ??= new Set()).add(part);
-    input.on("change", (_e, cx) => { if (this.typedDrawn?.[part] !== this.typedSays(part)) cx.notify(); });
+    input.on("change", (_e, cx) => { also?.(cx); if (this.typedDrawn?.[part] !== this.typedSays(part)) cx.notify(); });
+  }
+
+  // The field that has the keyboard in this copy: what Ctrl+K and Esc give it back to.
+  fieldNow() {
+    if (this.role === "sidebar") return this.queryFocused ? this.query : null;
+    if (this.writing) return this.writing === "hex" ? this.pic.hex : this[this.writing];
+    return this.replyFocused ? this.reply : this.itemQueryFocused ? this.itemQuery : null;
+  }
+
+  // The shown file's unsaved words go to disk as they are typed (files.js); saved or reverted, they go.
+  noteFile(cx) {
+    const [slug, side] = this.shownFile?.split("/") ?? [], b = this.bots.find((x) => x.slug === slug);
+    if (b) keepFile(b, side, this.editor.value(), this.disk, cx);
+  }
+
+  // The host calls this before the view goes.
+  async close() {
+    if (this.screen) await closeScreen(this); else flush();
+    await flushFiles();
   }
 
   render() {
@@ -2557,7 +2589,7 @@ export default class Bots extends View {
     const stale = this.inView && pick && pick.n !== this.pickN && Date.now() - pick.n < 15000;
     if (this.inView && !viewOpen()) this.anim = 0;
     const on = this.anim && !stale ? 1 : 0, move = on ? FADE : this.leaving ? QUICK : 1;
-    return h_flex().id("bots").relative().size_full().bg(t.background).text_color(t.foreground).text_size(13)
+    return findable(h_flex().id("bots"), "BotsPanel", this).relative().size_full().bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => { this.size = size.width; cx.notify(); })
       // Esc steps back inside the view (an open item, then what is picked); it never leaves the bot.
       .on_key_down((e, cx) => { if (e.key !== "escape") return; if (this.item != null && this.side === "home") this.closeItem(cx); else if (this.picked?.size) { this.clearPicks(); cx.notify(); } })
@@ -2571,6 +2603,7 @@ export default class Bots extends View {
   // The bots, inside the tab: only where no sidebar shows them.
   renderList(t) {
     const snap = snapshot(this), limit = this.listMax ?? 60; // one look at the terminals, and not every bot
+    const undo = botUndo(this, t);
     const line = (b) => { const [text, strong, color] = lineOf(this, b, snap); return div().truncate().text_color(color ?? (strong ? t.foreground : b.paused ? t.dim : t.muted)).child(text); };
     return v_flex().w(220).flex_none().h_full().bg(t.chrome).border_r(1).border_color(t.border)
       .child(h_flex().h(40).pl(14).pr(10).flex_none().items_center().justify_between()
@@ -2588,6 +2621,7 @@ export default class Bots extends View {
               .child(div().text_size(12).child(line(b))));
         }))
         .when(this.bots.length > limit, (el) => el.child(h_flex().id("list-more").h(28).px(8).flex_none().items_center().cursor_pointer().text_size(11.5).text_color(t.dim)
-          .on_click((_e, cx) => { this.listMax = limit + 60; cx.notify(); }).child(`Show ${this.bots.length - limit} more`))));
+          .on_click((_e, cx) => { this.listMax = limit + 60; cx.notify(); }).child(`Show ${this.bots.length - limit} more`))))
+      .when(Boolean(undo), (el) => el.child(undo));
   }
 }

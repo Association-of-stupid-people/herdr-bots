@@ -17,7 +17,7 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile, terminals } from "herdr";
-import { put, send, start, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, limitOf, isoNow, HOME } from "./store.js";
+import { put, send, start, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, limitOf, isoNow, gone, present, HOME } from "./store.js";
 import { uuid, identity, quiet } from "./bot.js";
 import { parse, latestDue } from "./cron.js";
 import { mail } from "./mail.js";
@@ -51,7 +51,11 @@ export async function listAutomations(b, listed = null) {
 export async function saveAutomation(b, a) {
   await exec("mkdir", ["-p", `${b.home}/automations`]);
   const file = a.file || `${a.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "automation"}.json`;
-  await put(`${b.home}/automations/${file}`, JSON.stringify({ name: a.name, ...(a.atText ? { at: a.atText } : { cron: a.cron }), prompt: a.prompt,
+  // What the file holds besides (the bot writes these files too) stays.
+  let had = {};
+  try { had = JSON.parse((await readTextFile(`${b.home}/automations/${file}`)) ?? "{}") ?? {}; } catch {}
+  const { name: _n, at: _a, cron: _c, prompt: _p, runs_in: _i, react: _r, item: _t, enabled: _e, ...other } = had;
+  await put(`${b.home}/automations/${file}`, JSON.stringify({ ...other, name: a.name, ...(a.atText ? { at: a.atText } : { cron: a.cron }), prompt: a.prompt,
     ...(a.runsIn === "home" ? { runs_in: "home" } : {}), ...(a.react ? { react: true } : {}), ...(a.item ? { item: a.item } : {}), enabled: a.enabled !== false }, null, 2) + "\n");
 }
 
@@ -70,10 +74,30 @@ const append = async (b, file, row) => {
 const rowsOf = async (b, file) => ((await readTextFile(`${stateDir(b)}/${file}`)) ?? "").split("\n").filter(Boolean)
   .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 
+// results.jsonl is read with a call that takes no file over 1 MiB: a result past RESULT characters is
+// cut, and says so; past FULL bytes the older rows keep their line and lose their text.
+const RESULT = 60000, FULL = 900000, WHOLE = 750000;
+const bounded = (text) => (text.length > RESULT ? `${text.slice(0, RESULT)}\n\n… (Cut here: too long to keep. The whole message is in the conversation of this run.)` : text);
+const SHRINK = `if [ "$(wc -c < "$1")" -gt ${FULL} ]; then LC_ALL=C awk -v BINMODE=3 -v WHOLE=${WHOLE} '{ line[NR] = $0 }
+END { for (i = NR; i > 0; i--) { total += length(line[i]) + 1; if (total > WHOLE && i < NR) sub(/"text":"[^"\\\\]*(\\\\.[^"\\\\]*)*"/, "\\"text\\":\\"(Older: no longer kept here. The conversation of that run has it.)\\"", line[i]) }
+  for (i = 1; i <= NR; i++) print line[i] }' "$1" > "$1.$$" && mv "$1.$$" "$1"; fi`;
+async function keepResult(b, row) {
+  await append(b, "results.jsonl", row);
+  // (The row is in: a file that could not be made smaller now is made so after the next one.)
+  await exec("sh", ["-c", SHRINK, "sh", `${stateDir(b)}/results.jsonl`]);
+}
+
 /** Every run, miss and skip of the bot's automations, oldest first: { at, name, outcome: "completed" | "failed" | "skipped" | "started", note }. */
 export const runHistory = (b) => rowsOf(b, "run-history.jsonl");
-/** The results that became notes in the Home Chat, oldest first: { id, at, name, outcome: "finished" | "failed", text, session, seen }. */
-export const results = (b) => rowsOf(b, "results.jsonl");
+/**
+ * The results that became notes in the Home Chat, oldest first: { id, at, name, outcome: "finished" | "failed", text, session, seen }.
+ * With them, one note for each that could not be written yet (tickRuns tries again).
+ */
+export const results = async (b) => [
+  ...(await rowsOf(b, "results.jsonl")),
+  ...(await running(b)).filter((r) => r.unkept).map((r) => ({ id: r.id, at: r.unkeptAt, name: r.name, outcome: "failed", session: r.session, seen: true,
+    text: `Its result couldn't be kept here (${r.unkept}). Herdr tries again; the conversation of this run has it.` })),
+];
 
 const runsPath = (b) => `${stateDir(b)}/runs.json`;
 async function running(b) { try { return JSON.parse((await readTextFile(runsPath(b))) ?? "[]"); } catch { return []; } }
@@ -90,9 +114,10 @@ const ownRun = (a) => `[Herdr schedule: ${a.name}]\n${a.prompt}\n\n(This is a ru
  * says so); a one-time run happens in the Home Chat. Returns "new" | "home".
  */
 export async function runAutomation(b, a) {
+  await present(b);
   if (a.at != null || a.runsIn === "home" || driverOf(b) !== "claude") {
-    await mail(b, `[Herdr schedule: ${a.name}]\n${a.prompt}`, HOME);
-    await append(b, "run-history.jsonl", { at: Date.now(), name: a.name, outcome: "started", note: "In the Home Chat." });
+    await mail(b, `[Herdr schedule: ${a.name}]\n${a.prompt}`, HOME, { ifThere: true });
+    await append(b, "run-history.jsonl", { at: Date.now(), name: a.name, file: a.file, outcome: "started", note: "In the Home Chat." });
     return "home";
   }
   const id = uuid().slice(0, 8), session = uuid();
@@ -100,7 +125,7 @@ export async function runAutomation(b, a) {
     await need("claude");
     await brief(b);
     await exec("mkdir", ["-p", stateDir(b)]);
-    await update(runsPath(b), (list) => [...list, { id, name: a.name, session, at: Date.now(), react: a.react }]);
+    await update(runsPath(b), (list) => [...list, { id, name: a.name, file: a.file, session, at: Date.now(), react: a.react }]);
     await start([`bot=${b.slug}`, `run=${id}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name), "--session-id", session,
       "--", `[Herdr time: ${isoNow().replace("T", " ").slice(0, 16)}]\n${ownRun(a)}`]);
   } catch (e) {
@@ -109,22 +134,30 @@ export async function runAutomation(b, a) {
       throw e;
     }
     await update(runsPath(b), (list) => (list.some((r) => r.id === id) ? list.filter((r) => r.id !== id) : undefined));
-    await finish(b, { id, name: a.name, session, at: Date.now() }, "failed", `"${a.name}" couldn't start. ${e?.message ?? e}`);
+    if (e?.gone) throw e;
+    await finish(b, { id, name: a.name, file: a.file, session, at: Date.now() }, "failed", `"${a.name}" couldn't start. ${e?.message ?? e}`);
     throw e;
   }
   return "new";
 }
 
-// One run is over: its record, its note in the Home Chat, and what the owner is told.
+// One run is over: its note in the Home Chat (or the message to the bot), then its record. What the
+// owner is to see comes first, so that a run tried again never tells it twice.
 async function finish(b, run, outcome, text) {
   const said = outcome === "finished" ? quiet(text) : { text, quiet: false };
-  await append(b, "run-history.jsonl", { at: Date.now(), name: run.name, outcome: outcome === "finished" ? "completed" : "failed",
-    note: outcome === "finished" ? (said.text.trim() ? said.text.trim().split("\n")[0].slice(0, 200) : "Nothing to report.") : text, session: run.session, took: Date.now() - run.at });
   // A quiet result tells nobody.
-  if (outcome === "finished" && !said.text.trim()) return null;
-  if (outcome === "finished" && run.react) { await mail(b, `[Herdr result: ${run.name}]\nResult of "${run.name}":\n\n${said.text.trim()}`, HOME); return null; }
-  const row = { id: run.id, at: Date.now(), name: run.name, outcome, text: said.text.trim(), session: run.session, seen: false };
-  await append(b, "results.jsonl", row);
+  const silent = outcome === "finished" && !said.text.trim();
+  let row = null, told = false;
+  if (!silent && outcome === "finished" && run.react) { await mail(b, `[Herdr result: ${run.name}]\nResult of "${run.name}":\n\n${said.text.trim()}`, HOME); told = true; }
+  else if (!silent) {
+    row = { id: run.id, at: Date.now(), name: run.name, outcome, text: bounded(said.text.trim()), session: run.session, seen: false };
+    await keepResult(b, row);
+    told = true;
+  }
+  try {
+    await append(b, "run-history.jsonl", { at: Date.now(), name: run.name, file: run.file, outcome: outcome === "finished" ? "completed" : "failed",
+      note: outcome === "finished" ? (said.text.trim() ? said.text.trim().split("\n")[0].slice(0, 200) : "Nothing to report.") : text, session: run.session, took: Date.now() - run.at });
+  } catch (e) { if (!told) throw e; }
   return row;
 }
 
@@ -134,6 +167,7 @@ async function finish(b, run, outcome, text) {
  * that just arrived: [{ name, outcome, text }].
  */
 export async function tickRuns(b) {
+  if (await gone(b)) return [];
   const path = runsPath(b);
   const raw = await readTextFile(path);
   let list = [];
@@ -142,6 +176,8 @@ export async function tickRuns(b) {
   const left = [], over = [];
   for (const r of list) {
     const t = runTerm(b, r.id), st = t ? statusAt(t) : null, age = Date.now() - r.at;
+    // Its result could not be written: tried again, not at every look.
+    if (r.unkept && Date.now() - (r.triedAt ?? 0) < 60000) { left.push(r); continue; }
     if (t && (st === "working" || st === "starting" || st === "blocked") && age < RUN_LIMIT) { left.push(r); continue; }
     if (!t && age < (r.unsure ? 5 * 60000 : 20000)) { left.push(r); continue; } // its terminal is still coming up
     over.push({ r, t });
@@ -163,7 +199,12 @@ export async function tickRuns(b) {
       const row = said?.kind === "text" && !late ? await finish(b, r, "finished", said.text)
         : await finish(b, r, "failed", said?.kind === "limit" ? `"${r.name}" stopped at the usage limit.` : late ? `"${r.name}" ran too long and was stopped.` : `"${r.name}" ended before it finished.`);
       if (row) arrived.push(row);
-    } catch (e) { arrived.push({ name: r.name, outcome: "failed", text: `"${r.name}": its result couldn't be recorded. ${e?.message ?? e}` }); }
+    } catch (e) {
+      // It stays on the list: results() says so on Home, and it is tried again. Said aloud once.
+      const why = String(e?.message ?? e).trim().slice(0, 300);
+      try { await update(path, (now) => [...now.filter((x) => x.id !== r.id), { ...r, unkept: why, unkeptAt: r.unkeptAt ?? Date.now(), triedAt: Date.now() }]); } catch {}
+      if (!r.unkept) arrived.push({ name: r.name, outcome: "failed", text: `"${r.name}": its result couldn't be recorded. ${why}` });
+    }
   }
   return arrived;
 }
@@ -171,6 +212,17 @@ export async function tickRuns(b) {
 // ---- what is due ----
 
 const schedulePath = (b) => `${stateDir(b)}/schedule.json`;
+// Beside when a schedule was looked at (under the file's name), which cron line it was.
+const cronKey = (file) => `cron:${file}`;
+const scheduleOf = (cron) => String(cron ?? "").trim().replace(/\s+/g, " ");
+
+/**
+ * The owner saved a new schedule: it counts from this moment, which is what the editor showed. (With
+ * no record yet, the first look starts it.)
+ */
+export async function scheduled(b, file, cron, now = Date.now()) {
+  await update(schedulePath(b), (had) => (had ? { ...had, [file]: now, [cronKey(file)]: scheduleOf(cron) } : undefined), null);
+}
 
 /**
  * Runs what is due. Every copy of the mod may call this: the schedule file (when each
@@ -178,10 +230,12 @@ const schedulePath = (b) => `${stateDir(b)}/schedule.json`;
  * run starts once. A schedule seen for the first time starts counting from now. A paused bot's
  * runs are skipped and recorded, not caught up later; one missed past the grace window is
  * recorded as missed. One-time runs wait for a paused bot and then run, however late.
+ * A changed schedule counts from when it is seen: nothing before is missed by it.
  */
 // `files`: false when its automations folder is known to be empty, so nothing is started to look.
 export async function runDue(b, files = true) {
   const failed = [];
+  if (await gone(b)) return failed; // a deleted bot runs nothing; after Undo its automations are as they were
   if (files) await recover(`${b.home}/automations`, "ran");
   const all = files ? (await listAutomations(b)).filter((a) => a.enabled && a.valid && a.prompt.trim()) : [];
   if (!b.paused) {
@@ -190,8 +244,10 @@ export async function runDue(b, files = true) {
       if (!(await claim(file, claimed))) continue;
       try { await runAutomation(b, a); await exec("rm", ["-f", claimed]); }
       catch (e) {
-        // It didn't run: the reminder stays, and is tried again.
-        await exec("mv", [claimed, file]);
+        // It didn't run: the reminder stays, and is tried again. One written meanwhile takes its place.
+        if ((await readTextFile(file)) == null) await exec("mv", ["-n", "--", claimed, file]);
+        else await exec("rm", ["-f", "--", claimed]);
+        if (e?.gone) return failed;
         failed.push({ name: a.name, outcome: "failed", text: `"${a.name}" couldn't start. ${e?.message ?? e}` });
       }
     }
@@ -209,7 +265,10 @@ export async function runDue(b, files = true) {
   try { state = JSON.parse(raw ?? "{}"); } catch {}
   const now = Date.now(), due = [], skipped = [], nextState = {};
   for (const a of autos) {
-    const last = state[a.file];
+    // Which schedule the time was noted for (none noted: the one it has).
+    const cron = scheduleOf(a.cron), noted = state[cronKey(a.file)] ?? cron;
+    nextState[cronKey(a.file)] = cron;
+    const last = noted === cron ? state[a.file] : undefined;
     if (typeof last !== "number") { nextState[a.file] = now; continue; }
     const within = latestDue(a.cron, last, now, GRACE_MIN), ever = latestDue(a.cron, last, now, 60 * 24 * 400);
     if (ever == null) { nextState[a.file] = last; continue; }
@@ -221,9 +280,11 @@ export async function runDue(b, files = true) {
   const text = JSON.stringify(nextState);
   if (text === (raw ?? "{}")) return failed;
   try { await writeTextFile(path, text, raw); } catch { return failed; } // another copy got there first
-  for (const [a, why] of skipped) await append(b, "run-history.jsonl", { at: now, name: a.name, outcome: "skipped", note: why });
+  for (const [a, why] of skipped) await append(b, "run-history.jsonl", { at: now, name: a.name, file: a.file, outcome: "skipped", note: why });
   for (const a of due) {
-    try { await runAutomation(b, a); } catch (e) { failed.push({ name: a.name, outcome: "failed", text: `"${a.name}" couldn't start. ${e?.message ?? e}` }); }
+    // Deleted since it was listed: it doesn't run.
+    if ((await readTextFile(`${b.home}/automations/${a.file}`)) == null) continue;
+    try { await runAutomation(b, a); } catch (e) { if (!e?.gone) failed.push({ name: a.name, outcome: "failed", text: `"${a.name}" couldn't start. ${e?.message ?? e}` }); }
   }
   return failed;
 }

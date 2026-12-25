@@ -11,7 +11,7 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile, shared, notify } from "herdr";
-import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, driverOf, HOME, setMailer } from "./store.js";
+import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, driverOf, gone, present, HOME, setMailer } from "./store.js";
 
 const queuePath = (b) => `${stateDir(b)}/mail-queue.jsonl`;
 /** The chat of this bot that stopped at a usage limit, if any: { chat, reset } (set by main.js when it sees one). */
@@ -25,7 +25,9 @@ export async function hold(b, text, chat, owner = false) {
 
 /** Tells a bot something from Herdr. Returns "sent" or "held". */
 export async function mail(b, text, chat = HOME, opts = {}) {
-  if (b.paused || limitedAt(b, chat)) { await hold(b, text, chat); return "held"; }
+  // A deleted bot's waits for an Undo. (`opts.ifThere`: the caller keeps what it was, and says nothing is sent.)
+  if (opts.ifThere) await present(b);
+  if (b.paused || limitedAt(b, chat) || (await gone(b))) { await hold(b, text, chat); return "held"; }
   // Behind what already waits for this chat: it goes after that, now if it can.
   const waiting = async () => (await rowsOf(b)).some((r) => r.chat === chat);
   if (await waiting()) {
@@ -34,6 +36,7 @@ export async function mail(b, text, chat = HOME, opts = {}) {
     return (await waiting()) ? "held" : "sent";
   }
   try { await send(b, text, chat); return "sent"; } catch (e) {
+    if (e?.gone && opts.ifThere) throw e;
     if (e?.unsure) { if (opts.loud) throw e; unsure(b); return "unsure"; }
     await hold(b, text, chat);
     // The owner just pressed something: a missing program is told now, not left to a queue nobody sees.
@@ -54,7 +57,7 @@ export async function held(b) {
 
 /** Delivers what was held, oldest first, as far as it goes now. Whoever takes a message out of the queue first sends it. */
 export async function flush(b) {
-  if (b.paused) return;
+  if (b.paused || (await gone(b))) return;
   const path = queuePath(b);
   const text = (rows) => rows.map((r) => `${JSON.stringify(r)}\n`).join("");
   const stuck = new Set(); // chats that can't take theirs now: the others' still go
@@ -123,13 +126,16 @@ async function requests(b) { try { return JSON.parse((await readTextFile(request
  * delivers it; a message for a bot that doesn't exist comes back to its sender.
  */
 export async function deliverOutbox(b, bots) {
+  if (await gone(b)) return;
   const dir = `${b.home}/outbox`;
   await recover(dir, "sending");
   for (const { file, data } of await readJsonDir(dir)) {
     const claimed = `${dir}/.sending-${file}`;
+    if (await gone(b)) return;
     if (!(await claim(`${dir}/${file}`, claimed))) continue;
     const want = String(data.to ?? "").trim().toLowerCase();
-    const to = bots.find((x) => x.name.toLowerCase() === want || x.slug === want);
+    const found = bots.find((x) => x.name.toLowerCase() === want || x.slug === want);
+    const to = found && !(await gone(found)) ? found : null; // a deleted one is not there to be written to
     const type = ["status", "question", "handoff"].includes(data.type) ? data.type : "status";
     const subject = String(data.subject ?? "").trim(), body = String(data.body ?? "").trim();
     if (!to || (to.slug === b.slug && data.chat !== "new")) {
@@ -155,7 +161,7 @@ export async function deliverOutbox(b, bots) {
  * never ran, is reported to the sender too, so no request is left hanging.
  */
 export async function settleRequests(b, bots) {
-  if (driverOf(b) !== "claude") return;
+  if (driverOf(b) !== "claude" || (await gone(b))) return;
   await settleLate(b, bots);
   const list = await requests(b);
   if (!list.length) return;
@@ -166,6 +172,8 @@ export async function settleRequests(b, bots) {
     if (!asker) { over.push([r, null]); continue; }
     // Still waiting to be delivered (paused, a usage limit, not ready): it hasn't failed to start.
     if (queue.some((x) => x.chat === r.chat && x.text.includes(`[Herdr from ${r.fromName} · ${r.type}]`))) { still.push(r); continue; }
+    // A deleted chat that can still be undone (trash.js) is not gone: its request waits.
+    if ((b.deleted ?? []).some((c) => c.id === r.chat)) { still.push(r); continue; }
     // A chat removed since: its mail went to the Home Chat.
     const chat = chatsOf(b).some((c) => c.id === r.chat) ? r.chat : HOME;
     const st = statusOf(b, chat);
