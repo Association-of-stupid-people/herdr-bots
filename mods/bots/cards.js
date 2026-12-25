@@ -138,18 +138,21 @@ export class Deck {
     this.rev ??= 0;
     this.cards = []; this.broken = 0; this.dropped = 0; this.earlier = false; this.epoch = null; this.fed = 0; this.part = null;
     this.byId = new Map(); this.byCall = new Map(); this.running = new Set(); this.heard = new Set(); this.lastAt = 0;
-    this.halted = new Set(); // stopped because no agent was seen running (`ended`)
+    this.halted = new Map(); // stopped because no agent was seen running (`ended`): card -> its terminal
   }
   /** The agent is gone: nothing still runs, in the background either. */
-  ended() {
+  ended(agent) {
     for (const card of [...this.running]) {
       card.status = "stopped"; this.touch(card);
-      if (!card.doneAt && !card.background) this.halted.add(card);
+      if (!card.doneAt && !card.background && agent) this.halted.set(card, agent);
     }
   }
-  /** It runs after all (its status is noted after its first lines): what has no result yet, of the turn that still lasts, runs. */
-  resumed() {
-    for (const card of this.halted) if (card.status === "stopped" && !card.doneAt) { card.status = "running"; this.touch(card); }
+  /**
+   * It runs after all (its status is noted after its first lines): what has no result yet, of the turn
+   * that still lasts, runs. In the same terminal only: what a killed agent left never runs under another.
+   */
+  resumed(agent) {
+    for (const [card, by] of this.halted) if (by === agent && card.status === "stopped" && !card.doneAt) { card.status = "running"; this.touch(card); }
     this.halted.clear();
   }
   get(id) { return this.byId.get(id) ?? null; }
@@ -435,8 +438,9 @@ length($0) > 1000 {
  * Feeds a deck what store.js's read of the session holds, so that the file is read once for both.
  * `tail`: S.tailOf(path), just read. True when a card changed. Another `path`, and a file written anew,
  * start the deck anew. `live`: false when the chat's agent is not running, so nothing in it still is.
+ * `agent`: the chat's terminal, when it has one.
  */
-export function feedTail(deck, path, tail, { live = true } = {}) {
+export function feedTail(deck, path, tail, { live = true, agent = null } = {}) {
   if (!tail) return false;
   const before = deck.rev;
   if (deck.path !== path || deck.epoch !== tail.epoch || tail.total < deck.fed || tail.total - deck.fed > tail.lines.length) {
@@ -450,8 +454,9 @@ export function feedTail(deck, path, tail, { live = true } = {}) {
   deck.fed = tail.total;
   deck.feed(fresh);
   if (tail.growing && tail.growing !== deck.part && whole(tail.growing)) { deck.part = tail.growing; deck.feed([tail.growing]); }
-  if (live === false) deck.ended();
-  else deck.resumed();
+  if (live === false) deck.ended(agent ?? deck.agent);
+  else deck.resumed(agent);
+  if (agent) deck.agent = agent;
   return deck.rev !== before;
 }
 const whole = (line) => { try { JSON.parse(line); return true; } catch { return false; } };

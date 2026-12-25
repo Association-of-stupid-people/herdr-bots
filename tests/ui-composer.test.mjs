@@ -412,3 +412,57 @@ test("a message Tab lands on is brought into view, once, and no pointer ever mov
   draw();
   assert.equal(asked(), before + 1, "once");
 });
+
+// A second window is another copy of the app: its boxes are its own, and only the disk is shared.
+async function otherWindow() {
+  const { default: Bots } = await mod("bots/main.js");
+  const { mount } = await import("./support/harness.mjs");
+  const m = await mount(Bots, { role: "view" });
+  await idle();
+  return { ...m, v: m.view };
+}
+
+test("Stop in another window holds what still waits for its files in this one", async () => {
+  const { v, cx, draw } = await shown();
+  const sent = sends();
+  onDisk(v.bots[0]);
+  fake.terminals = [term("scout", "working")];
+  const other = await otherWindow();
+  Object.assign(other.v, { bots: v.bots, sel: "scout", chat: "home" });
+  fire(byId(draw(), "composer-box"), "on_drop", { paths: [picture("w0.png"), picture("w1.png"), picture("w2.png")] }, cx);
+  type(v, cx, "FIRST look at these");
+  v.sendMsg(cx);
+  type(v, cx, "SECOND now fix what they show");
+  v.sendMsg(cx);
+  other.v.stopTurn(v.bots[0], other.cx);
+  fake.terminals = [term("scout", "idle")];
+  await until(() => sent.length > 0 || v.msg.value() !== "");
+  await idle();
+  assert.deepEqual(sent.map(which), []);
+  assert.deepEqual((await v.queue.list(v.bots[0], "home")).items, []);
+  assert.match(v.msg.value(), /^FIRST look at these\nSECOND now fix/);
+  // What is sent afterwards goes as ever.
+  v.sendMsg(cx);
+  await until(() => sent.length > 0);
+  assert.equal(sent.length, 1);
+});
+
+test("Stop in another window holds the posts of a room that still wait for their files", async () => {
+  const m = await view("view"), { v, cx, draw } = m;
+  const { makeBot } = await import("./support/harness.mjs");
+  const G = await mod("bots/groups.js"), S = await mod("bots/store.js");
+  await makeBot("scout", { first: false }); await makeBot("clerk", { first: false });
+  const g = await G.createGroup("Crew", await S.listBots());
+  await G.setReply(g, { kind: "mentions" });
+  await v.reload(cx); await idle(); v.openGroup(g.id, cx); await idle();
+  const other = await otherWindow();
+  await other.v.reload(other.cx); await idle(); other.v.openGroup(g.id, other.cx); await idle();
+  const say = (words) => { v.roomMsg.set_value(words); v.roomMsg.fire("change", {}, cx); v.postRoom(cx); };
+  fire(byId(draw(), "composer-box"), "on_drop", { paths: [picture("x0.png"), picture("x1.png"), picture("x2.png")] }, cx);
+  say("FIRST see these"); say("SECOND do it");
+  other.v.stopRoom(null, other.cx);
+  await until(() => v.roomMsg.value() !== "");
+  await idle();
+  assert.deepEqual((await G.messages(g)).filter((x) => x.author === "owner"), []);
+  assert.match(v.roomMsg.value(), /^FIRST see these\nSECOND do it/);
+});

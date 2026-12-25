@@ -349,14 +349,14 @@ test("a step read before the agent counted as working runs again once it does", 
   // The first is from before the agent was ever seen working.
   const path = sessionFile("late", [L.assistant([L.use("toolu_l", "Bash", { command: "sleep 9" })])]);
   const deck = new C.Deck();
-  await read(deck, path, { live: false });
+  await read(deck, path, { live: false, agent: "t1" });
   assert.equal(byCall(deck, "toolu_l").status, "stopped");
-  assert.equal(await read(deck, path), true, "a change, to be drawn");
+  assert.equal(await read(deck, path, { agent: "t1" }), true, "a change, to be drawn");
   assert.equal(byCall(deck, "toolu_l").status, "running");
   assert.doesNotMatch(byCall(deck, "toolu_l").label, /Stopped/);
   // Its result still ends it.
   appendFileSync(path, `${L.result("toolu_l", "done", L.bashMeta("done"))}\n`);
-  await read(deck, path);
+  await read(deck, path, { agent: "t1" });
   assert.equal(byCall(deck, "toolu_l").status, "done");
 });
 
@@ -371,4 +371,14 @@ test("a step of a turn that is over stays stopped when the agent works again", a
   await read(deck, path, { live: false });
   await read(deck, path);
   assert.equal(byCall(deck, "toolu_o").status, "stopped");
+});
+
+test("a killed agent's step does not run again under the new one", async () => {
+  L.restart();
+  const path = sessionFile("killed", [L.assistant([L.use("toolu_k", "Bash", { command: "sleep 9" })])]);
+  const deck = new C.Deck();
+  await read(deck, path, { agent: "t1" });
+  await read(deck, path, { live: false }); // killed: no terminal of the chat
+  await read(deck, path, { agent: "t2" }); // the new one starts, its message not written yet
+  assert.equal(byCall(deck, "toolu_k").status, "stopped");
 });

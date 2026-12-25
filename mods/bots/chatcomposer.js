@@ -15,7 +15,8 @@ import * as K from "./kit.js";
 import { ic } from "./ui.js";
 import { middle, small } from "./chatparts.js";
 import { attachments, chipScroll } from "./chatextras.js";
-import { createDrafts, attach, keepPaste, discard, unthumb, thumbName, compose, goneAt, LIMITS, PAUSE } from "./drafts.js";
+import { createDrafts, attach, keepPaste, discard, unthumb, thumbName, compose, goneAt, draftPath, LIMITS, PAUSE } from "./drafts.js";
+import * as S from "./store.js";
 import { createFileIndex } from "./fileindex.js";
 import { triggerOf, apply, slashEntries, slashMatches, mentions, latest } from "./menus.js";
 
@@ -334,7 +335,7 @@ export function submit(state, cx, deliver) {
   const words = state.area.value().replace(/\s+$/, ""), sheet = box.sheet;
   if (!words.trim() && !sheet.attachments.length && !sheet.busy) return false;
   // Held: it can't go yet, which is said above the box.
-  const mine = { seq: ++state.seq, text: words, sheet, seen: sheet.errors.length, held: sheet.busy || box.going.size > 0 };
+  const mine = { seq: ++state.seq, at: Date.now(), text: words, sheet, seen: sheet.errors.length, held: sheet.busy || box.going.size > 0 };
   box.going.add(mine);
   const before = box.sending;
   let over;
@@ -352,8 +353,10 @@ export function submit(state, cx, deliver) {
       if (sheet.errors.length > mine.seen) throw new Error(`${sheet.errors.slice(mine.seen).join(" ")} Nothing was sent.`);
       const text = compose({ text: mine.text, attachments: sheet.attachments });
       await before; // (it went, or came back to the box)
-      const stopped = () => { if (mine.stopped) throw new Error("Not sent: you pressed Stop."); };
-      stopped();
+      const stopped = async () => {
+        if (mine.stopped || Number(await readTextFile(stopPath(box.b, box.chat))) >= mine.at) throw new Error("Not sent: you pressed Stop.");
+      };
+      await stopped();
       mine.delivering = true;
       if (mine.held) cx.notify();
       // (With this task's context: the pressed one's ended with the press.)
@@ -375,9 +378,18 @@ export function submit(state, cx, deliver) {
   return true;
 }
 
-/** Stop: what still waits here to be sent to that chat (for its files, or for the one before) isn't. */
-export function holdWaiting(state, slug, chat) {
-  for (const mine of state.boxes.get(`${slug}/${chat}`)?.going ?? []) mine.stopped = true;
+// When Stop was last pressed for a box, in any window: each has boxes of its own, the disk is one.
+const stopPath = (b, chat) => draftPath(b, chat).replace(/draft-([^/]*)\.json$/, "stop-$1");
+
+/**
+ * Stop: what still waits to be sent to that chat (for its files, or for the one before) isn't. At once
+ * for the boxes here; resolves once the other windows can tell.
+ */
+export async function holdWaiting(state, b, chat) {
+  for (const mine of state.boxes.get(`${b.slug}/${chat}`)?.going ?? []) mine.stopped = true;
+  const path = stopPath(b, chat), now = String(Date.now());
+  try { await S.put(path, now); }
+  catch { await exec("mkdir", ["-p", path.replace(/\/[^/]*$/, "")]); await S.put(path, now); }
 }
 
 // A message that didn't go is back in its box, before what was typed since; several, in the order sent.

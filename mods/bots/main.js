@@ -1862,9 +1862,11 @@ export default class Bots extends View {
   // Stop: what waits is held first, so that none of it starts the agent again.
   stopTurn(b, cx) {
     const chat = this.chat;
-    holdWaiting(this.box, b.slug, chat);
+    const held = holdWaiting(this.box, b, chat);
+    held.catch(() => {}); // told below, once the agent is stopped
     this.act(cx, async (cx) => {
       const { late } = await this.queue.stop(b, chat, () => S.interrupt(b, chat));
+      await held;
       this.readQueue(b, chat, cx);
       if (late) throw new Error("A message was already on its way: the agent may still take it up.");
     }, `stop-${b.slug}-${chat}`);
@@ -2174,7 +2176,7 @@ export default class Bots extends View {
     const path = await S.sessionFile(S.chatOf(b, chat).session).catch(() => null); // known since the transcript
     if (!path) return;
     at.path = path;
-    feedTail((at.deck ??= new Deck()), path, S.tailOf(path), { live: isLive(S.statusOf(b, chat)) });
+    feedTail((at.deck ??= new Deck()), path, S.tailOf(path), { live: isLive(S.statusOf(b, chat)), agent: S.term(b, chat)?.address });
   }
 
   // Whether a read of the conversation is still going. What is done with its output is one stretch of
@@ -2210,7 +2212,7 @@ export default class Bots extends View {
   async send(b, chat, text, cx, stopped) {
     // While it works, or others wait already, words wait their turn (queue.js), shown above the box.
     const waiting = await this.queue.list(b, chat);
-    stopped?.();
+    await stopped?.();
     if (shouldQueue(S.statusOf(b, chat), waiting) || this.isSending(b, chat)) {
       await this.queue.add(b, chat, text);
       this.readQueue(b, chat, cx);
@@ -2577,7 +2579,7 @@ export default class Bots extends View {
     try {
       // To who is in it now, whatever this window had read.
       if (!(await this.readGroup(g))) throw new Error("This group was removed.");
-      stopped?.();
+      await stopped?.();
       await G.post(g, text, this.bots);
     } catch (e) { failed = true; this.failed("Couldn't post: ", e, cx); }
     try { await this.loadRoom(); } catch (e) { this.failed("Couldn't read the room: ", e, cx); }
@@ -2587,8 +2589,9 @@ export default class Bots extends View {
   stopRoom(slug, cx) {
     const g = this.group;
     if (!g) return;
-    holdWaiting(this.roomBox, G.boxOfRoom(g).slug, "room");
-    this.act(cx, () => G.stop(g, this.bots, slug));
+    const held = holdWaiting(this.roomBox, G.boxOfRoom(g), "room");
+    held.catch(() => {});
+    this.act(cx, async () => { await G.stop(g, this.bots, slug); await held; });
   }
   // Who answers the owner's messages in the shown group: a member, "all" or "mentions".
   setReplies(key, cx) {
