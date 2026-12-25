@@ -1,12 +1,27 @@
 // Running and finding programs, and what a machine is missing.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
 
+const windows = process.platform === "win32";
+const fwd = (p) => p.replaceAll("\\", "/");
 const tool = (name, script) => { const p = join(fake.bin, name); writeFileSync(p, `#!/bin/sh\n${script}\n`); chmodSync(p, 0o755); return p; };
+// The harness's hc and claude, by the path the mod must find: Windows finds programs as .exe.
+const seeded = (name) => (windows ? `${fwd(fake.bin)}/${name}.exe` : join(fake.bin, name));
+// A program off PATH, in a folder under the home where installers put them, and the path it is found by.
+// (A .exe cannot be a script, so on Windows the test answers for it.)
+function installed(dir, name, says = "") {
+  const folder = join(fake.home, ...dir.split("/"));
+  mkdirSync(folder, { recursive: true });
+  const path = join(folder, windows ? `${name}.exe` : name);
+  writeFileSync(path, `#!/bin/sh\n${says ? `echo ${says}\n` : ""}`); chmodSync(path, 0o755);
+  if (!windows) return path;
+  fake.commands[fwd(path)] = () => ({ code: 0, stdout: says ? `${says}\n` : "", stderr: "" });
+  return fwd(path);
+}
 // stat as GNU (`-c`) or BSD (macOS, `-f`) has it, whichever this machine's own is: written in node.
 const statAs = (flag, size) => () => {
   const script = join(fake.temp, "stat.cjs");
@@ -69,19 +84,22 @@ test("every call has a time limit, and one the runtime never ends is given up on
 test("programs are found by full path, misses are not remembered", async () => {
   reset();
   const { resolve } = await mod("bots/store.js");
-  assert.equal(await resolve("claude"), join(fake.bin, "claude"));
+  assert.equal(await resolve("claude"), seeded("claude"));
   assert.equal(await resolve("later-tool"), "later-tool");
-  const later = tool("later-tool", "true");
+  const later = windows ? installed(".local/bin", "later-tool") : tool("later-tool", "true");
   assert.equal(await resolve("later-tool"), later);
 });
 
-test("a tool outside PATH is found where installers put it, and by a login shell that falls back to sh", async () => {
+test("a tool outside PATH is found where installers put it", async () => {
+  reset();
+  const { find } = await mod("bots/win.js");
+  const at = installed(".local/bin", "mytool");
+  assert.equal(await find("mytool"), at);
+});
+
+test("a tool a profile puts on PATH is found by a login shell that falls back to sh", { skip: windows && "Windows has no login shell to ask: where.exe reads PATH" }, async () => {
   reset({ env: { SHELL: "" } });
   const { find } = await mod("bots/win.js");
-  const { mkdirSync } = await import("node:fs");
-  mkdirSync(join(fake.home, ".local", "bin"), { recursive: true });
-  writeFileSync(join(fake.home, ".local", "bin", "mytool"), "#!/bin/sh\n"); chmodSync(join(fake.home, ".local", "bin", "mytool"), 0o755);
-  assert.equal(await find("mytool"), join(fake.home, ".local", "bin", "mytool"));
   mkdirSync(join(fake.home, "odd"));
   writeFileSync(join(fake.home, "odd", "profiled"), "#!/bin/sh\n"); chmodSync(join(fake.home, "odd", "profiled"), 0o755);
   writeFileSync(join(fake.home, ".profile"), 'PATH="$HOME/odd:$PATH"\n');
@@ -91,10 +109,7 @@ test("a tool outside PATH is found where installers put it, and by a login shell
 test("hc off PATH is run by its full path", async () => {
   reset();
   rmSync(join(fake.bin, "hc"));
-  const { mkdirSync } = await import("node:fs");
-  mkdirSync(join(fake.home, ".local", "bin"), { recursive: true });
-  const hc = join(fake.home, ".local", "bin", "hc");
-  writeFileSync(hc, "#!/bin/sh\necho ran\n"); chmodSync(hc, 0o755);
+  installed(windows ? "AppData/Local/Programs/herdr-core" : ".local/bin", "hc", "ran");
   const { exec } = await mod("bots/win.js");
   assert.equal((await exec("hc", ["ls"])).stdout, "ran\n");
 });
@@ -116,7 +131,7 @@ test("a chat starts Claude Code by its full path", async () => {
   fake.commands.hc = (args) => { argv = args; return { code: 0, stdout: "{}", stderr: "" }; };
   const [bot] = await S.listBots();
   await S.send(bot, "hi");
-  assert.equal(argv[argv.indexOf("--") + 1], join(fake.bin, "claude"));
+  assert.equal(argv[argv.indexOf("--") + 1], seeded("claude"));
 });
 
 test("without claude nothing is started and the error says what to do", async () => {
@@ -140,7 +155,7 @@ test("detect says what is there and what is missing", async () => {
   const [a, b] = await Promise.all([E.detect({ force: true }), E.detect()]);
   assert.equal(a, b);
   assert.equal(E.envNow(), a);
-  assert.equal(a.platform, "linux");
+  assert.equal(a.platform, windows ? "windows" : "linux");
   assert.deepEqual([a.tools.hc.ok, a.tools.sh.ok, a.tools.claude.ok], [true, true, false]);
   assert.equal(a.signedIn, null);
   assert.equal(a.tools.claude.required, !a.tools.opencode.ok);
@@ -153,7 +168,8 @@ test("detect says what is there and what is missing", async () => {
 
 test("signedIn comes from claude auth status, even when it exits 1", async () => {
   reset();
-  tool("claude", `case "$1" in auth) echo '{"loggedIn": false}'; exit 1;; *) echo "2.1.0 (Claude Code)";; esac`);
+  if (windows) fake.commands.claude = (args) => (args[0] === "auth" ? { code: 1, stdout: '{"loggedIn": false}', stderr: "" } : { code: 0, stdout: "2.1.0 (Claude Code)", stderr: "" });
+  else tool("claude", `case "$1" in auth) echo '{"loggedIn": false}'; exit 1;; *) echo "2.1.0 (Claude Code)";; esac`);
   const E = await mod("bots/env.js");
   const state = await E.detect({ force: true });
   assert.equal(state.signedIn, false);
@@ -166,20 +182,23 @@ test("installTool runs the official installer in an hc terminal", async () => {
   fake.commands.hc = (args) => { argv = args; return { code: 0, stdout: '{"address":"t9"}', stderr: "" }; };
   const E = await mod("bots/env.js");
   assert.deepEqual(await E.installTool("claude"), { terminal: "t9" });
-  assert.match(argv.at(-1), /claude\.ai\/install\.sh/);
+  assert.match(argv.at(-1), windows ? /claude\.ai\/install\.ps1/ : /claude\.ai\/install\.sh/);
   await assert.rejects(E.installTool("hc"), /comes with Herdr/);
 });
 
 test("a claim is marked before it is moved, and never writes over another", async () => {
   reset();
-  tool("mv", '{ stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; } >> "$HOME/moved"; exec /bin/mv "$@"');
   const S = await mod("bots/store.js");
   const from = join(fake.home, "a.json"), to = join(fake.home, ".doing-a.json");
+  const fresh = (path) => Date.now() - statSync(path).mtimeMs < 60000;
   await writeFile(from, "new");
-  const { utimesSync } = await import("node:fs");
+  utimesSync(from, new Date(0), new Date(0));
+  // A move that fails (no such folder) leaves the file where it was, already marked: so the mark came first.
+  assert.equal(await S.claim(from, join(fake.home, "no", "folder.json")), false);
+  assert.ok(fresh(from), "marked before the move");
   utimesSync(from, new Date(0), new Date(0));
   assert.ok(await S.claim(from, to));
-  assert.ok(Date.now() / 1000 - Number((await readFile(join(fake.home, "moved"), "utf8")).trim()) < 60);
+  assert.ok(fresh(to), "the claimed file is not old");
   await writeFile(from, "newer");
   assert.equal(await S.claim(from, to), false);
   assert.equal(await readFile(to, "utf8"), "new");

@@ -413,9 +413,9 @@ test("a message Tab lands on is brought into view, once, and no pointer ever mov
   assert.equal(asked(), before + 1, "once");
 });
 
-// A second window is another copy of the app: its boxes are its own, and only the disk is shared.
+// A second window is another copy of the app: its modules and boxes are its own, and only the disk is shared.
 async function otherWindow() {
-  const { default: Bots } = await mod("bots/main.js");
+  const { default: Bots } = await mod("bots/main.js", 2);
   const { mount } = await import("./support/harness.mjs");
   const m = await mount(Bots, { role: "view" });
   await idle();
