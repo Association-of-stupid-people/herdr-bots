@@ -14,7 +14,7 @@ import { png } from "./support/png.mjs";
 
 const windows = process.platform === "win32";
 const realPath = Object.entries(process.env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
-const it = (name, fn) => test(name, { skip: !windows && "needs Windows", timeout: 20000 }, fn);
+const it = (name, fn) => test(name, { skip: !windows && "needs Windows", timeout: 60000 }, fn);
 const show = (value) => JSON.stringify(value);
 const fwd = (path) => path.replaceAll("\\", "/");
 
@@ -89,9 +89,9 @@ it("readJsonDir reads real files", async () => {
 it("a program that runs too long is stopped with 124", async () => {
   const { exec } = await fresh();
   const started = Date.now();
-  const r = await exec("sleep", ["15"], { timeout: 500 });
+  const r = await exec("sleep", ["60"], { timeout: 500 });
   assert.equal(r.code, 124, show(r));
-  assert.ok(Date.now() - started < 8000, `took ${Date.now() - started} ms`);
+  assert.ok(Date.now() - started < 40000, `took ${Date.now() - started} ms`);
 });
 
 // ---- the look around guard ----

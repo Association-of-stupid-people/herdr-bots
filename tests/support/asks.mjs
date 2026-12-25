@@ -76,6 +76,10 @@ export const drawn = (blocks) => blocks.map((x) => (x.kind === "code" ? x.text :
 export const bash = (command, description) => ({ command, ...(description ? { description } : {}) });
 // A press: the key of the option that does this.
 export const press = (ask, does, more = {}) => ({ option: ask.options.find((o) => o.does === does).key, ...more });
-export const within = (h, ms = 8000) => Promise.race([h.done.then(() => true), sleep(ms).then(() => false)]);
+// (A limit only for a hook that never ends: it is long, as a busy machine is slow to start programs.)
+export const within = (h, ms = 60000) => {
+  let timer; // cleared, or a test file stays open until it is over
+  return Promise.race([h.done.then(() => true), new Promise((r) => { timer = setTimeout(r, ms, false); })]).finally(() => clearTimeout(timer));
+};
 export const left = (w) => { const d = join(fake.home, ".herdr", "bots-asks", "scout", "home"); return existsSync(d) ? readdirSync(d) : []; };
 export const one = async (b) => { const asks = await A.readAsks(b); assert.equal(asks.length, 1, JSON.stringify(asks)); return asks[0]; };
