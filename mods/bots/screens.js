@@ -201,7 +201,7 @@ function chats(v, cx, slug) {
     rename: async (chat, title, cx) => { await History.rename(bot, chat, title); await load(cx); },
     messages: (chat) => History.messages(bot, chat),
     fork: async (chat, id, cx) => { const made = await History.fork(bot, chat, id); await load(cx); return made; },
-    export: async (chat, cx, opts) => { const folder = await pickFolder(); return folder ? History.exportTo(bot, chat, folder, { ...opts, pause: () => cx.sleep(1) }) : null; },
+    export: async (chat, _cx, opts, pause) => { const folder = await pickFolder(); return folder ? History.exportTo(bot, chat, folder, { ...opts, pause }) : null; },
     // The open one goes: the view shows the Home Chat (main.js sees its chat is gone).
     remove: async (chat, at) => { await Trash.deleteChat(bot, chat, at); await load(); },
     restore: async (entry, cx) => { await Trash.restoreChat(bot, entry); await load(cx); },

@@ -158,10 +158,25 @@ function forkAt(state, chat, id, cx) {
   }, cx);
 }
 
+// An export Herdr ends half-way says nothing by itself (no `finally` runs). Each stretch of it gives a
+// sign (`pause`), and one that gives none for this long is called off: its file is written last.
+const STILL = 10000;
 // Asked first: what goes into the file, and that it may hold secrets.
 function exportChat(state, chat, commands, cx) {
+  if (state.busy) return;
+  const run = (state.exports = (state.exports ?? 0) + 1);
+  let until = null; // none while the folder is chosen
+  const watch = (cx) => {
+    if (state.busy !== "export" || state.exports !== run) return;
+    if (until == null || Date.now() <= until) return void cx.timer.after(2000, watch);
+    state.busy = "";
+    state.error = "The export stopped before it was done: no file was saved.";
+    cx.notify();
+  };
+  cx.timer.after(2000, watch);
   act(state, "export", async (cx) => {
-    const made = await state.on.export(chat, cx, { commands });
+    const pause = async (within = STILL) => { until = Date.now() + within; await cx.sleep(1); };
+    const made = await state.on.export(chat, cx, { commands }, pause);
     // Nothing was chosen.
     if (!made) return;
     if (state.exporting?.chat === chat) { state.exporting = null; keep(state); }

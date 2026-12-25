@@ -201,8 +201,8 @@ test("hooks run at once, as Claude Code runs them: no batch is lost or broken", 
 test("a Stop hook leaves the next turn, begun meanwhile, its batches", async () => {
   const b = await bot("fin"), { show, stop } = await started(b), at = session(["p-1", "a1"], ["p-2"]);
   run(show, shown(at, "p-1", "m1", 0, "The first answer.\n", true));
-  const ending = running(stop, stopped(at, "p-1"));
-  await sleep(500); // the next turn's first batch is a reply from the model away: Stop is under way by then
+  // It may start long after its turn: the queued one has written by the time it looks at anything.
+  const ending = running({ ...stop, args: [stop.args[0], `/usr/bin/sleep 4\n${stop.args[1]}`, ...stop.args.slice(2)] }, stopped(at, "p-1"));
   run(show, shown(at, "p-2", "m2", 0, "The queued one.\n"));
   run(show, shown(at, "p-2", "m2", 1, "It goes on.\n"));
   await ending;
@@ -213,6 +213,19 @@ test("a Stop hook leaves the next turn, begun meanwhile, its batches", async () 
   run(show, shown(at, "p-3", "m3", 0, "Third.\n"));
   await running(stop, stopped(at, "p-3"));
   assert.deepEqual(readdirSync(T.filesOf(b, "home").dir).sort(), ["head", "p-3.0", "settings.json"]); // older turns' files are gone
+});
+
+test("Stop hooks that run late, with follow-ups queued, take only their own turns' text", async () => {
+  const b = await bot("gus"), { show, stop } = await started(b), at = session(["p-1", "a1"], ["p-2", "a2"], ["p-3"]);
+  const before = [saved("a1", "The first answer."), saved("a2", "The second answer.")];
+  run(show, shown(at, "p-1", "m1", 0, "The first answer.\n", true));
+  run(show, shown(at, "p-2", "m2", 0, "The second answer.\n", true));
+  run(show, shown(at, "p-3", "m3", 0, "The third, on its way.\n"));
+  for (const prompt of ["p-2", "p-1"]) {
+    await running(stop, stopped(at, prompt));
+    assert.deepEqual(await drawn(b, "home", before), ["The third, on its way."], `after the Stop of ${prompt}`);
+    assert.equal(/first|second/.test(onDisk(b)), false);
+  }
 });
 
 // ---- what is left on disk ----
@@ -323,9 +336,17 @@ test("a reply cut short leaves no text once the next one is written, or the next
   assert.equal(onDisk(b).includes("cut words"), false);
   run(show, shown("/s.jsonl", "p-2", "m2", 1, "more words\n"));
   assert.match(onDisk(b), /next words[\s\S]*more words/); // its own stay
-  // Cut too, and the turn after it says nothing: its end takes them.
+  // Cut too, and the turn after it says nothing: its end can't tell that these words are older than
+  // its own, and takes none. They are not drawn once that turn has answered, and the next one's first
+  // batch takes them.
   await running(stop, stopped("/s.jsonl", "p-3"));
-  assert.equal(/words/.test(onDisk(b)), false);
+  assert.match(onDisk(b), /next words/);
+  const at = session(["p-2"], ["p-3", "a3"]);
+  const after = [{ id: "u2", kind: "user", text: "two", prompt: "p-2", at: 1 }, { id: "i", kind: "note", text: "Interrupted", at: 2 }, { id: "u3", kind: "user", text: "three", prompt: "p-3", at: 3 }, saved("a3", "Done.")];
+  run(show, shown(at, "p-2", "m2", 2, "even more\n"));
+  assert.deepEqual(await drawn(b, "home", after), []);
+  run(show, shown(at, "p-4", "m4", 0, "fourth\n"));
+  assert.equal(/words|more/.test(onDisk(b)), false);
 });
 
 // ---- what is drawn ----
@@ -575,4 +596,62 @@ test("no cleanup touches a file this module did not make, whatever bots and chat
   unchanged("the store's removals");
   await S.removeBot(found);
   unchanged("removing a bot", join(herdr, "bots", "stream-reporter"));
+});
+
+test("in a room a finished reply that was on screen stays after a look away, until its post takes its place", async (t) => {
+  const b = await bot("rae"), { show } = await started(b, "g-1"), at = session(["p1"]), pass = clock(t);
+  const since = Date.now() - 20000, room = { since }, open = () => T.poll(b, "g-1", [], { busy: true, room });
+  run(show, shown(at, "p1", "m1", 0, "the first line\n"));
+  await open();
+  assert.deepEqual(T.partial(b, "g-1", [], room).map((p) => p.text), ["the first line"]);
+  run(show, shown(at, "p1", "m1", 1, "the last line\n", true));
+  // The room isn't looked at for a while: the post is not written yet when it is again.
+  pass(8000);
+  await T.poll(b, "g-1", [], { room: { since: null } });
+  assert.deepEqual(T.partial(b, "g-1", [], { since: null }).map((p) => p.text), ["the first line\nthe last line"]);
+  const post = [{ text: "the first line\nthe last line\n", at: Date.now() }];
+  await T.poll(b, "g-1", post, { room: { since: null } });
+  assert.deepEqual(T.partial(b, "g-1", post, { since: null }), []);
+  // One written and finished while nobody looked was never on screen: it comes as its post.
+  run(show, shown(at, "p2", "m2", 0, "said while away\n", true));
+  pass(8000);
+  await T.poll(b, "g-1", post, { busy: true, room: { since: Date.now() - 9000 } });
+  assert.deepEqual(T.partial(b, "g-1", post, { since: Date.now() - 9000 }), []);
+});
+
+test("in a room, what was on screen before a look away does not come back under the answer posted meanwhile", async (t) => {
+  const b = await bot("sam"), { show } = await started(b, "g-1"), at = session(["p1"]), pass = clock(t);
+  const room = { since: Date.now() - 20000 };
+  await T.poll(b, "g-1", [], { busy: true, room }); // the room is looked at as it begins
+  run(show, shown(at, "p1", "m1", 0, "Let me check.\n", true));
+  await T.poll(b, "g-1", [], { busy: true, room });
+  assert.deepEqual(T.partial(b, "g-1", [], room).map((p) => p.text), ["Let me check."]);
+  run(show, shown(at, "p1", "m2", 0, "It is fine.\n", true));
+  pass(8000);
+  const post = [{ text: "It is fine.\n", at: Date.now() }];
+  await T.poll(b, "g-1", post, { room: { since: null } });
+  assert.deepEqual(T.partial(b, "g-1", post, { since: null }), []);
+});
+
+test("in a room a finished reply waits for its post however long the look away was", async (t) => {
+  const b = await bot("tam"), { show } = await started(b, "g-1"), at = session(["p1"]), pass = clock(t);
+  const look = () => T.poll(b, "g-1", [], { room: { since: null } }), texts = () => T.partial(b, "g-1", [], { since: null }).map((p) => p.text);
+  await look();
+  run(show, shown(at, "p1", "m1", 0, "All done.\n", true));
+  await look(); // the turn is off the list, the post not read yet
+  assert.deepEqual(texts(), ["All done."]);
+  pass(40000);
+  await look();
+  assert.deepEqual(texts(), ["All done."]);
+  // Looked at all along, and no post: given up.
+  for (let n = 0; n < 9; n++) { pass(4000); await look(); }
+  assert.deepEqual(texts(), []);
+  // One cut short while nobody looked goes soon after all the same.
+  run(show, shown(at, "p2", "m2", 0, "Half a li\n"));
+  await T.poll(b, "g-1", [], { busy: true, room: { since: Date.now() } });
+  pass(40000);
+  await look();
+  assert.deepEqual(texts(), ["Half a li"]);
+  for (let n = 0; n < 2; n++) { pass(4000); await look(); }
+  assert.deepEqual(texts(), []);
 });

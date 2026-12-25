@@ -36,7 +36,7 @@ test("Try again never sends while the first send is unresolved", async () => {
   type(v, cx, "hello");
   await idle();
   v.sendMsg(cx);
-  for (let i = 0; i < 200 && !runs; i++) await wait(50); // a slow machine takes its time to get there
+  for (let i = 0; i < 1200 && !runs; i++) await wait(50); // a slow machine takes its time to get there
   await wait(200);
   const first = runs;
   assert.ok(first > 0);

@@ -3,7 +3,7 @@
 // done, not by a clock: what JSON.parse is given between two pauses, and what a pattern is run on.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, mount, makeBot, idle } from "./support/harness.mjs";
 import { LAYOUT } from "./ui-helpers.mjs";
@@ -96,7 +96,8 @@ test("the view reads a heavy chat a stretch at a time, and nothing starts a seco
   m.view.bots = await S.listBots();
   const waits = [];
   const seen = await watched(async (pause) => {
-    m.cx.sleep = () => { waits.push(m.view.reads()); return pause(); };
+    // (A read the newest one took over may still go on after that one is done: it guards nothing.)
+    m.cx.sleep = () => { waits.push(!m.view.loading || m.view.reads()); return pause(); };
     m.view.pick("scout", m.cx);
     for (let i = 0; i < 40; i++) await idle();
   });
@@ -106,14 +107,84 @@ test("the view reads a heavy chat a stretch at a time, and nothing starts a seco
   assert.ok(waits.length > 5 && waits.every(Boolean), `${waits.length} pauses, reading: ${waits}`);
 });
 
-test("an export of a heavy chat is made a stretch at a time", async () => {
+// ---- export ----
+
+const H = await mod("bots/history.js"), { hide } = await mod("bots/secrets.js");
+const HIDING = 16384; // what one stretch looks through for secrets: a few ms a KB in the app's engine
+async function chatOfLines(lines) {
   reset();
-  const { session } = written(words());
+  const { session } = written(lines);
   await makeBot("scout");
   await S.saveMeta((await S.listBots())[0], { session });
-  const H = await mod("bots/history.js");
-  let made;
-  const seen = await watched(async (pause) => { made = await H.markdown((await S.listBots())[0], "home", { pause }); });
-  assert.ok(made.cut && made.markdown.includes("399 word word"), "the newest of it");
-  assert.ok(seen.most <= MOST + 20000, `${seen.most} characters in one stretch`);
+  return (await S.listBots())[0];
+}
+const say = (i, text) => JSON.stringify({ type: "assistant", uuid: `a${i}`, timestamp: at, message: { role: "assistant", content: [{ type: "text", text }] } });
+const ask = (i, text) => JSON.stringify({ type: "user", uuid: `u${i}`, timestamp: at, message: { role: "user", content: text } });
+const tool = (i, name, input, output) => [JSON.stringify({ type: "assistant", uuid: `a${i}`, timestamp: at, message: { role: "assistant", content: [{ type: "tool_use", id: `t${i}`, name, input }] } }), answer(i, output)];
+
+/** What the slowest of the patterns for secrets was run over, between two pauses. */
+async function looked(run) {
+  const seen = { stretch: 0, most: 0, pauses: 0 };
+  const replace = String.prototype.replace;
+  String.prototype.replace = function (pattern, ...more) {
+    if (pattern instanceof RegExp && pattern.source.startsWith("(?<![\\w-])([\\w-]{0,60}")) { seen.stretch += this.length; seen.most = Math.max(seen.most, seen.stretch); }
+    return replace.call(this, pattern, ...more);
+  };
+  try { await run(async () => { seen.pauses++; seen.stretch = 0; }); } finally { String.prototype.replace = replace; }
+  return seen;
+}
+
+for (const [what, lines, commands] of [
+  ["long answers", () => Array.from({ length: 100 }, (_, i) => say(i, "line of words\n".repeat(700))), false],
+  ["one very long line", () => [ask(0, "a go"), say(1, "word ".repeat(60000))], false],
+  ["steps with their commands and output", () => Array.from({ length: 40 }, (_, i) => tool(i, "Bash", { command: `run ${i} `.repeat(900) }, "line of output\n".repeat(600))).flat(), true],
+  ["a file written by a step", () => tool(1, "Write", { file_path: "D:/a.txt", content: "one line of it\n".repeat(8000) }, "done"), true],
+])
+  test(`an export with ${what} looks for secrets a little at a time`, async () => {
+    const b = await chatOfLines(lines());
+    let made;
+    const seen = await looked(async (pause) => { made = await H.markdown(b, "home", { commands, pause }); });
+    assert.ok(made.markdown.length > 1000);
+    assert.ok(seen.most <= HIDING, `${seen.most} characters in one stretch`);
+  });
+
+test("looked through in pieces, the same is hidden", async () => {
+  const secrets = ["password: Abc123!x9", "sk-abcd1234efgh5678", "https://user1234x:pa55w0rd@host.example/x", "Mật khẩu là Xy9#kk22", "curl -s -u admin:Sup3rSecret! https://h", 'api_key="s3cr3t v4lue"', "Authorization: Bearer abcDEF123456789"];
+  // Secrets all through lines and through a line far longer than a piece, at every offset from its cuts.
+  const lined = Array.from({ length: 900 }, (_, i) => (i % 11 ? `plain words of line ${i}` : secrets[i % secrets.length])).join("\n");
+  const long = Array.from({ length: 1800 }, (_, i) => (i % 13 ? `word${i % 7}` : secrets[i % secrets.length])).join(" ");
+  const key = `-----BEGIN PRIVATE KEY-----\n${"QUJD\n".repeat(3000)}-----END PRIVATE KEY-----`;
+  const texts = [lined, long, `before\n${key}\nafter`];
+  const b = await chatOfLines(texts.map((text, i) => say(i, text)));
+  const { markdown } = await H.markdown(b, "home", { pause: async () => {} });
+  for (const text of texts) assert.ok(markdown.includes(hide(text)), `as when hidden in one go: ${text.slice(0, 40)}`);
+  assert.doesNotMatch(markdown, /Abc123|sk-abcd|pa55w0rd|Xy9#kk22|Sup3rSecret|s3cr3t|abcDEF123|QUJD/);
+});
+
+test("no pattern that begins with ^ is run over a whole message: its first characters say enough", async () => {
+  const words = "plain words of a long message\n".repeat(400);
+  const b = await chatOfLines([ask(0, words), say(1, words), ask(2, `[Herdr time: now] ${words}`), ...tool(3, "Bash", { command: "ls" }, words)]);
+  const found = new Set(), exec = RegExp.prototype.exec;
+  RegExp.prototype.exec = function (text) {
+    if (this.source.startsWith("^") && !this.multiline && !this.sticky && String(text).length > 2000) found.add(this.source.slice(0, 50));
+    return exec.call(this, text);
+  };
+  try {
+    const session = b.chats?.find((c) => c.id === "home")?.session ?? b.session, path = await S.sessionFile(session);
+    await S.claudeTranscript(session, 400, true);
+    C.feedTail(new C.Deck(), path, S.tailOf(path));
+    await H.markdown(b, "home");
+  } finally { RegExp.prototype.exec = exec; }
+  assert.deepEqual([...found], []);
+});
+
+test("an export that fails while it is written leaves no file", async () => {
+  const b = await chatOfLines([ask(0, "a go"), say(1, "an answer")]), out = join(fake.home, "out");
+  mkdirSync(out, { recursive: true });
+  fake.afterWrite = (path) => { writeFileSync(path, "# half"); throw new Error("no space left on device"); };
+  await assert.rejects(H.exportTo(b, "home", out), /no space left/);
+  fake.afterWrite = null;
+  assert.deepEqual(readdirSync(out), []);
+  const made = await H.exportTo(b, "home", out);
+  assert.deepEqual(readdirSync(out), [made.path.split("/").pop()]);
 });

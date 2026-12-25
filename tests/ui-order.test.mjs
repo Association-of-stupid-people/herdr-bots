@@ -10,10 +10,11 @@ import { env, LAYOUT, bot, term, idle } from "./ui-helpers.mjs";
 
 /** A seeded random, so a failure can be run again. */
 const dice = (seed) => () => ((seed = (Math.imul(seed, 48271) >>> 0) % 2147483647 || 1) / 2147483647);
+// Time passes only when told, so a seed gives the same run on a slow machine as on a fast one.
 const clock = () => {
-  const real = Date.now;
+  const real = Date.now, base = real();
   let on = 0;
-  Date.now = () => real() + on;
+  Date.now = () => base + on;
   return { pass: (ms) => { on += ms; }, end: () => { Date.now = real; } };
 };
 
@@ -55,12 +56,16 @@ async function run(seed, room) {
   const reading = () => (room ? v.roomSaid("scout").since : null) != null;
   // The app reads the conversation every 1.5 s while the chat works or a message waits, and when its
   // status changes: late by up to 4 s here.
+  // Now and then a look takes long (a busy machine, a view left for a while): seconds pass in it.
+  const slow = dice(seed + 1);
+  const stall = () => { if (slow() < 0.05) c.pass(Math.floor(slow() * 9000)); };
   const poll = async () => {
     if (!room && Date.now() - readAt > 4000) load();
     if (room && posting && Date.now() - taken > 2000) tick(); // the post is written right after the turn comes off
     const busy = fake.terminals.length ? v && ["working", "starting", "blocked"].includes(s.S.statusOf(b, chat)) : false;
     if (room) { const { said, since } = v.roomSaid("scout"); await T.poll(b, chat, said, { busy: busy || since != null, room: { since } }); }
     else await T.poll(b, chat, v.items, { busy });
+    stall();
   };
   const owner = () => {
     const n = asked.length + 1, a = { n, text: `QUESTION-${n}.`, at: Date.now(), state: "queued", lines: 1 + Math.floor(roll() * 4), written: 0 };

@@ -50,9 +50,11 @@ const AFTER = [
   [/([?&](?:key|sig|signature|auth|access_token|api_key|apikey|token)=)([^&\s"'#\\]+)/gi, secretish],
 ];
 
+/** The one find that goes over lines, a private key: a text to be hidden in pieces is rid of it first. */
+export const hideKeys = (text) => String(text ?? "").replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g, HIDDEN);
+
 export function hide(text) {
-  let out = String(text ?? "")
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g, HIDDEN)
+  let out = hideKeys(text)
     // Name and password, or a key, in front of a host.
     .replace(/([a-z][a-z0-9+.-]{0,30}:\/\/)[^/\s:@"']+:[^/\s@"']+@/gi, `$1${HIDDEN}@`)
     .replace(/([a-z][a-z0-9+.-]{0,30}:\/\/)([^/\s:@"']+)@/gi, (all, lead, user) => (user.length >= 8 && /\d/.test(user) && /[a-z]/i.test(user) ? `${lead}${HIDDEN}@` : all))

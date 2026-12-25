@@ -8,7 +8,7 @@ import { chatsOf, closedChats, chatOf, addChat, saveMeta, sessionFile, statusOf,
 import { uuid } from "./bot.js";
 import { prepare, match, asked, fold } from "./find.js";
 import { claudeLine, REJECTED } from "./cards.js";
-import { hide, HIDDEN } from "./secrets.js";
+import { hide, hideKeys, HIDDEN } from "./secrets.js";
 
 const claude = (b) => driverOf(b) === "claude";
 const claudes = (session) => /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(String(session ?? ""));
@@ -419,6 +419,7 @@ END { if (strange) { print "#unknown"; exit } if (cut) print "#cut"; for (i = he
 const WHOLE = 20000, SHOWN = 4000;
 // A long one is read a stretch at a time where `pause` is given: Herdr ends a script that takes too long.
 async function turns(path, most, timeout, whole = 0, pause = null) {
+  await pause?.(timeout + 10000); // the program may take its own time
   const r = await exec("sh", ["-c", TURNS, "sh", path, String(most), String(whole)], { timeout });
   if (r.code !== 0) throw new Error(r.stderr.trim() || "Couldn't read the conversation.");
   if (r.stdout.startsWith("#unknown")) throw new Error(`${UNREADABLE}.`);
@@ -437,19 +438,76 @@ async function turns(path, most, timeout, whole = 0, pause = null) {
 const ended = (r) => (!r ? "no result" : !r.isError ? "done" : REJECTED.test(textOf(r.content)) ? "not allowed" : "failed");
 const textOf = (content) => (typeof content === "string" ? content
   : (Array.isArray(content) ? content : []).map((c) => (c?.type === "text" ? c.text : c?.type === "image" ? "(an image)" : "")).filter(Boolean).join("\n"));
+// Looking for secrets is the slow part of an export (a few ms a KB in the app's engine), and Herdr ends
+// a script that takes too long: a stretch is given little to look through (`pacer`), a long message goes
+// in pieces, and of a step no more is looked through than could be shown.
+const HIDING = 12288, PIECE = 4096, NEAR = 400, LOOKED = 2 * SHOWN;
+const pacer = (pause) => {
+  let spent = 0, began = Date.now();
+  return async (size) => {
+    if (pause && spent && (spent + size > HIDING || Date.now() - began >= STRETCH.ms)) { await pause(); spent = 0; began = Date.now(); }
+    spent += size;
+  };
+};
+// The start of a text, to a line's end or a space where one is near, so that no key is cut in two.
+const upTo = (text, n) => (text.length <= n ? text : text.slice(0, Math.max(0, n - 500, text.lastIndexOf("\n", n), text.lastIndexOf(" ", n))));
+// The next piece of `text` from `from`: [its end, what finding it looked through]. It ends with a line;
+// in a line longer than a piece, at a space or a comma that nothing to hide lies across. (With no such
+// place the line goes whole.)
+function pieceEnd(text, from) {
+  if (text.length - from <= PIECE) return [text.length, 0];
+  const line = text.lastIndexOf("\n", from + PIECE - 1);
+  if (line >= from) return [line + 1, 0];
+  let looked = 0;
+  for (let at = from + PIECE - 1; at > from; at--) {
+    if (text[at] !== " " && text[at] !== ",") continue;
+    const before = text.slice(Math.max(from, at + 1 - NEAR), at + 1), after = text.slice(at + 1, at + 1 + NEAR);
+    looked += 4 * NEAR;
+    if (hide(before + after) === hide(before) + hide(after)) return [at + 1, looked];
+  }
+  const end = text.indexOf("\n", from);
+  return [end < 0 ? text.length : end + 1, looked];
+}
+/** `hide`, a stretch at a time. */
+async function hidden(text, pace) {
+  const whole = hideKeys(text), out = [];
+  for (let from = 0; from < whole.length;) {
+    const [to, looked] = pieceEnd(whole, from);
+    await pace(to - from + looked);
+    out.push(hide(whole.slice(from, to)));
+    from = to;
+  }
+  return out.join("");
+}
+
 // A block of its own that nothing in it can end. (Hidden first, then cut: half a key has no shape.)
 function block(text) {
-  let shown = hide(text).replace(/\r\n?/g, "\n").trimEnd();
-  if (shown.length > SHOWN) shown = `${shown.slice(0, SHOWN)}\n… (cut)`;
+  let shown = hide(upTo(text, LOOKED)).replace(/\r\n?/g, "\n").trimEnd();
+  if (shown.length > SHOWN || text.length > LOOKED) shown = `${shown.slice(0, SHOWN)}\n… (cut)`;
   const fence = "`".repeat(Math.max(3, ...(shown.match(/`+/g) ?? []).map((x) => x.length + 1)));
   return [fence, shown, fence];
 }
-const inputOf = ({ input }) => (typeof input?.command === "string" ? input.command : JSON.stringify(input ?? {}, (_k, v) => (typeof v === "string" ? hide(v) : v), 2));
-function toolLines(tool, results, commands) {
+const inputOf = ({ input }) => {
+  if (typeof input?.command === "string") return input.command;
+  let left = LOOKED;
+  return JSON.stringify(input ?? {}, (_k, v) => {
+    if (typeof v !== "string") return v;
+    const some = upTo(v, Math.max(0, left));
+    left -= some.length;
+    return some.length < v.length ? `${hide(some)}…` : hide(some);
+  }, 2);
+};
+async function toolLines(tool, results, commands, pace) {
   const r = results.get(tool.call), line = `- *${String(tool.name).replace(/[*_`<>[\]]/g, "\\$&")}*: ${ended(r)}`;
   if (!commands) return [line];
   const output = r ? textOf(r.content) : "";
-  return [line, "", ...block(inputOf(tool)), ...(output.trim() ? ["", "Output:", "", ...block(output)] : [])];
+  if (typeof tool.input?.command !== "string") await pace(Math.min(JSON.stringify(tool.input ?? {}).length, LOOKED));
+  const input = inputOf(tool);
+  await pace(Math.min(input.length, LOOKED));
+  const out = [line, "", ...block(input)];
+  if (!output.trim()) return out;
+  await pace(Math.min(output.length, LOOKED));
+  return [...out, "", "Output:", "", ...block(output)];
 }
 const stamp = (ms) => { if (!ms) return ""; const d = new Date(ms), t = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${t(d.getMonth() + 1)}-${t(d.getDate())} ${t(d.getHours())}:${t(d.getMinutes())}`; };
 // Who wrote a turn: what Herdr sent by itself is not the owner's, though it came as theirs.
@@ -482,17 +540,17 @@ export async function markdown(b, chat, { commands = false, pause = null } = {})
   const { said, results, cut } = await turns(path, MOST, 60000, commands ? WHOLE : 0, pause);
   const out = [`# ${hide(c.title)}`, "", `${b.name} · exported ${stamp(Date.now())}`, "", `> ${WARNING}`, ">", `> ${holds(commands)}`, ""];
   if (cut) out.push("*Older messages are left out.*", "");
-  let who = null, listing = false, chars = 0;
+  let who = null, listing = false;
+  const pace = pacer(pause);
   for (const m of said) {
-    // (Looking for secrets in it takes its time too.)
-    if (pause && (chars += m.text.length) >= STRETCH.chars) { await pause(); chars = 0; }
     const name = author(b, m);
     if (name !== who) { out.push(`## ${name}${m.at ? ` · ${stamp(m.at)}` : ""}`, ""); who = name; listing = false; }
-    if (m.text) { out.push(hide(m.text), ""); listing = false; }
+    if (m.text) { out.push(await hidden(m.text, pace), ""); listing = false; }
     if (!m.tools.length) continue;
     // Steps one after another make one list.
     if (listing && !commands) out.pop();
-    out.push(...m.tools.flatMap((tool) => toolLines(tool, results, commands)), "");
+    for (const tool of m.tools) out.push(...(await toolLines(tool, results, commands, pace)));
+    out.push("");
     listing = true;
   }
   return { markdown: `${out.join("\n").trimEnd()}\n`, cut };
@@ -509,8 +567,20 @@ export async function exportTo(b, chat, folder, { commands = false, pause = null
     let there = null;
     try { there = await readTextFile(path); } catch { there = ""; } // too big to read: it is there
     if (there != null) continue;
-    await writeTextFile(path, made.markdown, null);
-    return { path, cut: made.cut };
+    // Written beside its name and then given it: a write that fails half-way leaves nothing that looks whole.
+    const part = `${dir}/.${uuid()}.part`;
+    let moved;
+    try {
+      await writeTextFile(part, made.markdown, null);
+      moved = await exec("mv", ["-n", "--", part, path]);
+      if ((await exec("test", ["-e", part])).code !== 0) return { path, cut: made.cut };
+    } catch (e) {
+      await exec("rm", ["-f", "--", part]);
+      throw e;
+    }
+    await exec("rm", ["-f", "--", part]);
+    if (moved.code !== 0 && (await exec("test", ["-e", path])).code !== 0) throw new Error(moved.stderr.trim() || "Couldn't save the file.");
+    // (The name was taken meanwhile: the next one.)
   }
   throw new Error("That folder already has many copies of this chat.");
 }

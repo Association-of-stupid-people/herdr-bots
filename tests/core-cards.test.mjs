@@ -273,12 +273,13 @@ test("F2: another session file starts the deck anew, and its changes are still n
   assert.equal(await read(deck, two), true);
   assert.deepEqual([deck.cards.filter((c) => c.target === "old.js").length, deck.cards.length, deck.path], [0, 30, await S.sessionFile("f2b")]);
   assert.ok(deck.rev > rev); // a view that compares it sees the change
-  // Two reads under way at once: whichever lands last, the cards are of one file only. (A view never
-  // feeds two sessions into one deck: its key has the session's id.)
+  // A switch while a read of the old one is under way. Which of the two is done last is not set: the deck
+  // is one of them whole, never a mix, and the next read is of the new one.
   await Promise.all([read(deck, one), read(deck, two)]);
-  assert.equal(deck.cards.length, deck.path === (await S.sessionFile("f2b")) ? 30 : 3);
+  const of = (name) => deck.cards.filter((c) => c.target === name).length;
+  assert.ok([[3, 0], [0, 30]].some(([old, fresh]) => of("old.js") === old && of("new.js") === fresh), `${of("old.js")} old, ${of("new.js")} new`);
   await read(deck, two);
-  assert.deepEqual([deck.cards.length, deck.cards.filter((c) => c.target === "old.js").length], [30, 0]);
+  assert.deepEqual([of("old.js"), deck.cards.length], [0, 30]);
 });
 
 const picture = (size) => [{ type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo".padEnd(size, "A") } }];

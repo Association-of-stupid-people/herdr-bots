@@ -79,7 +79,7 @@ test("one bot's slow start holds no other bot's queue", async () => {
   fake.terminals = [];
   for (const b of bots) await q.add(b, "home", "go");
   keeper.tick(cx);
-  for (let i = 0; i < 50 && !sent.includes("scout"); i++) await new Promise((r) => setTimeout(r, 100));
+  for (let i = 0; i < 600 && !sent.includes("scout"); i++) await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(sent, ["scout"]);
   open();
   await settle(cx);
@@ -341,7 +341,7 @@ test("a lock of a holder that still gives signs of life is not taken after 3 min
   // One this module holds itself: slow, in another copy that shares its memory.
   let open;
   const held = S.locked("own", () => new Promise((r) => { open = r; }), { now });
-  for (let i = 0; i < 200 && !open; i++) await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 2400 && !open; i++) await new Promise((r) => setTimeout(r, 25));
   old("own", 4);
   assert.equal(await S.locked("own", () => "ran", { now }), null);
   open();

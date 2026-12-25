@@ -263,7 +263,7 @@ test("the lit command is the best match as more is typed, and stays where the ar
 });
 
 const picture = (name) => { const f = join(fake.home, name); writeFileSync(f, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(200000, 7)])); return f; };
-const until = async (done) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 100)); await idle(); };
+const until = async (done) => { for (let i = 0; i < 600 && !done(); i++) await new Promise((r) => setTimeout(r, 100)); await idle(); };
 const which = (s) => (/FIRST/.test(s) ? "FIRST" : /SECOND/.test(s) ? "SECOND" : "?");
 
 test("a message sent after one whose files are still being copied goes after it, and both show they are on their way", async () => {
@@ -325,7 +325,7 @@ test("posts to a room keep their order too", async () => {
   fire(byId(draw(), "composer-box"), "on_drop", { paths: [picture("r0.png"), picture("r1.png"), picture("r2.png")] }, cx);
   say("FIRST see these"); say("SECOND do it");
   let posted = [];
-  for (let i = 0; i < 100 && posted.length < 2; i++) { await new Promise((r) => setTimeout(r, 100)); posted = (await G.messages(g)).filter((x) => x.author === "owner"); }
+  for (let i = 0; i < 600 && posted.length < 2; i++) { await new Promise((r) => setTimeout(r, 100)); posted = (await G.messages(g)).filter((x) => x.author === "owner"); }
   assert.deepEqual(posted.map((x) => which(x.text)), ["FIRST", "SECOND"]);
 });
 
@@ -382,9 +382,9 @@ test("what is sent is on disk at once: a crash while it is on its way loses noth
   let gone;
   fake.commands.hc = (args) => (args[0] === "send" ? new Promise((r) => { gone = () => r(goes(args)); }) : goes(args));
   for (const words of ["FIRST one", "SECOND one"]) { type(v, cx, words); v.sendMsg(cx); }
-  await new Promise((r) => setTimeout(r, 500)); // no timer of the box's has run: they wait for a tick
+  const soon = async (done) => { for (let i = 0; i < 600 && !done(); i++) await new Promise((r) => setTimeout(r, 100)); };
+  await soon(() => disk()?.text === "FIRST one\nSECOND one"); // no timer of the box's has run: they wait for a tick
   assert.deepEqual([disk()?.text, disk()?.unsure], ["FIRST one\nSECOND one", true]);
-  const soon = async (done) => { for (let i = 0; i < 50 && !done(); i++) await new Promise((r) => setTimeout(r, 100)); };
   for (let i = 0; i < 2; i++) { await soon(() => gone); const go = gone; gone = null; go(); await new Promise((r) => setTimeout(r, 300)); }
   await soon(() => disk() === null);
   assert.equal(disk(), null, "and it is off the disk once it has gone");

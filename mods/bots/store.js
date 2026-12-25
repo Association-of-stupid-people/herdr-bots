@@ -901,34 +901,45 @@ function step(name, input) {
   return String(name ?? "Used a tool");
 }
 
+/**
+ * A message without what it was carried in (hc, a paste) and the time before it. Its first characters
+ * are looked at before a pattern is run: the app's engine tries even a "^" one at every place in a text.
+ */
+export function unwrapped(sent) {
+  let s = String(sent ?? "");
+  if (s.trimStart().startsWith("<hc")) s = s.replace(/^\s*<hc[^>]*>([\s\S]*)<\/hc>\s*$/, "$1");
+  if (s.trimStart().startsWith("<pasted_content")) s = s.replace(/^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/, "$2");
+  s = s.trim();
+  // ("y": tried at the start and nowhere else.)
+  return s.replace(/^\[Herdr time: [^\]]*\]\s*/y, "");
+}
 // What a message from the owner's side is: their words, a schedule firing, an answer on an
 // item, a worker reporting, another bot writing.
 // `raw`: the message as it was sent, without the time it was stamped with.
 function fromOwner(id, sent, at) {
-  const raw = String(sent ?? "").replace(/^\s*<hc[^>]*>([\s\S]*)<\/hc>\s*$/, "$1")
-    .replace(/^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/, "$2").trim()
-    .replace(/^\[Herdr time: [^\]]*\]\s*/, "");
+  const raw = unwrapped(sent);
   const item = readOwner(id, raw, at);
   return item && { ...item, raw };
 }
 function readOwner(id, raw, at) {
   let text = raw;
   // What rode along (store.js `addRider`) is not the message; its marks become a caption.
-  const rode = CONTEXT.exec(text);
+  const rode = text.startsWith("<herdr_context>") ? CONTEXT.exec(text) : null;
   const marks = rode ? [...rode[1].matchAll(/^\[Herdr mark: ([^\]]*)\]$/gm)].map((m) => m[1]) : [];
   if (rode) text = text.slice(rode[0].length).trim();
   if (!text || text.startsWith("<")) return null; // tool results, command output
-  const items = text.match(/^\[Herdr items: (\w+) ([\d,]+)(?: to ([\w ]+))?\]\s*([\s\S]*)$/);
+  const herdr = text.startsWith("[Herdr "), said = (pattern) => (herdr ? text.match(pattern) : null);
+  const items = said(/^\[Herdr items: (\w+) ([\d,]+)(?: to ([\w ]+))?\]\s*([\s\S]*)$/y);
   if (items) return { id, kind: "owner-items", verb: items[1], ns: items[2].split(",").map(Number), to: items[3] ?? "", at };
-  const result = text.match(/^\[Herdr result: ([^\]]*)\]\s*([\s\S]*)$/);
+  const result = said(/^\[Herdr result: ([^\]]*)\]\s*([\s\S]*)$/y);
   if (result) return { id, kind: "sched", text: result[1], body: result[2], result: true, at };
   if (text.startsWith("[Herdr group ")) return { id, kind: "note", text: "Asked in a group", at, ask: /(?:^|\n)Original human instruction \(room message [\w-]+, ask ([\w-]+)\):/.exec(text)?.[1] }; // `ask`: which of the group's askings
   if (text.startsWith("[Herdr limit]")) return { id, kind: "note", text: CONTINUED, at };
   if (text.startsWith("[Herdr handed over]")) return { id, kind: "note", text: `Handed over: ${clip(text.replace(/^\[Herdr handed over\]\s*/, "").split("\n")[0], 80)}`, at };
-  const sched = text.match(/^\[Herdr schedule: ([^\]]*)\]\s*([\s\S]*)$/);
-  const answer = text.match(/^\[Herdr item #(\d+) (answered|comment)\]\s*([\s\S]*)$/);
-  const mail = text.match(/^\[Herdr from ([^\]·]*?)(?: · (\w+))?\]\s*([\s\S]*)$/);
-  const worker = text.match(/^\[Herdr worker #(\d+) (\w+)\]\s*([\s\S]*)$/);
+  const sched = said(/^\[Herdr schedule: ([^\]]*)\]\s*([\s\S]*)$/y);
+  const answer = said(/^\[Herdr item #(\d+) (answered|comment)\]\s*([\s\S]*)$/y);
+  const mail = said(/^\[Herdr from ([^\]·]*?)(?: · (\w+))?\]\s*([\s\S]*)$/y);
+  const worker = said(/^\[Herdr worker #(\d+) (\w+)\]\s*([\s\S]*)$/y);
   if (sched) return { id, kind: "sched", text: sched[1], body: sched[2], at };
   if (answer) return { id, kind: "user", text: answer[3].split("\n\n")[0], tag: `#${answer[1]}`, at }; // the owner's words, without what Herdr adds for the bot
   if (worker) return { id, kind: "worker", n: Number(worker[1]), type: worker[2], text: worker[3], at };
@@ -956,6 +967,7 @@ function itemVerb(name, input) {
  */
 export function limitOf(text) {
   const t = String(text ?? "").trim();
+  if (t.length > 2000) return null; // the line is Claude Code's own, and short
   const old = /^Claude AI usage limit reached\|(\d{9,11})\s*$/.exec(t);
   if (old) return { reset: Number(old[1]) * 1000, window: "" };
   const hit = /^You(?:'|’)ve hit your ((?:[\w-]+ )*)limit\b/.exec(t);

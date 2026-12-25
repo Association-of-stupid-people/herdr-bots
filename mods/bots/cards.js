@@ -17,7 +17,7 @@
 
 import { exec } from "./win.js";
 import { quiet } from "./bot.js";
-import { CONTEXT, STRIP } from "./store.js";
+import { CONTEXT, STRIP, unwrapped } from "./store.js";
 
 export const LIMITS = { label: 140, input: 4000, output: 4000, thinking: 4000, plan: 8000, text: 16000, diffLines: 400, diffLine: 500, files: 20, cards: 3000, full: 1000000 };
 
@@ -230,7 +230,7 @@ export class Deck {
     if (m.interrupted) card.status = "stopped";
     if (card.kind === "command") {
       if (typeof m.stdout === "string") text = plain([m.stdout, m.stderr].filter(Boolean).join("\n")) || text;
-      const exit = /^(?:Error: )?Exit code (\d+)/.exec(textOf(content));
+      const exit = /^(?:Error: )?Exit code (\d+)/y.exec(textOf(content));
       card.exit = exit ? Number(exit[1]) : null;
       if (m.timedOutAfterMs) card.timedOut = m.timedOutAfterMs;
       if (m.backgroundTaskId) { card.background = true; card.taskId = String(m.backgroundTaskId); if (card.status === "done") card.status = "running"; }
@@ -279,14 +279,14 @@ const questionsOf = (input) => (Array.isArray(input?.questions) ? input.question
 }));
 
 const tag = (text, name) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1]?.trim() ?? "";
-const notification = (text) => (/^<task-notification>/.test(text)
+const notification = (text) => (text.startsWith("<task-notification>")
   ? { callId: tag(text, "tool-use-id"), taskId: tag(text, "task-id"), status: tag(text, "status"), summary: tag(text, "summary") } : null);
 
 // A message as said: without the wrapper it was carried in, the time, and what rode along.
-const spoken = (sent) => String(sent ?? "")
-  .replace(/^\s*<hc[^>]*>([\s\S]*)<\/hc>\s*$/, "$1")
-  .replace(/^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/, "$2").trim()
-  .replace(/^\[Herdr time: [^\]]*\]\s*/, "").replace(CONTEXT, "").trim();
+const spoken = (sent) => {
+  const s = unwrapped(sent);
+  return (s.startsWith("<herdr_context>") ? s.replace(CONTEXT, "") : s).trim();
+};
 const asSaid = (text, more = {}) => (text.startsWith("[Herdr ") ? { ...more, raw: true } : more);
 
 /** One line of Claude Code's session file, read into a deck. */
@@ -326,7 +326,7 @@ export function claudeLine(d, deck) {
     const text = typeof m.content === "string" ? m.content : textOf(content.filter((c) => c?.type === "text"));
     const news = notification(text);
     if (news) deck.finished(news, at);
-    else if (/^\[Request interrupted/.test(text)) { deck.endTurn(); deck.note(d.uuid, "user", at, { text, stop: true }); }
+    else if (text.startsWith("[Request interrupted")) { deck.endTurn(); deck.note(d.uuid, "user", at, { text, stop: true }); }
     else {
       const words = spoken(text); // (a wrapped message starts with "<" until it is unwrapped)
       if (words && !words.startsWith("<") && !twice(d.uuid, d.source_uuid, d.delivery_id)) { deck.endTurn(); deck.user(d.uuid, words, at, asSaid(words)); }

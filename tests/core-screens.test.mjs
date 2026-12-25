@@ -357,13 +357,13 @@ test("rename, fork from a message, export and a delete that can be undone", asyn
   assert.deepEqual(c.made("export"), [], "asked first");
   c.press("chat-export-go");
   await settle(c.cx);
-  assert.deepEqual(c.made("export")[0].slice(1), ["c0", { commands: false }]);
+  assert.deepEqual(c.made("export")[0].slice(1, 3), ["c0", { commands: false }]);
   assert.match(said(c.draw()), /Saved Scout - a\.md\. Read it before you share it\./);
   c.press("chat-export-c0");
   c.press("chat-export-commands");
   c.press("chat-export-go");
   await settle(c.cx);
-  assert.deepEqual(c.made("export")[1].slice(1), ["c0", { commands: true }]);
+  assert.deepEqual(c.made("export")[1].slice(1, 3), ["c0", { commands: true }]);
   c.press("chat-export-c0");
   esc(c.draw(), "chats-view", "bots-chats::escape", c.cx);
   assert.equal(byId(c.draw(), "chat-export-go"), undefined);
@@ -784,4 +784,21 @@ test("the automations list is as high as its rows; the editor keeps the window's
   a.data.autos = list;
   a.press(`auto-row-${list[0].file}`);
   assert.deepEqual(range(a.draw(), "auto"), [cap, cap]);
+});
+
+test("an export Herdr cuts off is said to have stopped, and a slow one that goes on is left to it", async (t) => {
+  const c = chats(3);
+  let pause = null;
+  c.on.export = async (_chat, _cx, _opts, beat) => { pause = beat; await new Promise(() => {}); };
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  c.press("chat-more-c0"); c.press("chat-export-c0"); c.press("chat-export-go");
+  await idle();
+  const after = async (ms) => { t.mock.timers.tick(ms); c.cx.tick(2000); await idle(); return said(c.draw()); };
+  assert.doesNotMatch(await after(600000), /stopped/, "the folder is still being chosen");
+  await pause(); // each stretch of it gives a sign
+  for (let i = 0; i < 4; i++) { assert.doesNotMatch(await after(8000), /stopped/); await pause(); }
+  await pause(70000); // a program it waits for may take its own time
+  assert.doesNotMatch(await after(60000), /stopped/);
+  assert.match(await after(20000), /The export stopped before it was done: no file was saved\./);
+  assert.equal(c.state.busy, "", "and can be asked for again");
 });
