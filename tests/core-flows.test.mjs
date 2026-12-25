@@ -23,6 +23,8 @@ const live = (b, more = {}) => ({ address: "t1", state: "live", status: "working
 
 test("a worker takes a Windows path, %USERPROFILE% and $HOME", async () => {
   const [S, b] = await bots("scout");
+  await put(join(state(b), "rights.json"), { agent: "claude", permission: "full" }); // any folder may be named
+  b.permission = "full";
   const W = await mod("bots/work.js");
   const file = join(b.home, "workers", "1.json");
   // Windows: slashes either way, and a home like C:\Users\RUNNER~1 is text, not a pattern.
@@ -49,6 +51,7 @@ test("a message isn't dropped silently when no terminal appears", async () => {
   const [S, b] = await bots("scout");
   // A made-up agent, named by a full path so nothing has to be on PATH; hc is faked, so nothing runs.
   S.registerAgents([{ key: "nobody", installed: true, run: [join(fake.bin, "nobody")] }]);
+  await put(join(state(b), "rights.json"), { agent: "nobody", permission: "edits" });
   b.agent = "nobody";
   await assert.rejects(S.send(b, "hi"), /not sent/);
 });
@@ -58,6 +61,7 @@ test("a worker's follow-up that couldn't be sent stays", async () => {
   const W = await mod("bots/work.js");
   const file = join(b.home, "workers", "1.json");
   await put(file, { n: 1, status: "asked", session: "s", folder: fake.home, message: "yes" });
+  await put(join(state(b), "workers.json"), { 1: { folder: fake.home, project: fake.home, own: true, session: "s" } });
   fake.terminals = [{ ...live(b, { worker: "1" }), status: "idle" }];
   fake.commands.hc = () => ({ code: 1, stdout: "", stderr: "daemon gone" });
   await W.tickWorkers(b, []);
@@ -184,6 +188,8 @@ const gaveUp = () => ({ code: 124, stdout: "", stderr: "" });
 
 test("a worktree add that was given up on is not run again, and each step renews the mark", async () => {
   const [, b] = await bots("scout");
+  await put(join(state(b), "rights.json"), { agent: "claude", permission: "full" });
+  b.permission = "full";
   const W = await mod("bots/work.js");
   const file = join(b.home, "workers", "1.json"), adds = [];
   await put(file, { n: 1, project: fake.home, spec: "x", status: "requested" });
@@ -214,6 +220,7 @@ test("a send that was given up on is not sent again", async () => {
   fake.commands.hc = (args) => (args[0] === "send" ? (sends++, gaveUp()) : hcOk());
   const file = join(b.home, "workers", "1.json");
   await put(file, { n: 1, status: "asked", session: "s", folder: fake.home, message: "yes" });
+  await put(join(state(b), "workers.json"), { 1: { folder: fake.home, project: fake.home, own: true, session: "s" } });
   fake.terminals = [{ ...live(b, { worker: "1" }), status: "idle" }];
   await W.tickWorkers(b, []);
   assert.equal((await json(file)).message, null);

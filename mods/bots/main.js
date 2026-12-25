@@ -27,7 +27,7 @@ import { sawNow } from "./context.js";
 import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton, copyWorked, setupProblems, LEAD, EARLIER, FOOT_SHORT } from "./ui.js";
 import * as Env from "./env.js";
 import { trustFor } from "./trust.js";
-import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog } from "./nav.js";
+import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, reviewDialog, handDialog, importDialog, harnessDialog } from "./nav.js";
 import { renderSidebar, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
 import * as G from "./groups.js";
 import { poll, partial } from "./stream.js";
@@ -1318,7 +1318,7 @@ export default class Bots extends View {
         if (c === "newchatyes" && target) this.freshChat(target, cx);
         if (c === "deleteyes" && target) this.remove(target, cx);
         if (c === "stalecancel" && target) this.cancelStale(target, cx);
-        if (c === "switchyes" && target && this.switchTo) { this.configure(target, { agent: this.switchTo }, cx); this.switchTo = null; }
+        if (c === "switchyes" && target && this.switchTo) { this.configure(target, { agent: this.switchTo, model: this.switchModel ?? "" }, cx); this.switchTo = null; }
         if (["newchatyes", "deleteyes", "stalecancel", "switchyes"].includes(c)) this.confirmFor = null;
         // What a menu on items chose, for the items it was opened on.
         const mb = this.bots.find((x) => x.slug === this.menuItems?.slug);
@@ -2481,11 +2481,25 @@ export default class Bots extends View {
     if (verb === "closed") this.closedMenu(b, Number(arg) || 0);
     else if (verb === "reopen") this.act(cx, async () => { await S.reopenChat(b, arg); openPanel({ slug: b.slug, chat: arg }, b.name); });
   }
+  // The harness and model dialog; what it was answered with is taken here.
+  pickHarness(b, cx) {
+    this.shutModels?.();
+    const id = `a${Date.now()}`;
+    this.asked = { id, then: ({ agent, model }, cx) => {
+      const now = this.bots.find((x) => x.slug === b.slug);
+      if (!now) return;
+      delete this.models[agent]; // the dialog looked again: so does the chip
+      if (agent !== S.agentOf(now)) this.switchAgent(now, agent, cx, model);
+      else if (model !== (now.model ?? "")) this.configure(now, { model }, cx);
+    } };
+    harnessDialog({ id, slug: b.slug });
+    cx?.notify?.();
+  }
   // Another agent starts new conversations, so the owner is asked first.
-  switchAgent(b, key, cx) {
+  switchAgent(b, key, cx, model = "") {
     if (key === S.agentOf(b)) return;
-    this.switchTo = key;
-    this.confirm(b, `Switch ${b.name} to ${S.agentName(key)}?`, "Kept: its soul, memory, items, automations and tools. Not kept: the current conversations, which stay with the agent that had them.", "switchyes");
+    this.switchTo = key; this.switchModel = model;
+    this.confirm(b, `Switch ${b.name} to ${S.agentName(key)}?`, `${S.agentName(S.agentOf(b))} keeps the conversations so far. Soul, memory, items, automations and tools carry over.`, "switchyes");
   }
   addAutomation(b, cx) {
     this.narrowPanel = false; this.selectChat(S.HOME, cx);

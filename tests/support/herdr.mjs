@@ -140,11 +140,22 @@ const start = (command, args, options) => (process.platform === "win32"
   ? spawn(command, args.map(rustQuoted), { ...options, windowsVerbatimArguments: true, argv0: `"${command}"` })
   : spawn(command, args, options));
 
+// probe.js starts a program through a wrapper: a fake program still answers for itself.
+function wrapped(command_, args) {
+  const script = args[args.indexOf("-File") + 1];
+  if (command_ === "powershell.exe" && /ps-probe\.ps1$/.test(script ?? "")) return args.slice(args.indexOf("-File") + 3);
+  if (command_ === "sh" && args[1]?.startsWith("# herdr-probe")) return args.slice(4);
+  return null;
+}
+const handlerOf = (command_) => fake.commands[command_] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
+
 export function exec(command_, args = [], options = {}) {
   count("exec");
   fake.log.exec.push({ command: command_, args, options });
   return tracked(async () => {
-    const handler = fake.commands[command_] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
+    const [program, ...rest] = wrapped(command_, args) ?? [];
+    if (program && handlerOf(program)) return handlerOf(program)(rest, options);
+    const handler = handlerOf(command_);
     if (handler) return handler(args, options);
     return new Promise((resolve, reject) => {
       const env = programEnv();

@@ -1,6 +1,6 @@
 // Getting to a bot, a group and the mod's dialogs, from any of its views.
 
-import { layout, panes, spaces, run, shared, setShared, openOverlay } from "herdr";
+import { layout, panes, spaces, run, shared, setShared, openOverlay, settings } from "herdr";
 import { find } from "./ui.js";
 
 // A layout with a "bot-view" block (in the stack "work-stack") shows the bot over the
@@ -39,6 +39,9 @@ export function openPanel(pick, name) {
 export const openRoom = (id, name) => openPanel({ room: id }, name);
 
 export const newBotDialog = (template, offer) => openOverlay({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", width: 520 });
+// No taller than the window, or its title and close button are cut off (150 % on a small screen).
+const fits = (most) => { try { return Math.min(most, Math.floor(window.viewport_size().height / (settings().zoom || 1)) - 24); } catch { return most; } };
+export const harnessDialog = (props) => openOverlay({ mod: "bots", props: { role: "harness", ...props }, kind: "dialog", width: 520, height: fits(560) });
 export const templatesDialog = () => openOverlay({ mod: "bots", props: { role: "templates" }, kind: "dialog", width: 920, height: 620 });
 /**
  * A popup menu at the pointer: items = [[label, command, danger?, hint?]]. A null command draws the

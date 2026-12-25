@@ -17,7 +17,8 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile, terminals } from "herdr";
-import { put, send, start, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, limitOf, isoNow, HOME } from "./store.js";
+import { put, send, start, stateDir, readJsonDir, claim, recover, update, resolve, claudeFlags, claudeTranscript, statusAt, driverOf, brief, sessionFile, addRider, limitOf, isoNow, rightsLabel, HOME } from "./store.js";
+import { checkFolder } from "./rights.js";
 import { uuid, identity, quiet } from "./bot.js";
 import { parse, latestDue } from "./cron.js";
 import { mail } from "./mail.js";
@@ -98,10 +99,11 @@ export async function runAutomation(b, a) {
   const id = uuid().slice(0, 8), session = uuid();
   try {
     await need("claude");
+    await checkFolder(b, "claude");
     await brief(b);
     await exec("mkdir", ["-p", stateDir(b)]);
     await update(runsPath(b), (list) => [...list, { id, name: a.name, session, at: Date.now(), react: a.react }]);
-    await start([`bot=${b.slug}`, `run=${id}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name), "--session-id", session,
+    await start([`bot=${b.slug}`, `run=${id}`, rightsLabel(b)], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name), "--session-id", session,
       "--", `[Herdr time: ${isoNow().replace("T", " ").slice(0, 16)}]\n${ownRun(a)}`]);
   } catch (e) {
     if (e?.unsure) { // it may be running: it stays on the list, with longer to show up

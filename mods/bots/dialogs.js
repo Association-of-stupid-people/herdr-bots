@@ -17,8 +17,10 @@ import { CLEAR, MASCOTS, TILES, QUICK, ic, picture, button, iconButton, small, p
 import { openPanel, openRoom, newBotDialog, templatesDialog } from "./nav.js";
 import { faces } from "./side.js";
 import { picker } from "./pictures.js";
+import * as H from "./harness.js";
+import { initPicker, look, pickerFrame, modelsIn } from "./harnessview.js";
 
-export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp"];
+export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "harness"];
 const close = () => closeOverlay(props()?.overlay);
 /** Hands a dialog's answer back to the copy that asked (main.js `ask`). */
 const answer = (value) => { setShared("bots.answer", { id: props()?.id, value, n: Date.now() }); close(); };
@@ -56,6 +58,7 @@ export function initDialog(v, cx) {
   v.arrived = checking();
   if (!checking()) cx.timer.after(20, (cx) => { v.arrived = true; cx.notify(); });
   if (role === "new") initNew(v, cx);
+  else if (role === "harness") initHarness(v, cx);
   else if (role === "templates") {
     v.list = []; v.category = "all"; v.at = null;
     v.search = InputState.new({ placeholder: "Search templates", value: "" });
@@ -134,8 +137,30 @@ export function initDialog(v, cx) {
 }
 
 export function renderDialog(v, t) {
-  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport }[v.role](v, t);
+  const drawn = { new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport, harness: renderHarness }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
+}
+
+// ---- Harness and model ----
+
+/** A bot's harness and model, picked from its settings or its composer; the panel takes the answer. */
+function initHarness(v, cx) {
+  v.picks = null; // the bot it is for
+  const slug = props()?.slug; // read now: after a wait the props may be another copy's
+  initPicker(v, cx);
+  if (checking()) return;
+  cx.spawn(async (cx) => {
+    try { v.picks = (await S.listBots()).find((b) => b.slug === slug) ?? null; } catch {}
+    cx.notify();
+  });
+}
+function renderHarness(v, t) {
+  const b = v.picks;
+  return pickerFrame(v, t, {
+    agent: b ? S.agentOf(b) : null, model: b?.model ?? "",
+    detail: b ? `Another harness starts new conversations: those so far stay with ${S.agentName(S.agentOf(b))}. Soul, memory, items and automations carry over.` : null,
+    onPick: (pick) => answer(pick), onClose: close,
+  });
 }
 
 // ---- New bot ----
@@ -143,7 +168,7 @@ export function renderDialog(v, t) {
 function initNew(v, cx) {
   const p = props() ?? {};
   v.agents = ["claude"]; v.busy = false; v.template = null; v.offer = p.offer ?? null; v.models = {}; v.picking = false; v.pic = {};
-  v.form = { agent: "claude", model: "", effort: "", permission: "edits", mascot: MASCOTS[Math.floor(Math.random() * MASCOTS.length)], color: TILES[0][1], outfit: "", image: null };
+  v.form = { agent: "claude", model: "", effort: "", permission: "", mascot: MASCOTS[Math.floor(Math.random() * MASCOTS.length)], color: TILES[0][1], outfit: "", image: null };
   v.skillsOff = new Set();
   v.fName = InputState.new({ placeholder: "Name", value: v.offer?.name ?? "" });
   v.fName.on("change", (_e, cx) => cx.notify());
@@ -153,6 +178,8 @@ function initNew(v, cx) {
   v.fAbout.on("change", (_e, cx) => cx.notify());
   v.pic.hex = InputState.new({ placeholder: "#rrggbb", value: "" });
   v.pic.hex.on("change", (_e, cx) => cx.notify());
+  v.harnessPage = false;
+  initPicker(v, cx, { look: false });
   if (checking()) return;
   v.fName.focus();
   // The picture is drawn once it has loaded: look again shortly after opening.
@@ -188,9 +215,10 @@ function create(v, cx) {
   cx.spawn(async (cx) => {
     try {
       const f = v.form, tp = v.template, all = tp ? await v.templates() : null;
-      const slug = await createBot({ name: v.fName.value(), about: v.fAbout.value(), agent: f.agent, model: f.model, effort: f.effort, permission: f.permission === "edits" ? "" : f.permission,
+      const slug = await createBot({ name: v.fName.value(), about: v.fAbout.value(), agent: f.agent, model: f.model, effort: f.effort, permission: savedMode(f),
         mascot: f.mascot, color: f.color, outfit: f.outfit, picture: f.image, template: tp, templates: all, skills: tp ? (tp.skills ?? []).filter((s) => !v.skillsOff.has(s)) : [] }, v.bots);
       if (v.offer) { const by = v.bots.find((b) => b.slug === v.offer.by); if (by) { try { await W.dropOffer(by, v.offer.id); } catch {} } }
+      await H.remember(f.agent, f.model, S.put).catch(() => {});
       openPanel({ slug }, v.fName.value().trim()); // its view starts it: a bot marked `first` greets when first shown
       close();
       return;
@@ -200,16 +228,27 @@ function create(v, cx) {
   });
 }
 
+// Claude's own default is left unsaid, as before. Elsewhere what the form showed is written down.
+const savedMode = (f) => (f.agent === "claude" ? (f.permission === "edits" ? "" : f.permission) : H.modeOf(f, f.agent) ?? "");
+
 function renderNew(v, t) {
+  if (v.harnessPage) return pickerFrame(v, t, {
+    agent: v.form.agent, model: v.form.model, fit: 440,
+    onClose: (cx) => { v.harnessPage = false; cx.notify(); },
+    onPick: ({ agent, model }, cx) => {
+      if (agent !== v.form.agent) Object.assign(v.form, { effort: "", permission: "" });
+      Object.assign(v.form, { agent, model });
+      v.harnessPage = false;
+      cx.notify();
+    },
+  });
   const f = v.form, name = v.fName.value().trim(), tp = v.template;
-  const models = v.models[f.agent] ?? S.AGENTS[f.agent]?.models ?? [["", "Default"]], efforts = S.AGENTS[f.agent]?.efforts ?? null;
+  const efforts = S.AGENTS[f.agent]?.efforts ?? null;
+  const row = v.hrows.find((r) => r.key === f.agent);
+  const picked = [S.agentName(f.agent), (row ? modelsIn(row) : S.AGENTS[f.agent]?.models ?? [["", "Default"]]).find(([id]) => id === f.model)?.[1] ?? (f.model || "Default")].join(" · ");
+  const mode = H.modeOf(f, f.agent), words = H.modeWords(f.agent, mode, S.agentName(f.agent));
   const skills = tp?.skills ?? [], on = skills.filter((s) => !v.skillsOff.has(s)).length;
   const chip = (text) => h_flex().h(20).px(7).flex_none().items_center().rounded(20).bg(t.background).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(text);
-  const pickAgent = (key, cx) => {
-    f.agent = key; f.model = ""; f.effort = "";
-    if (!v.models[key]) cx.spawn(async (cx) => { try { v.models[key] = await S.modelsOf(key); } catch {} cx.notify(); });
-    cx.notify();
-  };
   return v_flex().id("new-bot").w_full().bg(t.surface).text_color(t.foreground).text_size(13)
     .child(h_flex().h(84).px(20).items_center().bg(f.color)
       .child(div().text_size(15).font_semibold().text_color(isDark(f.color) ? "#fafafa" : "#18181b").child(tp ? `New bot · ${tp.name}` : v.offer ? `New bot · Proposed by ${v.offer.byName}` : "New bot")))
@@ -233,13 +272,13 @@ function renderNew(v, t) {
         .on_click((_e, cx) => { if (v.skillsOff.has(s)) v.skillsOff.delete(s); else v.skillsOff.add(s); cx.notify(); })
         .child(ic(v.skillsOff.has(s) ? "circle" : "check", 11, v.skillsOff.has(s) ? t.dim : t.accent)).child(s)))))
       .child(label("RUNS ON THIS COMPUTER WITH", t))
-      .child(pills("new-agent", v.agents.map((key) => [key, S.agentName(key)]), f.agent, t, pickAgent))
-      .when(S.AGENTS[f.agent] != null, (el) => el.child(div().pt(6).child(pills("new-model", models, f.model, t, (key, cx) => { f.model = key; cx.notify(); }))))
+      .child(h_flex().child(button("new-harness", `${picked}  ›`, t, (cx) => { v.harnessPage = true; look(v, cx); cx.notify(); })))
       .when(Boolean(efforts), (el) => el.child(div().pt(6).child(pills("new-effort", efforts, f.effort, t, (key, cx) => { f.effort = key; cx.notify(); }))))
-      .child(div().pt(6).child(pills("new-perm", S.PERMISSIONS.map(([key, text]) => [key, text]), f.permission, t, (key, cx) => { f.permission = key; cx.notify(); })))
+      .when(mode != null, (el) => el.child(div().pt(6).child(pills("new-perm", S.PERMISSIONS.filter(([key]) => H.modesOf(f.agent).includes(key)).map(([key, text]) => [key, text]), mode, t, (key, cx) => { f.permission = key; cx.notify(); }))))
+      .when(f.agent !== "claude", (el) => el.child(div().pt(5).text_size(11.5).text_color(t.dim).child(words)))
       .child(div().pt(12).text_size(11.5).text_color(t.dim).child(`Folder: ~/.herdr/bots/${name ? slugify(name) : "{name}"}`))
       .when(Boolean(v.note), (el) => el.child(div().pt(10).text_size(12).text_color(t.ansi1).child(v.note)))
-      .children(setupCard(v, t, "new").map((card) => div().pt(10).child(card)))
+      .children(setupCard(v, t, "new", f.agent).map((card) => div().pt(10).child(card)))
       .child(h_flex().pt(16).gap(8).items_center()
         .child(h_flex().id("to-templates").h(26).px(6).items_center().rounded(6).cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover))
           .on_click(() => { close(); templatesDialog(); }).child("Template"))

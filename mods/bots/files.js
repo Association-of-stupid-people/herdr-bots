@@ -5,6 +5,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, Textarea, TextView } from "gpui-base";
 import { home, shared, setShared } from "herdr";
 import * as S from "./store.js";
+import * as H from "./harness.js";
 import * as W from "./work.js";
 import * as M from "./memory.js";
 import { MEMORY_CAP } from "./bot.js";
@@ -140,6 +141,7 @@ export function settingsTab(v, b, t) {
   const agent = S.agentOf(b);
   const models = v.models[agent] ?? S.AGENTS[agent]?.models ?? [["", "Default"]];
   const efforts = S.AGENTS[agent]?.efforts ?? null;
+  const mode = H.modeOf(b, agent), picked = [S.agentName(agent), models.find(([id]) => id === (b.model ?? ""))?.[1] ?? (b.model || "Default")].join(" · ");
   const meta = (patch) => (cx) => v.act(cx, () => S.saveMeta(b, patch));
   const perm = S.permissionOf(b), look = W.lookOf(b), tidy = b.tidy ?? "off";
   const running = v.running?.[b.slug];
@@ -171,14 +173,13 @@ export function settingsTab(v, b, t) {
       if (patch.color) await S.saveMeta(b, { color: patch.color });
       if ("outfit" in patch) await S.saveMeta(b, { outfit: patch.outfit || null });
     }), v.pic, b.slug))))
-    .child(label("AGENT", t))
-    .child(pills("set-agent", v.agents.map((key) => [key, S.agentName(key)]), agent, t, (key, cx) => v.switchAgent(b, key, cx)))
-    .when(S.driverOf(b) !== "screen", (el) => el.child(div().pt(6).child(pills("set-model", models, b.model ?? "", t, (key, cx) => v.configure(b, { model: key }, cx)))))
+    .child(label("HARNESS AND MODEL", t))
+    .child(h_flex().child(button("set-harness", `${picked}  ›`, t, (cx) => v.pickHarness(b, cx))))
     .when(Boolean(efforts), (el) => el.child(div().pt(6).child(pills("set-effort", efforts, b.effort ?? "", t, (key, cx) => v.configure(b, { effort: key }, cx)))))
-    .child(hint("A new model or effort applies from the bot's next message; its conversations carry on."))
+    .child(hint(S.driverOf(b) === "screen" ? "A new model is used the next time it opens a terminal; one that is running keeps its model. A new harness or permission ends it, and the next message starts a new conversation." : "A new model or effort applies from the bot's next message; its conversations carry on."))
     .child(label("PERMISSIONS", t))
-    .child(pills("set-perm", S.PERMISSIONS.map(([key, text]) => [key, text]), perm[0], t, (key, cx) => v.configure(b, { permission: key }, cx)))
-    .child(hint(`${perm[2]} The starting permission for its conversations and workers; anything beyond it asks in the chat.`, perm[0] === "full" ? ORANGE : t.dim))
+    .when(mode != null, (el) => el.child(pills("set-perm", S.PERMISSIONS.filter(([key]) => H.modesOf(agent).includes(key)).map(([key, text]) => [key, text]), mode, t, (key, cx) => v.configure(b, { permission: key }, cx))))
+    .child(hint(agent === "claude" ? `${perm[2]} The starting permission for its conversations and workers; anything beyond it asks in the chat.` : H.modeWords(agent, mode, S.agentName(agent)), mode === "full" ? ORANGE : t.dim))
     .child(label("ACTIVE", t))
     .child(row(b.paused ? "Paused" : "On", onOff("set-active", !b.paused, (on) => meta({ paused: !on })),
       b.paused ? "Nothing runs for you until you turn it back on: no schedules or memory upkeep, and its mail waits." : "Its schedules and memory upkeep run. Turn it off to pause all of that; you can still chat with it."))
@@ -209,7 +210,7 @@ export function settingsTab(v, b, t) {
     .child(div().text_size(11.5).text_color(t.dim).child("Stale after"))
     .child(div().pt(3).child(pills("set-stale", S.STALE_CHOICES.map((d) => [String(d), d ? `${d} days` : "Never"]), String(S.staleDays(b)), t, (key, cx) => meta({ stale: Number(key) })(cx))))
     .child(label("TOOLS", t))
-    .child(hint("MCP servers only this bot has, on top of your own. Their settings are kept in tools.json in its folder: put no password or key there."))
+    .child(hint("MCP servers only this bot has, on top of your own. Herdr keeps them outside its folder, so only you change them: put no password or key there."))
     .children((v.tools ?? []).map((x) => h_flex().id(`tool-${x.name}`).pt(4).gap(8).items_center()
       .child(ic("plug", 13, t.muted)).child(div().flex_none().text_size(12.5).child(x.name)).child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(x.what))
       .child(iconButton(`tool-del-${x.name}`, "trash", t, (cx) => v.act(cx, () => S.setTool(b, x.name, null))))))
