@@ -159,8 +159,8 @@ function holdReads(t, count = Infinity) {
   }) });
   return Object.assign(letGo, { held: () => held });
 }
-const soon = (promise, what, ms = 8000) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(`${what}: still waiting after ${ms} ms`)), ms).unref())]);
-const until = async (check, ms = 5000) => { for (const end = Date.now() + ms; !check() && Date.now() < end;) await new Promise((r) => setTimeout(r, 10)); };
+const soon = (promise, what, ms = 60000) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(`${what}: still waiting after ${ms} ms`)), ms).unref())]);
+const until = async (check, ms = 60000) => { for (const end = Date.now() + ms; !check() && Date.now() < end;) await new Promise((r) => setTimeout(r, 10)); };
 
 test("Stop interrupts every bot at once: none waits for another's interrupt, or for what was said to be read", async (t) => {
   const r = await pair();

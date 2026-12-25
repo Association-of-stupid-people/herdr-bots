@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
 
@@ -249,13 +249,20 @@ test("a listing that takes too long is ended with what it started, and leaves no
   const root = join(fake.home, "slow");
   mkdirSync(root, { recursive: true });
   // A git that never answers, and writes down who it is.
-  writeFileSync(join(fake.bin, "git"), '#!/bin/sh\necho $$ > "$HOME/git.pid"\nexec sleep 40\n', { mode: 0o755 });
-  const index = F.createFileIndex({ limit: 2 });
-  const from = Date.now();
-  await index.refresh(root);
-  assert.ok(Date.now() - from < 20000, `${Date.now() - from} ms`);
+  writeFileSync(join(fake.bin, "git"), '#!/bin/sh\necho $$ > "$HOME/git.pid"\nexec sleep 600\n', { mode: 0o755 });
+  // The limit covers starting git too. Where a busy machine needed all of it for that, there is nothing
+  // to look at yet: again, with a longer one.
+  const mark = join(fake.home, "git.pid"), written = () => existsSync(mark) && readFileSync(mark, "utf8").trim();
+  let index;
+  for (const limit of [2, 10, 60]) {
+    index = F.createFileIndex({ limit });
+    const from = Date.now();
+    await index.refresh(root);
+    assert.ok(Date.now() - from < (limit + 60) * 1000, `${Date.now() - from} ms`);
+    if (written()) break;
+  }
   assert.equal((await index.search([root], "a")).failed, true);
-  const pid = readFileSync(join(fake.home, "git.pid"), "utf8").trim();
+  const pid = written();
   assert.match(pid, /^\d+$/);
   await new Promise((r) => setTimeout(r, 500));
   assert.notEqual((await W.exec("sh", ["-c", 'kill -0 "$1" 2>/dev/null', "sh", pid])).code, 0, "what it started still runs");

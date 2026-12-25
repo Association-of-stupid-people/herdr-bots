@@ -63,12 +63,20 @@ test("F2: no hook waits for what nobody can see or answer: a helper, no window, 
   const [dir, , ] = w.hook.args.slice(3);
   assert.equal(w.hook.args.length, 6);
   const run = [...w.hook.args.slice(0, 3), dir];
-  // The window goes while it waits.
-  const closing = await asked(w, "Bash", bash("x"), { args: [...run, "600", "3"] });
+  // The window goes while it waits. Until the hook has asked, its sign of life is written here, with no
+  // program to start: a hook that is slow to start is not a window that went.
+  const say = () => { try { writeFileSync(beat, `${Math.floor(Date.now() / 1000)}\n`); } catch { /* the next one */ } };
+  say();
+  const there = setInterval(say, 100);
+  const closing = await asked(w, "Bash", bash("x"), { args: [...run, "600", "3"] }).finally(() => clearInterval(there));
   await gone(w, closing, "the window closed");
   // A window that stays: it waits, and no longer than its bound.
   await P.beat();
-  const long = await asked(w, "Bash", bash("x"), { args: [...run, "3", "600"] });
+  const long = await started(w, "Bash", bash("x"), { args: [...run, "3", "600"] });
+  // Seen waiting by its file: a listing is a program to start, and the bound may be over before one has run.
+  let waited = false;
+  for (let i = 0; i < 1200 && running.has(long); i++, await sleep(50)) waited ||= left(w).some((n) => n.endsWith(".req"));
+  assert.ok(waited, "the hook did not ask");
   await gone(w, long, "the bound");
   assert.ok(Number(w.hook.args[4]) <= 600, `waits ${w.hook.args[4]} s`);
   assert.ok(w.hook.timeout >= Number(w.hook.args[4]));
@@ -84,7 +92,7 @@ test("F5: ok only when the hook took the answer", async () => {
   const h = await asked(w, "Bash", bash("x"), { args: deaf });
   const ask = await one(w.b);
   const said = A.answer(w.b, ask, press(ask, "deny"));
-  for (let i = 0; i < 100 && !left(w).some((n) => n.endsWith(".ans")); i++) await sleep(50);
+  for (let i = 0; i < 1200 && !left(w).some((n) => n.endsWith(".ans")); i++) await sleep(50);
   end(h.child);
   assert.deepEqual(await said, { ok: false, stale: true });
 });

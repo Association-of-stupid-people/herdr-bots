@@ -201,8 +201,14 @@ test("hooks run at once, as Claude Code runs them: no batch is lost or broken", 
 test("a Stop hook leaves the next turn, begun meanwhile, its batches", async () => {
   const b = await bot("fin"), { show, stop } = await started(b), at = session(["p-1", "a1"], ["p-2"]);
   run(show, shown(at, "p-1", "m1", 0, "The first answer.\n", true));
-  const ending = running(stop, stopped(at, "p-1"));
-  await sleep(500); // the next turn's first batch is a reply from the model away: Stop is under way by then
+  // The next turn's first batch is a reply from the model away, and Stop has looked at what is there by
+  // then: it says when it has (waiting a set time would count on how fast it starts).
+  const args = [...stop.args], up = join(T.filesOf(b, "home").dir, "..", "stop.up");
+  args[1] = args[1].replace('set -- "$d"/*\n', 'set -- "$d"/*\n: > "${d%/*}/stop.up"\n');
+  assert.notEqual(args[1], stop.args[1]);
+  const ending = running({ ...stop, args }, stopped(at, "p-1"));
+  for (let i = 0; i < 2400 && !existsSync(up); i++) await sleep(25);
+  assert.ok(existsSync(up), "Stop did not start");
   run(show, shown(at, "p-2", "m2", 0, "The queued one.\n"));
   run(show, shown(at, "p-2", "m2", 1, "It goes on.\n"));
   await ending;
