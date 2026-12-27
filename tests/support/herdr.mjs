@@ -222,16 +222,22 @@ export function readTextFile(path) {
     return text;
   });
 }
-// Throws when the file no longer holds `expected` (null: it should not exist yet).
+// Throws when the file no longer holds `expected` (null: it should not exist yet). Compared and written
+// in one step: one write at a time for a file.
+const writing = new Map(); // path -> the last write of it, done or not
 export function writeTextFile(path, text, expected) {
   count("writeTextFile");
-  return tracked(async () => {
-    let now = null;
-    try { now = await readFile(path, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
-    if (expected !== undefined && now !== expected) throw new Error(`${path} changed on disk`);
-    if (fake.makeParents) await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, text);
-    fake.afterWrite?.(path); // what another copy does between this write and what follows it
+  return tracked(() => {
+    const done = (writing.get(path) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      let now = null;
+      try { now = await readFile(path, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
+      if (expected !== undefined && now !== expected) throw new Error(`${path} changed on disk`);
+      if (fake.makeParents) await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, text);
+      fake.afterWrite?.(path); // what another copy does between this write and what follows it
+    });
+    writing.set(path, done);
+    return done;
   });
 }
 

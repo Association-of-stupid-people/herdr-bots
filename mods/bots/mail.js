@@ -14,7 +14,7 @@
 import { exec, IS_WINDOWS } from "./win.js";
 import { uuid } from "./bot.js";
 import { readTextFile, writeTextFile, shared, notify } from "herdr";
-import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, allChats, driverOf, listBots, locked, isDeleted, present, namedBot, HOME, setMailer } from "./store.js";
+import { send, update, stateDir, readJsonDir, claim, recover, statusOf, term, addChat, claudeTranscript, chatsOf, allChats, driverOf, listBots, locked, isDeleted, present, namedBot, HOME, setMailer, entries } from "./store.js";
 
 const queuePath = (b) => `${stateDir(b)}/mail-queue.jsonl`;
 /** The chat of this bot that stopped at a usage limit, if any: { chat, reset } (set by main.js when it sees one). */
@@ -78,7 +78,7 @@ export async function tidy(b, now = Date.now()) {
   const waiting = (await rowsOf(b)).map((r) => String(r.file ?? ""));
   const old = names.filter((f) => !waiting.some((path) => path.endsWith(`/${f}`)) && now - Number(f.split("-")[1]) >= READ_AFTER);
   if (!old.length || allChats(b).some((c) => ["working", "starting", "blocked"].includes(statusOf(b, c.id)))) return;
-  const sessions = [...allChats(b), ...(b.closed ?? [])].map((c) => c.session).filter((s) => /^[0-9A-Za-z_-]+$/.test(s ?? ""));
+  const sessions = [...allChats(b), ...entries(b.closed)].map((c) => c.session).filter((s) => /^[0-9A-Za-z_-]+$/.test(s ?? ""));
   if (!sessions.length) return;
   const gone = [];
   for (const f of old) if (await holds(sessions, dir, f)) gone.push(f);
@@ -298,7 +298,7 @@ export async function settleRequests(b, bots) {
     // Still waiting to be delivered (paused, a usage limit, not ready): it hasn't failed to start.
     if (queue.some((x) => x.chat === r.chat && x.text.includes(`[Herdr from ${r.fromName} · ${r.type}]`))) { still.push(r); continue; }
     // A deleted chat that can still be undone (trash.js) is not gone: its request waits.
-    if ((b.deleted ?? []).some((c) => c.id === r.chat)) { still.push(r); continue; }
+    if (entries(b.deleted).some((c) => c.id === r.chat)) { still.push(r); continue; }
     // A chat removed since: its mail went to the Home Chat.
     const chat = chatsOf(b).some((c) => c.id === r.chat) ? r.chat : HOME;
     const st = statusOf(b, chat);

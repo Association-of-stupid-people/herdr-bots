@@ -9,7 +9,7 @@ import { ok, no, programs } from "./support/programs.mjs";
 
 
 /**
- * OpenCode 2.0.16 as it behaves: a session has to exist before `run -s` takes it, `api` creates,
+ * OpenCode 2.0.16 as it behaves: a session has to exist before it takes a prompt, `api` creates,
  * reads and patches one, and the agent list is empty the first time it is asked.
  */
 function opencode({ sessions = new Map(), agent = [], version = "opencode v2.0.16" } = {}) {
@@ -22,9 +22,10 @@ function opencode({ sessions = new Map(), agent = [], version = "opencode v2.0.1
     const [, method, path] = args, data = args.includes("--data") ? JSON.parse(args[args.indexOf("--data") + 1]) : null;
     if (path === "/api/agent") return ok(JSON.stringify({ data: asked++ ? [{ id: "build", permissions: agent }] : [] }));
     if (path.startsWith("/api/location?")) { const directory = decodeURIComponent(path.split("=")[1]); return ok(JSON.stringify({ directory, project: { directory } })); }
-    if (method === "post") { sessions.set(data.id, data); return ok(JSON.stringify({ data })); }
-    const id = path.split("/").pop();
+    if (method === "post" && path === "/api/session") { sessions.set(data.id, data); return ok(JSON.stringify({ data })); }
+    const [, , , id, what] = path.split("/");
     if (!sessions.has(id)) return { code: 1, stdout: JSON.stringify({ _tag: "SessionNotFoundError", sessionID: id }), stderr: "HTTP 404 Not Found" };
+    if (what) return ok('{"data":{}}'); // its model, its prompt
     if (method === "patch") Object.assign(sessions.get(id), data);
     return ok(JSON.stringify({ data: sessions.get(id) }));
   };
@@ -51,15 +52,20 @@ async function scout(meta = {}, oc = opencode()) {
   return { S, b, runs, oc };
 }
 const after = (argv, flag) => argv[argv.indexOf(flag) + 1];
+/** The message handed to the service: { id: its session, text, after: what was asked of it before }. */
+function prompted(oc) {
+  const at = oc.calls.findIndex((a) => a[1] === "post" && /\/prompt$/.test(a[2]));
+  return { id: oc.calls[at][2].split("/")[3], text: JSON.parse(oc.calls[at].at(-1)).text, before: oc.calls.slice(0, at).map((a) => `${a[1]} ${a[2]}`) };
+}
 const effects = (rules, action, resource = "*") => rules.filter((r) => r.action === action && r.resource === resource).map((r) => r.effect);
 
 test("OpenCode's first message: its session is made first, with rules that ask", async () => {
   const { S, b, runs, oc } = await scout({ agent: "opencode" });
   await S.send(b, "hello");
   assert.equal(runs.length, 1);
-  const id = after(runs[0], "-s");
-  assert.ok(oc.sessions.has(id), "the session exists before it is run");
-  assert.ok(!runs[0].includes("--auto"));
+  const { id, text, before } = prompted(oc);
+  assert.match(text, /hello/);
+  assert.ok(before.includes("post /api/session") && before.includes(`patch /api/session/${id}`), "the session and its rules come before the message");
   const { permissions, location } = oc.sessions.get(id);
   assert.equal(location.directory, b.home);
   assert.deepEqual(effects(permissions, "*"), ["ask"]);
@@ -74,7 +80,7 @@ test("OpenCode in Ask mode allows no edit, and what the person's own settings re
     { action: "external_directory", resource: "D:/scratch/*", effect: "allow" }];
   const { S, b, runs, oc } = await scout({ agent: "opencode", permission: "ask" }, opencode({ agent: theirs }));
   await S.send(b, "hello");
-  const rules = oc.sessions.get(after(runs[0], "-s")).permissions;
+  const rules = oc.sessions.get(prompted(oc).id).permissions;
   assert.deepEqual(effects(rules, "edit"), []);
   assert.deepEqual(effects(rules, "shell", "git *"), [], "nothing they allow is added back");
   assert.deepEqual(effects(rules, "*"), ["ask"]);
@@ -83,19 +89,19 @@ test("OpenCode in Ask mode allows no edit, and what the person's own settings re
   assert.ok(!last.includes("allow external_directory D:/scratch/*"), "a bot keeps to its folder, whatever else they allow themselves");
 });
 
-test("OpenCode with Full access runs with --auto and no rules of ours", async () => {
-  const { S, b, runs, oc } = await scout({ agent: "opencode", permission: "full" });
+test("OpenCode with Full access is allowed everything by rule, and keeps what the person refuses", async () => {
+  const theirs = [{ action: "shell", resource: "rm *", effect: "deny" }, { action: "edit", resource: "*", effect: "ask" }];
+  const { S, b, oc } = await scout({ agent: "opencode", permission: "full" }, opencode({ agent: theirs }));
   await S.send(b, "hello");
-  assert.ok(runs[0].includes("--auto"));
-  assert.deepEqual(oc.sessions.get(after(runs[0], "-s")).permissions, []);
+  assert.deepEqual(oc.sessions.get(prompted(oc).id).permissions, [{ action: "*", resource: "*", effect: "allow" }, theirs[0]]);
 });
 
 test("an OpenCode chat that exists keeps its session, and gets the mode of now", async () => {
   const had = new Map([["ses_old1", { id: "ses_old1", permissions: [] }]]);
-  const { S, b, runs, oc } = await scout({ agent: "opencode", session: "ses_old1", permission: "ask" }, opencode({ sessions: had }));
+  const { S, b, oc } = await scout({ agent: "opencode", session: "ses_old1", permission: "ask" }, opencode({ sessions: had }));
   await S.send(b, "hello");
-  assert.equal(after(runs[0], "-s"), "ses_old1");
-  assert.ok(!oc.calls.some((a) => a[1] === "post"), "not made again");
+  assert.equal(prompted(oc).id, "ses_old1");
+  assert.ok(!oc.calls.some((a) => a[1] === "post" && a[2] === "/api/session"), "not made again");
   assert.deepEqual(effects(had.get("ses_old1").permissions, "*"), ["ask"]);
 });
 
@@ -154,7 +160,7 @@ test("a tool OpenCode refused is said as that in the chat", async () => {
   ] })));
   const items = await S.transcript(b);
   assert.deepEqual(items.map((i) => i.kind), ["user", "step", "error"]);
-  assert.match(items[2].text, /^Not run: .*permission/);
+  assert.equal(items[2].text, "Not run: you didn't allow it.");
 });
 
 // ---- detection ----

@@ -316,7 +316,7 @@ test("OpenCode: below Full access there is no shell at all, whatever the person'
     const last = H.opencodeRules(mode, theirs).at(-1);
     assert.deepEqual([last.action, last.resource, last.effect], ["shell", "*", "deny"], mode);
   }
-  assert.deepEqual(H.opencodeRules("full", theirs), []);
+  assert.deepEqual(H.opencodeRules("full", theirs), [{ action: "*", resource: "*", effect: "allow" }]);
 });
 
 // ---- wave6d: the review of the rights ----

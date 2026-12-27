@@ -4,7 +4,7 @@
 
 import { exec } from "./win.js";
 import { readTextFile, writeTextFile } from "herdr";
-import { chatsOf, closedChats, chatOf, addChat, saveMeta, sessionFile, statusOf, driverOf, HOME, STRETCH } from "./store.js";
+import { chatsOf, closedChats, chatOf, addChat, saveMeta, sessionFile, statusOf, driverOf, HOME, STRETCH, entries } from "./store.js";
 import { uuid } from "./bot.js";
 import { prepare, match, asked, fold } from "./find.js";
 import { claudeLine, REJECTED } from "./cards.js";
@@ -316,7 +316,7 @@ export async function rename(b, chat, title) {
   const name = String(title ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
   if (chat === HOME) throw new Error("The Home Chat keeps its name.");
   if (!name) throw new Error("Give it a name.");
-  const re = (list_) => (list_ ?? []).map((c) => (c.id === chat ? { ...c, title: name } : c));
+  const re = (list_) => entries(list_).map((c) => (c.id === chat ? { ...c, title: name } : c));
   await saveMeta(b, (now) => ({ chats: re(now.chats), closed: re(now.closed) }));
   return name;
 }
@@ -382,7 +382,7 @@ export async function fork(b, chat, id, title) {
   }
   const made = await addChat(b, title || `${from.title} · fork`);
   const copied = r.stdout.trim() === "copied";
-  await saveMeta(b, (now) => ({ chats: (now.chats ?? []).map((c) => (c.id === made ? { ...c, ...(copied ? { session } : {}), forkedFrom: { chat, message } } : c)) }));
+  await saveMeta(b, (now) => ({ chats: entries(now.chats).map((c) => (c.id === made ? { ...c, ...(copied ? { session } : {}), forkedFrom: { chat, message } } : c)) }));
   return { chat: made, draft };
 }
 // Whether no message of the owner's comes after this one: its turn is the one going on.

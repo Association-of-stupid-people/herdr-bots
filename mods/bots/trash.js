@@ -140,7 +140,7 @@ async function usedSince(b, now) {
   const minutes = Math.floor((now - b.deletedAt - ENDING) / 60000);
   if (minutes <= 0) return false;
   const paths = [`${b.home}/MEMORY.md`, `${b.home}/SOUL.md`, `${b.home}/memory`];
-  for (const c of [...S.allChats(b), ...(b.closed ?? [])]) {
+  for (const c of [...S.allChats(b), ...S.entries(b.closed)]) {
     const path = c.session ? await S.sessionFile(c.session).catch(() => null) : null;
     if (path) paths.push(path);
   }
@@ -154,25 +154,25 @@ export async function deleteChat(b, id, at) {
   if (id === S.HOME) return;
   setShared(WAITING, at);
   await S.saveMeta(b, (now) => {
-    const where = (now.chats ?? []).findIndex((c) => c.id === id);
+    const chats = S.entries(now.chats), where = chats.findIndex((c) => c.id === id);
     if (where < 0) return {};
-    return { chats: now.chats.filter((_, i) => i !== where), deleted: [...(now.deleted ?? []).filter((c) => c.id !== id), { ...now.chats[where], deletedAt: at, was: where }] };
+    return { chats: chats.filter((_, i) => i !== where), deleted: [...S.entries(now.deleted).filter((c) => c.id !== id), { ...chats[where], deletedAt: at, was: where }] };
   });
   setShared(WAITING, at + 0.5);
 }
 
 /** What can still be brought back: [{ key (the chat), at, name }]. `b` as bot.json is now. */
-export const deletedChats = (b) => (Array.isArray(b.deleted) ? b.deleted : []).filter((c) => !c.final).map((c) => ({ key: c.id, at: c.deletedAt, name: c.title }));
+export const deletedChats = (b) => S.entries(b.deleted).filter((c) => !c.final).map((c) => ({ key: c.id, at: c.deletedAt, name: c.title }));
 
 export async function restoreChat(b, { key, at }, now = Date.now()) {
   let why = null;
   await S.saveMeta(b, (meta) => {
-    const c = (meta.deleted ?? []).find((x) => x.id === key && x.deletedAt === at);
+    const c = S.entries(meta.deleted).find((x) => x.id === key && x.deletedAt === at);
     why = !c ? GONE : c.final || expired(at, now) ? LATE : null;
     if (why) return {};
-    const { deletedAt: _at, was, ...chat } = c, chats = [...(meta.chats ?? [])];
+    const { deletedAt: _at, was, ...chat } = c, chats = [...S.entries(meta.chats)];
     chats.splice(Math.min(was ?? chats.length, chats.length), 0, chat);
-    return { chats, deleted: meta.deleted.filter((x) => x !== c) };
+    return { chats, deleted: S.entries(meta.deleted).filter((x) => x.id !== key || x.deletedAt !== at) };
   });
   if (why) throw new Error(why);
 }
@@ -187,8 +187,8 @@ const same = (x, c) => x.id === c.id && x.deletedAt === c.deletedAt;
 async function claim(b, c) {
   let mine = false;
   await S.saveMeta(b, (meta) => {
-    mine = (meta.deleted ?? []).some((x) => same(x, c));
-    return mine ? { deleted: meta.deleted.map((x) => (same(x, c) ? { ...x, final: true } : x)) } : {};
+    mine = S.entries(meta.deleted).some((x) => same(x, c));
+    return mine ? { deleted: S.entries(meta.deleted).map((x) => (same(x, c) ? { ...x, final: true } : x)) } : {};
   });
   return mine;
 }
@@ -222,7 +222,7 @@ export async function sweep(bots, { now = Date.now(), forget = plainly } = {}) {
       await G.botLeft(b, await S.listBots({ all: true }));
       if ((await F.readFolders()).some((f) => f.keys.includes(b.slug))) await F.changeFolders((list) => F.fileInto(list, b.slug, null));
       // What waits for it goes with it: queued messages, drafts, attached copies.
-      const chats = [...S.allChats(b), ...(b.closed ?? []), ...(b.deleted ?? [])].map((c) => c.id);
+      const chats = [...S.allChats(b), ...S.entries(b.closed), ...S.entries(b.deleted)].map((c) => c.id);
       await forget(b, chats, () => S.removeBot(b), true);
     } catch { left++; }
   }
@@ -242,13 +242,13 @@ export async function sweep(bots, { now = Date.now(), forget = plainly } = {}) {
     // (`bots` may have been read before a delete or an Undo.)
     const fresh = await S.readBot(b.slug);
     if (!fresh) { left++; continue; }
-    for (const c of Array.isArray(fresh.deleted) ? fresh.deleted : []) {
+    for (const c of S.entries(fresh.deleted)) {
       if (!c.final && !expired(c.deletedAt, now)) { left++; continue; }
       try {
         if (!(await claim(fresh, c))) continue;
         await forget(fresh, c.id, () => S.removeChat(fresh, c.id));
         // Last: until here the entry says that there is something to finish.
-        await S.saveMeta(fresh, (meta) => ({ deleted: (meta.deleted ?? []).filter((x) => !same(x, c)) }));
+        await S.saveMeta(fresh, (meta) => ({ deleted: S.entries(meta.deleted).filter((x) => !same(x, c)) }));
       } catch { left++; }
     }
   }

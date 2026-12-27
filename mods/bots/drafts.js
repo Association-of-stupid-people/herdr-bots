@@ -123,7 +123,7 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
     if (!meta) return;
     const now = { ...b, chats: [], rooms: [], closed: [], ...meta };
     // A deleted one keeps its draft while the delete can still be undone (trash.js).
-    const have = new Set([...S.allChats(now), ...now.closed, ...(now.deleted ?? [])].map((c) => safe(c.id)));
+    const have = new Set([...S.allChats(now), ...S.entries(now.closed), ...S.entries(now.deleted)].map((c) => safe(c.id)));
     for (const chat of await chats(b)) if (!have.has(chat)) await drop(b, chat);
   }
 

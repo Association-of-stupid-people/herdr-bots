@@ -11,7 +11,7 @@ const EFFORTS = ["", "low", "medium", "high", "xhigh", "max"];
 // A model's name as providers write them; nothing a shell would read, and never a flag.
 const AGENT = /^[a-z][\w.-]*$/i, MODEL = /^(\w[\w .,:/@[\]()+=~-]*)?$/;
 /** A conversation's id as it may be passed to a program: never a flag, never a path. */
-export const safeId = (id) => (/^[A-Za-z0-9][\w-]*$/.test(id ?? "") ? id : null);
+export const safeId = (id) => (typeof id === "string" && /^[A-Za-z0-9][\w-]*$/.test(id) ? id : null);
 
 const herdr = () => `${home()}/.herdr`;
 const stateOf = (slug) => `${herdr()}/bots-state/${slug}`;

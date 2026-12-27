@@ -14,6 +14,7 @@
 
 import { exec } from "./win.js";
 import { home, readTextFile, writeTextFile } from "herdr";
+import { settle } from "./opencode.js";
 import { put, send, interrupt, statusOf, joinRoom, leaveRoom, roomsOf, transcript, driverOf, agentName, agentOf, readJsonDir, sessionFile, stateDir, isDeleted } from "./store.js";
 import { markGone } from "./drafts.js";
 import { uuid } from "./bot.js";
@@ -311,6 +312,7 @@ export async function tick(g, bots) {
     const b = bots.find((x) => x.slug === t.bot);
     if (!b || !g.members.includes(t.bot)) continue; // it left: its turn is dropped
     if (await isDeleted(b)) { left.push(t); continue; } // deleted: its turn waits for an Undo
+    if (driverOf(b) === "opencode") await settle(b, chat); // (a turn whose follower is gone goes on)
     seen.push({ t, b, on: busy(statusOf(b, chat)) || Date.now() - t.at < 8000 });
   }
   // Read after the bots were looked at: one that an interrupt has ended has its hold there already.

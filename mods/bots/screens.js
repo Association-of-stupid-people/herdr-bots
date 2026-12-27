@@ -160,7 +160,7 @@ async function openRun(slug, r) {
   if (!chat) {
     if (r.outcome === "running") throw new Error("It is still running. Open it once it has finished.");
     chat = await S.addChat(b, `${r.name} · run`);
-    await S.saveMeta(b, (now) => ({ chats: (now.chats ?? []).map((c) => (c.id === chat ? { ...c, session: r.session } : c)) }));
+    await S.saveMeta(b, (now) => ({ chats: S.entries(now.chats).map((c) => (c.id === chat ? { ...c, session: r.session } : c)) }));
   }
   await show(slug, chat);
 }

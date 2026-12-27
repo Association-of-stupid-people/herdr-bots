@@ -154,7 +154,9 @@ test("5: the closings are told once, with how to reopen", async () => {
   await chats(S, a, ["f1", "f2", "f3", "f4", "f5", "f6"]);
   fake.layout = { id: "root", children: [{ id: "sidebar", size: { px: 268 } }] };
   const { default: Bots } = await mod("bots/main.js");
-  const { cx } = await mount(Bots, { role: "sidebar", block: "bots" });
+  const { cx, view } = await mount(Bots, { role: "sidebar", block: "bots" });
+  // (A copy leads only if it was elected in the last 8 s, which a loaded machine lets pass here.)
+  await view.keeper.elect();
   cx.tick(30000); await idle();
   const notes = fake.log.notify.filter((n) => /Closed/.test(n.title));
   assert.equal(notes.length, 1);

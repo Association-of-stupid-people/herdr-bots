@@ -460,7 +460,8 @@ export function feedTail(deck, path, tail, { live = true, agent = null, most = I
 const whole = (line) => { try { JSON.parse(line); return true; } catch { return false; } };
 
 // Each at most 3.5 MB, so that both come back in one exec.
-const ONE = String.raw`for k in "\"id\":\"$2\"" "\"tool_use_id\":\"$2\""; do
+// (A function: store.js, where STRIP is, imports modules that import this one.)
+const one = () => String.raw`for k in "\"id\":\"$2\"" "\"tool_use_id\":\"$2\""; do
   grep -v '"type":"api-request' "$1" | grep -F -- "$k" | tail -n 1 | LC_ALL=C awk '${STRIP}
 length($0) <= 3500000 { print; next } { print "too large" }'
 done`;
@@ -468,7 +469,7 @@ done`;
 /** The whole input and output of a step, read from the session file: { input, output, cut } or null. */
 export async function fullOf(path, card) {
   if (!path || !/^[\w-]+$/.test(card?.callId ?? "")) return null;
-  const r = await exec("sh", ["-c", ONE, "sh", path, card.callId]);
+  const r = await exec("sh", ["-c", one(), "sh", path, card.callId]);
   if (r.code !== 0 && !r.stdout) return null;
   let input = null, output = null, cut = false;
   for (const line of r.stdout.split("\n")) {

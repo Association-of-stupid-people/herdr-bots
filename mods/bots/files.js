@@ -291,7 +291,7 @@ export function settingsTab(v, b, t) {
   if (efforts) choose("set-effort", "Effort", efforts, b.effort ?? "", (key, cx) => v.configure(b, { effort: key }, cx));
   hint("agent-hint", S.driverOf(b) === "screen"
     ? "A new model is used the next time it opens a terminal; one that is running keeps its model. A new harness or permission ends it, and the next message starts a new conversation."
-    : "A new model or effort applies from the bot's next message; its conversations carry on.");
+    : `A new model or effort applies from the bot's next message; its conversations carry on.${agent === "opencode" ? " Going back to Default takes effect in a new chat." : ""}`);
 
   part("perm", "Permissions");
   // Only the modes its harness can be held to; none: it goes by its own settings, and that is said.

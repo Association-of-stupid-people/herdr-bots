@@ -83,20 +83,21 @@ export function snapshot(v) {
 const ORDER = ["blocked", "starting", "working", "done", "idle"];
 // What store.js statusOf/overall say, from the snapshot's terminals instead of a new read per question.
 function infoOf(s, v, b) {
-  const terms = s.termsOf(b.slug), driver = terms.length ? S.driverOf(b) : null;
+  const terms = s.termsOf(b.slug), driver = S.driverOf(b);
   const own = (t) => !t.labels.worker && !t.labels.run;
   // With no terminal (most bots, most of the time) there is no status to work out: nothing is built for it.
+  // (Except OpenCode: its turn runs at the service, with or without a terminal here.)
   const byChat = terms.length ? new Map() : null;
   for (const t of terms) if (own(t) && !byChat.has(t.labels.chat ?? S.HOME)) byChat.set(t.labels.chat ?? S.HOME, t);
   const statusOf = (chat) => {
+    if (driver === "opencode") return S.statusOf(b, chat); // its terminal doesn't say
     const t = byChat?.get(chat);
     if (!t) return null;
-    if (driver === "opencode") return "working";
     return typeof t.status === "string" ? t.status : driver === "claude" ? "starting" : "idle";
   };
   let chats = null;
   const chatList = () => (chats ??= S.chatsOf(b).filter(Boolean));
-  const all = terms.length ? new Set([...S.allChats(b).filter(Boolean).map((c) => statusOf(c.id)), ...terms.filter((t) => !own(t)).map(S.statusAt)]) : null;
+  const all = terms.length || driver === "opencode" ? new Set([...S.allChats(b).filter(Boolean).map((c) => statusOf(c.id)), ...terms.filter((t) => !own(t)).map(S.statusAt)]) : null;
   const workers = v.workersBy[b.slug] ?? [], live = workers.filter(W.workerLive);
   const asks = (v.itemsBy[b.slug] ?? []).filter((i) => i.status === "needs_you" && !i.snoozed);
   const ask = s.get("bots.ask");
@@ -104,7 +105,7 @@ function infoOf(s, v, b) {
   return {
     terms, statusOf, workers, live, asks,
     get chats() { return chatList(); },
-    needs: asks.length + terms.filter((t) => t.status === "blocked").length + (ask?.slug === b.slug ? ask.n : 0),
+    needs: asks.length + terms.filter((t) => S.statusAt(t) === "blocked").length + (ask?.slug === b.slug ? ask.n : 0),
     overall: all ? ORDER.find((x) => all.has(x)) ?? null : null,
     last: (s.get("bots.last") ?? {})[b.slug],
     limit: (s.get("bots.limit") ?? {})[b.slug],
@@ -130,7 +131,7 @@ function infoOf(s, v, b) {
 export function lineOf(v, b, s = snapshot(v)) {
   const info = s.of(b), n = info.needs;
   if (b.paused) return ["Paused", false];
-  const asking = info.terms.find((t) => t.status === "blocked");
+  const asking = info.terms.find((t) => S.statusAt(t) === "blocked");
   if (asking) {
     const worker = Boolean(asking.labels?.worker);
     if (v.asksWhat?.[asking.address]?.question) return [worker ? "A worker has a question" : "Has a question", true];
@@ -169,7 +170,7 @@ export function face(v, b, t, size, ring, s) {
 function card(v, b, t, s) {
   const [line] = lineOf(v, b, s), info = s.of(b), st = info.overall, last = info.last;
   const asks = info.asks, sub = tones(t).sub;
-  const waiting = info.terms.filter((x) => x.status === "blocked");
+  const waiting = info.terms.filter((x) => S.statusAt(x) === "blocked");
   const questions = waiting.filter((x) => v.asksWhat?.[x.address]?.question).length, blocked = waiting.length;
   const n = asks.length + blocked;
   return v_flex().w(288).p(SPACE.md).gap(SPACE.sm).rounded(RADIUS.lg).border_1().border_color(t.border).bg(t.popover).text_color(t.foreground).text_size(TEXT.sm)
