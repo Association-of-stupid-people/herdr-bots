@@ -26,7 +26,7 @@ const CHROME = 160;
 let bound = false;
 
 // The one-line fields of the form: [name in the view, where it goes in the form].
-const FIELDS = [["name", null, "Name"], ["every", "every", "30"], ["minute", "minute", "0"], ["time", "time", "09:00"], ["date", "date", "2027-01-31"], ["day", "day", "1"], ["cron", "cron", "30 9 * * 1-5"]];
+const FIELDS = [["name", null, "Name"], ["every", "every", "30"], ["minute", "minute", "0"], ["time", "time", "9:00 AM"], ["date", "date", "2027-01-31"], ["day", "day", "1"], ["cron", "cron", "30 9 * * 1-5"]];
 
 export function autoState(cx, { focus } = {}) {
   if (!bound) { bound = true; cx.bind_keys(["BotsAuto", "BotsAuto > Input"].map((context) => ({ keystroke: "escape", action: ESCAPE, context }))); }
@@ -50,7 +50,7 @@ export function autoState(cx, { focus } = {}) {
       else if (into === "cron") {
         if (value === (C.cronOf(form.when) ?? "")) return;
         form.when = { ...form.when, kind: "custom", cron: value };
-      } else { if (value === String(form.when[into] ?? "")) return; form.when = { ...form.when, [into]: value }; sync(state); }
+      } else { if (value === String(form.when[into] ?? "") || (into === "time" && C.sameTime(value, form.when.time))) return; form.when = { ...form.when, [into]: value }; sync(state); }
       state.error = "";
       edited(state, cx);
     });
@@ -85,7 +85,7 @@ export function autoEdit(state, auto, cx) {
   Object.assign(state, { form, before: typed?.before ?? JSON.stringify(saved), tried: false, advanced: form.when.kind === "custom", leave: null, error: "", open: null, shown: RUNS, ahead: null, tall: 0 });
   state.name.set_value(form.name);
   state.prompt.set_value(form.prompt);
-  for (const [name, into] of FIELDS) if (into && into !== "cron") state[name].set_value(String(form.when[into] ?? ""));
+  for (const [name, into] of FIELDS) if (into && into !== "cron") state[name].set_value(into === "time" ? C.typed(form.when.time ?? "") : String(form.when[into] ?? ""));
   sync(state);
   state.dialog.scroll.scroll_to_item(0);
   // A new one begins with its name: typing right after the press must not be lost.
@@ -254,7 +254,7 @@ function whenFields(t, state, errors) {
   const w = state.form.when;
   const narrow = (el) => div().w(160).flex_none().child(el);
   const pair = (...fields) => h_flex().w_full().flex_wrap().items_start().gap(K.SPACE.md).children(fields.map(narrow));
-  const at = () => textInput(t, state, "time", "Time (24 h)", errors.time);
+  const at = () => textInput(t, state, "time", "Time", errors.time);
   if (w.kind === "minutes") return [pair(textInput(t, state, "every", "Every … minutes", errors.every))];
   if (w.kind === "hours") return [pair(textInput(t, state, "every", "Every … hours", errors.every), textInput(t, state, "minute", "At minute", errors.minute))];
   if (w.kind === "daily" || w.kind === "weekdays") return [pair(at())];

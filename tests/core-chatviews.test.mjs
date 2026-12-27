@@ -155,7 +155,7 @@ test("a long command: Allow waits until the END of that request's text has been 
   assert.ok(enabled(draw(), "ask-deny") && enabled(draw(), "ask-terminal"));
   await laidOut(draw(), state, cx, { view: 200, content: 800 });
   assert.ok(!enabled(draw(), "ask-allow"));
-  assert.ok(said(draw()).includes("Scroll to its end to allow it."));
+  assert.ok(said(draw()).includes("There is more below: scroll to its end to allow it."));
   // All but the last line, which is only partly in view: not seen.
   state.scroll.y = 590;
   cx.tick(150);
@@ -521,4 +521,27 @@ test("the meter is there only when the size is known, and copying says so", asyn
   assert.equal(state.copied, "m1");
   assert.equal(walk(draw()).filter((e) => e.$tag === "button").length, 1);
   assert.equal(Extras.quoted("a\nb"), "> a\n> b\n\n");
+});
+
+test("a card too narrow for one row of buttons says them in short words, and Approve stays in it", () => {
+  const command = Array.from({ length: 40 }, (_, i) => `echo ${i}`).join("\n");
+  const { ask, full } = hook("p11", "permission", "Bash", { command });
+  const cx = createContext(), state = Asks.askState(cx), on = askOn(full);
+  const draw = () => Asks.askDock(T, [ask], state, on);
+  const at = (width) => { fire(find(draw(), "ask-text"), "on_size_change", { width, height: 100 }, cx); state.over = true; return said(draw()); };
+  assert.ok(at(700).includes("Open the whole of it"));
+  const narrow = at(580);
+  assert.ok(narrow.includes("All of it") && narrow.includes("End") && narrow.includes("Terminal"), String(narrow));
+  assert.ok(!narrow.includes("Open the whole of it"));
+});
+
+test("a card's title starts where its text does, and a radio is level with its label's line", () => {
+  const ask = { id: "p12", kind: "question", how: "hook", terminal: "t9", who: "Scout", title: "a question", options: [],
+    questions: [{ question: "Which way?", header: "Way", multi: false, options: [{ key: "Hot", label: "Hot" }, { key: "Cold", label: "Cold" }] }] };
+  const cx = createContext(), state = Asks.askState(cx), el = root(Asks.askDock(T, [ask], state, askOn(async () => null)));
+  const has = (e, name) => e.$calls.some(([n]) => n === name), call = (e, name) => e.$calls.find(([n]) => n === name)?.[1][0];
+  const mark = walk(el).find((e) => String(call(e, "id")).startsWith("ask-drawn-"));
+  assert.ok(has(mark, "absolute"), "what only reports the layout takes no room before the title");
+  const option = byId(el, "ask-opt-0");
+  assert.equal(call(option.$kids[0], "h"), call(option.$kids[1].$kids[0], "min_h"), "one height for both");
 });

@@ -140,6 +140,8 @@ export const isWhole = (state) => Boolean(state.shown) && state.open.has(state.s
 // ---- is the end of the text on screen? ----
 
 const LINE = 19, TICK = 150, QUIET = 40;
+const OPTION_LINE = 20;
+const ONE_ROW = 620; // a card's width that holds every button with its whole words
 const windowHigh = () => window.viewport_size().height / (settings().zoom || 1);
 
 // Heights are told in window pixels; the scrolled area counts in its own.
@@ -337,7 +339,8 @@ function frame(t, state, { title, note, over = [], body, under = [], actions, hi
     .on_hover((inside, cx) => { state.hovered = inside; if (state.gone) cx.notify(); else look?.(cx); })
     .child(h_flex().w_full().flex_none().gap(K.SPACE.sm).items_center()
       // Laid out: the request is on the screen.
-      .child(div().id(`ask-drawn-${state.n}-${state.turn}`).w(1).h(1).flex_none().on_size_change((_size, cx) => { if (state.shown === key) { arm(state, cx); look?.(cx); } }))
+      // (Out of the row, or the title would start a gap further in than the text under it.)
+      .child(div().id(`ask-drawn-${state.n}-${state.turn}`).absolute().top(0).left(0).w(1).h(1).on_size_change((_size, cx) => { if (state.shown === key) { arm(state, cx); look?.(cx); } }))
       .child(div().flex_1().min_w(0).text_size(K.TEXT.md).font_semibold().child(title))
       .when(Boolean(note), (x) => x.child(note)))
     .children(over)
@@ -433,7 +436,7 @@ function approval(t, ask, state, on, note, most) {
   const allow = ask.options.find((o) => o.does === "allow"), deny = ask.options.find((o) => o.does === "deny");
   const verb = plan ? "approve" : "allow";
   // The line and the scroll buttons stay once the text is longer than the area: the card doesn't move.
-  const why = unopened ? `Open the whole of it to ${verb} it.` : !state.over ? "" : seen ? "Its end has been on screen." : `Scroll to its end to ${verb} it.`;
+  const why = unopened ? `Open the whole of it to ${verb} it.` : !state.over ? "" : seen ? "Its end has been on screen." : `There is more below: scroll to its end to ${verb} it.`;
   const typed = plan ? state.reply.value().trim() : "";
   const tone = K.tones(t), words = state.said.get(key);
   const all = opened ? whole : ask.blocks ?? [];
@@ -516,13 +519,15 @@ function approval(t, ask, state, on, note, most) {
   };
   // In a low window the answers come first, so that they are on it whatever wraps, and words are short.
   const small_ = low();
+  // Where the card is too narrow for one row of buttons with all their words, the words are short.
+  const brief = small_ || (state.width > 0 && scripted(state.width) < ONE_ROW);
   const tools = [
-    opened ? K.button("ask-close", small_ ? "Close" : "Close the whole view", t, (cx) => { state.open.delete(key); cx.notify(); }, { size: "sm", kind: "ghost" })
-      : unopened || state.over ? K.button("ask-whole", small_ ? "All of it" : "Open the whole of it", t, (cx) => { if (ask.cut && !whole) openWhole(state, ask, on, cx); else { state.open.add(key); cx.notify(); } }, { size: "sm", loading: Boolean(full?.loading) }) : null,
+    opened ? K.button("ask-close", brief ? "Close" : "Close the whole view", t, (cx) => { state.open.delete(key); cx.notify(); }, { size: "sm", kind: "ghost" })
+      : unopened || state.over ? K.button("ask-whole", brief ? "All of it" : "Open the whole of it", t, (cx) => { if (ask.cut && !whole) openWhole(state, ask, on, cx); else { state.open.add(key); cx.notify(); } }, { size: "sm", loading: Boolean(full?.loading) }) : null,
     state.over && !unopened ? K.iconButton("ask-down", "arrow-down", "Scroll down", t, down) : null,
-    state.over && !unopened ? K.button("ask-to-end", small_ ? "End" : "To the end", t, toEnd, { size: "sm", kind: "ghost" }) : null,
+    state.over && !unopened ? K.button("ask-to-end", brief ? "End" : "To the end", t, toEnd, { size: "sm", kind: "ghost" }) : null,
   ];
-  const terminal = terminalButton(t, ask, on, "ghost", small_ ? "Terminal" : "Open terminal");
+  const terminal = terminalButton(t, ask, on, "ghost", brief ? "Terminal" : "Open terminal");
   const replies = [
     deny ? answers(t, state, ask, on, "deny", deny.label, () => ({ option: deny.key, ...(typed ? { text: typed } : {}) })) : null,
     allow ? answers(t, state, ask, on, "allow", allow.label, () => ({ option: allow.key, ...(ask.cut ? { read: full?.read } : {}) }),
@@ -590,9 +595,10 @@ function questions(t, ask, state, on, note, most) {
   const chosen = (option) => picks[at].has(option) && (q.multi || !typed);
   const option = (o, n) => h_flex().id(`ask-opt-${n}`).w_full().min_w(0).flex_none().gap(K.SPACE.sm).items_start().px(K.SPACE.xs).py(K.SPACE.hair).rounded(K.RADIUS.sm)
     .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => pick(o.key)(cx))
-    .child(div().flex_none().child(q.multi ? K.checkbox(`ask-pick-${n}`, chosen(o.key), o.label, t, (_on, cx) => pick(o.key)(cx))
+    // The mark and the label's first line are as high as each other, so that they are level.
+    .child(h_flex().flex_none().h(OPTION_LINE).items_center().child(q.multi ? K.checkbox(`ask-pick-${n}`, chosen(o.key), o.label, t, (_on, cx) => pick(o.key)(cx))
       : radio(t, `ask-pick-${n}`, chosen(o.key), o.label, pick(o.key))))
-    .child(v_flex().flex_1().min_w(0).child(div().min_w(0).text_size(K.TEXT.md).child(o.label))
+    .child(v_flex().flex_1().min_w(0).child(h_flex().min_h(OPTION_LINE).min_w(0).items_center().child(div().min_w(0).text_size(K.TEXT.md).child(o.label)))
       .when(Boolean(o.description), (x) => x.child(div().min_w(0).text_size(K.TEXT.sm).text_color(tone.sub).child(o.description))));
   const names = q.options.filter((o) => picks[at].has(o.key)).map((o) => o.label).join(", ");
   const which_ = !own || !names ? "" : q.multi ? "Your words are sent with what you ticked."

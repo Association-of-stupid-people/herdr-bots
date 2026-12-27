@@ -49,6 +49,57 @@ const clean = (d) => {
     attachments: (Array.isArray(d?.attachments) ? d.attachments : []).filter((a) => a && typeof a.path === "string").slice(0, 2 * LIMITS.attachments) };
 };
 
+// What was sent with files, beside the chat's draft: the message on screen shows them as the box did.
+const sentPath = (b, chat) => `${S.stateDir(b)}/sent-${safe(chat)}.json`;
+const SENT_KEPT = 200;
+const FILE_LINE = /^\[(Image|Pasted text|File): (.+)\]$/;
+// An id in the shape thumbnails are dropped by, from the file's path (FNV-1a, four times).
+function idOf(path) {
+  const part = (seed) => { let h = 0x811c9dc5 ^ seed; for (let i = 0; i < path.length; i++) h = Math.imul(h ^ path.charCodeAt(i), 16777619); return (h >>> 0).toString(16).padStart(8, "0"); };
+  const x = part(1) + part(2) + part(3) + part(4);
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
+// A record only says that the composer wrote this very message. The words and the files are read from
+// the message itself, so that a record someone else wrote into can show nothing that was not sent.
+function fromText(x) {
+  const lines = x.text.split("\n"), files = [];
+  let n = lines.length;
+  for (let m; n > 0 && files.length < x.files.length && (m = FILE_LINE.exec(lines[n - 1])); n--) {
+    const path = m[2], kind = m[1] === "Image" ? "image" : m[1] === "Pasted text" ? "paste" : x.files.some((f) => f?.path === path && f.kind === "folder") ? "folder" : "file";
+    files.unshift({ id: idOf(path), kind, path, name: kind === "paste" ? "Pasted text" : nameOf(path) });
+  }
+  return { at: x.at, text: x.text, words: lines.slice(0, n).join("\n").trim(), files };
+}
+const sentOnly = (list) => (Array.isArray(list) ? list : []).filter((x) => x && typeof x.text === "string" && Array.isArray(x.files)).map(fromText).filter((x) => x.files.length);
+export async function readSent(b, chat) {
+  try { return sentOnly(JSON.parse((await readTextFile(sentPath(b, chat))) ?? "[]")); } catch { return []; }
+}
+/** `change(list)`: what the record of a chat is to hold. */
+export async function changeSent(b, chat, change) {
+  await exec("mkdir", ["-p", S.stateDir(b)]);
+  return S.update(sentPath(b, chat), (now) => sentOnly(change(sentOnly(now))).slice(-SENT_KEPT));
+}
+/** A small picture made for the box, kept for the message that was sent with it. */
+export async function keepThumb(b, a) {
+  const to = `${slashes(appHome())}/${thumbName(b, { id: idOf(a.path) })}`;
+  await exec("sh", ["-c", '[ -f "$1" ] && mv -f -- "$1" "$2"; true', "sh", `${slashes(appHome())}/${thumbName(b, a)}`, to]);
+}
+
+/**
+ * Which of these messages of the owner's were sent with files: item id → its entry. Each entry is
+ * one message's, the first with those very words from the time it was sent: typed words that look
+ * the same later are words.
+ */
+export function matchSent(list, items) {
+  const found = new Map(), left = [...(list ?? [])];
+  for (const i of left.length ? items : []) {
+    if (i.kind !== "user") continue;
+    const n = left.findIndex((e) => e.text === i.text && !(i.at < e.at - 60000));
+    if (n >= 0) found.set(i.id, left.splice(n, 1)[0]);
+  }
+  return found;
+}
+
 /** One per copy of the mod. */
 export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
   const waiting = new Map(); // path -> { draft, at }: typed, not written yet
@@ -108,6 +159,8 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
     waiting.delete(path);
     await writing;
     await remove(path); // (its files go only once nothing names them)
+    for (const f of (await readSent(b, chat)).flatMap((e) => e.files)) await unthumb(b, f);
+    await remove(sentPath(b, chat));
     for (const a of had.attachments) await discard(b, a);
   }
   /** The chats of a bot that have a draft, by the file names' chat ids. */

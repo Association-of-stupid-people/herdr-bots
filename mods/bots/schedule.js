@@ -18,7 +18,16 @@ export const KINDS = ["minutes", "hours", "daily", "weekdays", "weekly", "monthl
 export const blank = () => ({ name: "", prompt: "", enabled: true, runsIn: "new", react: false, file: "", item: null,
   when: { kind: "daily", every: 30, time: "09:00", days: [1], day: 1, date: "", minute: 0, cron: "" } });
 
-const timeOf = (text) => { const m = /^\s*(\d{1,2}):(\d{2})\s*$/.exec(text ?? ""); return m && Number(m[1]) < 24 && Number(m[2]) < 60 ? [Number(m[1]), Number(m[2])] : null; };
+// A time as typed: "9:30 PM", as the app writes times, or "21:30".
+const timeOf = (text) => {
+  const m = /^\s*(\d{1,2}):(\d{2})\s*(?:([ap])\.?m?\.?)?\s*$/i.exec(text ?? "");
+  if (!m || Number(m[2]) > 59) return null;
+  const h = Number(m[1]), half = m[3]?.toLowerCase();
+  if (half ? h < 1 || h > 12 : h > 23) return null;
+  return [half ? (h % 12) + (half === "p" ? 12 : 0) : h, Number(m[2])];
+};
+/** Whether two typed times are the same one. */
+export const sameTime = (a, b) => { const x = timeOf(a), y = timeOf(b); return Boolean(x && y) && x[0] === y[0] && x[1] === y[1]; };
 const whole = (v, lo, hi) => Number.isInteger(Number(v)) && Number(v) >= lo && Number(v) <= hi && String(v).trim() !== "";
 // "1-5", "1,3,5" or "0,6": the days as numbers, Sunday 0; null for anything with a step.
 function daysOf(field) {
@@ -101,7 +110,23 @@ export function automationOf(form, taken = []) {
 const clock = (d) => time(d.getTime());
 const day = (d) => `${DAYS[d.getDay()].slice(0, 3)}, ${dayMonth(d.getTime())}`;
 // "HH:MM" as typed in the form, in words.
-const typed = (text) => { const at = timeOf(text); return at ? time(new Date(2000, 0, 1, at[0], at[1]).getTime()) : text; };
+/** A time as the app writes it; what is no time stays as typed. */
+export const typed = (text) => { const at = timeOf(text); return at ? time(new Date(2000, 0, 1, at[0], at[1]).getTime()) : text; };
+
+/** The schedule in a few words, for a row of a list: "Daily 8:00 AM", "Mondays 9:00 AM". */
+export function short(w) {
+  const cron = cronOf(w);
+  if (w.kind === "once") { const at = onceAt(w); return at ? `Once ${dayMonth(at.getTime())}, ${clock(at)}` : "Once"; }
+  if (!cron) return "";
+  if (w.kind === "minutes") return Number(w.every) === 1 ? "Every minute" : `Every ${Number(w.every)} min`;
+  if (w.kind === "hours") return Number(w.every) === 1 ? "Hourly" : `Every ${Number(w.every)} h`;
+  if (w.kind === "daily") return `Daily ${typed(w.time)}`;
+  if (w.kind === "weekdays") return `Weekdays ${typed(w.time)}`;
+  if (w.kind === "monthly") return `Day ${Number(w.day)} monthly ${typed(w.time)}`;
+  if (w.kind !== "weekly") return summary(w);
+  const days = daysOf(cron.split(" ")[4]);
+  return `${days.length === 1 ? `${DAYS[days[0]]}s` : days.length > 3 ? `${days.length} days a week` : days.map((d) => DAYS[d].slice(0, 3)).join(", ")} ${typed(w.time)}`;
+}
 
 /** The schedule in words. */
 export function summary(w) {
@@ -175,7 +200,7 @@ export function check(form, { now = Date.now(), paused = false } = {}) {
   } else if (w.kind === "custom") {
     if (!parse(w.cron)) error("cron", "Not a five-part cron line, like \"30 9 * * 1-5\".");
     else if (next(cronOf(w), now) == null) error("cron", "No day matches this.");
-  } else if (!timeOf(w.time)) error("time", "Time: hours and minutes, like 09:30.");
+  } else if (!timeOf(w.time)) error("time", "Time: hours and minutes, like 9:30 AM.");
   if (w.kind === "weekly" && !(w.days ?? []).length) error("days", "Pick at least one day.");
   if (w.kind === "monthly") {
     if (!whole(w.day, 1, 31)) error("day", "Day of the month: from 1 to 31.");

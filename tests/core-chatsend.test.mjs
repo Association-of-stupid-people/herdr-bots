@@ -260,9 +260,9 @@ test("a picture's small copy is small, is per bot, and goes with the chip, the m
   await type("go");
   Composer.submit(state, cx, async () => {});
   await settle(cx);
-  assert.deepEqual(thumbs(), [], "removed once the message has gone");
+  assert.equal(thumbs().length, 1, "it stays for the message that was sent");
   const three = await add("three.png");
-  assert.equal(thumbs().length, 1);
+  assert.equal(thumbs().length, 2);
   await Composer.forget(state, b, "home");
   assert.deepEqual(thumbs(), [], "removed with the chat");
   assert.ok(!existsSync(three.path));

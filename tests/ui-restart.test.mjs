@@ -101,3 +101,9 @@ test("a terminal that says no rights was started before the update; one with oth
   m = await shown([chat("idle"), worker("idle")]);
   assert.match(m.words(), /2 terminals of Scout were started before the update\./);
 });
+
+test("the notice over the chat has a ground and a line of its own, so nothing slides by under its button", async () => {
+  const { draw } = await shown([chat("idle")]);
+  const bar = byId(draw(), "rights-old");
+  for (const name of ["bg", "border_b", "border_color"]) assert.ok(bar.$calls.some(([n]) => n === name), name);
+});

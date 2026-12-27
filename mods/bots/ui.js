@@ -2,7 +2,7 @@
 
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { notify, terminals } from "herdr";
+import { notify, shared, terminals } from "herdr";
 import * as Win from "./win.js";
 import * as Env from "./env.js";
 import { button as kitButton } from "./kit.js";
@@ -225,7 +225,8 @@ export const setupHeight = (v) => setupProblems(v).length * SETUP_ROW + (v.probl
 export function setupCard(v, t, where, agent = "claude") {
   // A bot on another harness needs neither Claude Code nor its sign-in.
   const problems = setupProblems(v).filter((x) => agent === "claude" || (x.key !== "claude" && !x.signIn)), state = v.setup ?? {};
-  const unread = v.problems ?? [];
+  // Over a bot's chat there is no word of other bots that can't be read: the sidebar keeps it.
+  const unread = where === "view" && shared("bots.sidebar") === shared("layout") && v.bot ? [] : v.problems ?? [];
   if (!problems.length && !unread.length) return [];
   const title = (x) => (x.signIn ? "Claude Code isn't signed in" : x.path ? `${x.name} needs an update` : `${x.name} is missing`);
   const why = (x) => state.errors?.[x.key] ?? (x.signIn ? "Bots can't answer until you sign in." : x.why ?? "Bots can't run without it.");
@@ -246,9 +247,10 @@ export function setupCard(v, t, where, agent = "claude") {
     .child(div().text_size(side ? 12 : 13).font_semibold().truncate().child(title(x)))
     .when(!side, (el) => el.child(div().text_size(12).text_color(state.errors?.[x.key] ? t.ansi1 : t.muted).child(why(x))))
     .child(h_flex().gap(6).when(!side, (el) => el.flex_wrap()).children(buttons(x))));
+  // Pressed in the sidebar, it opens the page that says it all.
   // Such a bot has no row, so what it runs is stopped from here.
   const running = unread.filter((p) => p.slug && terminals().some((x) => x.state === "live" && x.labels?.bot === p.slug));
-  if (unread.length) cards.push(h_flex().id("setup-unread").flex_none().mx(side ? 8 : 0).mb(6).px(10).gap(6).h(PROBLEMS_ROW - 6).items_center().rounded(10).border_1().border_color(t.ansi1)
+  if (unread.length) cards.push(h_flex().id("setup-unread").when(side && Boolean(unread[0].slug), (el) => el.cursor_pointer().on_click((_e, cx) => v.showBroken(unread[0].slug, cx))).flex_none().mx(side ? 8 : 0).mb(6).px(10).gap(6).h(PROBLEMS_ROW - 6).items_center().rounded(10).border_1().border_color(t.ansi1)
     .text_size(11.5).text_color(t.ansi1).tooltip(unread.map((p) => `${p.slug}: ${p.error}`).join("\n")).child(div().flex_1().min_w(0).truncate().child(unreadText))
     .children(running.map((p) => kitButton(`setup-stop-${p.slug}`, running.length > 1 ? `Stop ${p.slug}` : "Stop", t, (cx) => v.stopUnread(p.slug, cx), { size: "sm" }))));
   return cards;

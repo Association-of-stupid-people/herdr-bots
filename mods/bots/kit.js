@@ -377,8 +377,8 @@ function ringed(el, id, focus, press, own) {
 }
 
 /** A disabled or busy control takes no press; a disabled one is also dimmed. */
-function react(el, look, { id, disabled, busy, show, press, own }) {
-  if (disabled || busy) return el.disabled(true).cursor_default().when(Boolean(disabled), (x) => x.opacity(DIM));
+function react(el, look, { id, disabled, dim = true, busy, show, press, own }) {
+  if (disabled || busy) return el.disabled(true).cursor_default().when(Boolean(disabled) && dim, (x) => x.opacity(DIM));
   if (show) look[show]?.(el);
   el.cursor_pointer().hover(look.hover);
   if (look.active) el.active(look.active);
@@ -486,7 +486,10 @@ const spinnerOver = (color) => h_flex().absolute().top(0).left(0).size_full().it
 export function button(id, label, t, action, opts = {}) {
   const { kind = "secondary", size = "md", icon, lead, trail, round = false, disabled = false, loading = false, tip, selected, say } = opts;
   const chosen = selected ? { bg: t.selected, line: palette(t).accent } : null;
-  const look = { ...lookFor(kind, t), ...chosen }, radius = round ? RADIUS.full : RADIUS.md;
+  const made = { ...lookFor(kind, t), ...chosen }, radius = round ? RADIUS.full : RADIUS.md;
+  // A filled button that is off still says what it will do: plain ground and a quiet ink that reads,
+  // not the whole of it faded (white on black at half strength is grey on grey).
+  const off = disabled && made.filled, look = off ? { ...made, bg: t.raised, line: t.input, ink: palette(t).sub } : made;
   const words = h_flex().min_w(0).gap(SPACE.xs).items_center()
     .when(Boolean(lead), (x) => x.child(lead))
     .when(Boolean(icon), (x) => x.child(ic(icon, ICON.sm, look.ink)))
@@ -500,7 +503,7 @@ export function button(id, label, t, action, opts = {}) {
   if (selected) el.selected(true);
   if (look.filled) ringAround(el, radius).child(face(div())); else face(el);
   if (action && !disabled && !loading) el.on_click(tap(id, (e, cx) => { cx.stop_propagation(); action(cx, e); }));
-  return hang(id, react(el, look, { id, disabled, busy: loading, show: opts.show }), t);
+  return hang(id, react(el, look, { id, disabled, dim: !off, busy: loading, show: opts.show }), t);
 }
 
 /** A floating or inline round button: "Latest ↓". `attention`: something there asks for the person. */

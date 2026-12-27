@@ -204,7 +204,7 @@ export async function listBots({ deleted = false, all = false } = {}) {
       const meta = JSON.parse((await readTextFile(`${dir}/${slug}/bot.json`)) ?? "{}");
       if (!meta || typeof meta !== "object" || Array.isArray(meta)) throw new Error("it is not a JSON object");
       found.push({ ...(await unmarked(slug, meta)), ...(await rightsOf(slug, meta)), slug, home: `${dir}/${slug}`, name: nameOf(meta, slug) });
-    } catch (e) { problems.push({ slug, error: `bot.json can't be read (${e?.message ?? e}). Fix or remove ${dir}/${slug}/bot.json.` }); }
+    } catch (e) { problems.push({ slug, home: `${dir}/${slug}`, why: String(e?.message ?? e), error: `bot.json can't be read (${e?.message ?? e}). Fix or remove ${dir}/${slug}/bot.json.` }); }
   }
   await markAdopted(problems.map((p) => p.slug));
   listBots.problems = problems;
@@ -1387,6 +1387,8 @@ export async function newChat(b, chat = HOME) {
   if (chat === HOME && old.session && (await sessionFile(old.session))) {
     const kept = { id: `c${hex(6)}`, title: `Home Chat · ${isoNow().slice(5, 16).replace("T", " ")}`, session: old.session, created: isoNow(), past: true };
     await saveMeta(b, (now) => ({ chats: [...entries(now.chats), kept] }));
+    // What its messages were sent with goes with it (drafts.js).
+    await exec("sh", ["-c", '[ -f "$1" ] && mv -f -- "$1" "$2"; true', "sh", `${stateDir(b)}/sent-${chat}.json`, `${stateDir(b)}/sent-${kept.id}.json`]);
   }
   await saveSession(b, chat, newSession(b));
   // A side chat begun again counts as new from here (care.js).
