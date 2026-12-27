@@ -3,12 +3,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmdirSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fake, mod, makeBot, texts, byId, walk, idle } from "./support/harness.mjs";
 import { view } from "./ui-helpers.mjs";
 
-const root = process.getuid?.() === 0; // root reads everything anyway
 /** Takes the right to read `path` away. Returns what gives it back. */
 function lock(path) {
   if (process.platform === "win32") {
@@ -18,6 +19,17 @@ function lock(path) {
   chmodSync(path, 0o000);
   return () => chmodSync(path, 0o700);
 }
+// Some accounts read what they are denied: root, and a Windows administrator run elevated (CI's runner),
+// for whom Git's tools open anything. Nothing can be locked for them, so there is nothing to show.
+function readsAnyway() {
+  if (process.platform !== "win32") return process.getuid?.() === 0;
+  const dir = mkdtempSync(join(tmpdir(), "herdr-bots-lock-")), unlock = lock(dir);
+  try {
+    execFileSync(join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", "usr", "bin", "ls.exe"), [dir], { stdio: "ignore" });
+    return true;
+  } catch { return false; } finally { unlock(); rmdirSync(dir); }
+}
+const root = readsAnyway() && "this account reads what it is denied, so nothing can be made unreadable";
 const textOf = (el) => texts(el).join("\n");
 
 test("a bots folder that can't be listed is an error, not a first run", { skip: root }, async () => {

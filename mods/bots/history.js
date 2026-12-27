@@ -167,7 +167,12 @@ const pattern = (word) => [...word.normalize("NFC")].map((c) => {
 // place of its own in the program: awk builds a pattern again whenever another one is used in its place.
 const READ = 32;
 const read = (keep) => Math.max(keep, READ); // how many lines of a file are gone through
-const scan = (words) => `LC_ALL=C exec awk 'BEGIN { split(ARGV[1], P, "\\n"); K = ARGV[2] + 0; M = K > ${READ} ? K : ${READ}; ARGV[1] = ARGV[2] = "" }
+// grep drops what tools and requests wrote, most of a big file, before awk sees it: a mac's awk takes
+// ten times as long as grep to read the same bytes. It puts each line's file in front ("-H").
+const scan = (words) => `p=$1 k=$2; shift 2
+{ LC_ALL=C grep -a -H -v -F -e '"type":"api-request' -e '"type":"tool_result"' "$@" </dev/null; [ $? -le 1 ] || echo '#grep failed'; } | LC_ALL=C awk 'BEGIN { split(ARGV[1], P, "\\n"); K = ARGV[2] + 0; M = K > ${READ} ? K : ${READ}
+  for (i = 3; i < ARGC; i++) F[i - 2] = ARGV[i]
+  n = ARGC - 3; for (i = 1; i < ARGC; i++) ARGV[i] = ""; ARGV[1] = "-" }
 function all(s) { return ${Array.from({ length: words }, (_, i) => `s ~ P[${i + 1}]`).join(" && ")} }
 function said(s,   t, v, e) {
   t = ""
@@ -189,13 +194,17 @@ function out(   i, k, at) {
   while (k > 0) print ring[at[--k]]
   count = 0; split("", ring)
 }
-FNR == 1 { out(); file = FILENAME; count = 0 }
-index($0, "\\"type\\":\\"api-request") || index($0, "\\"type\\":\\"tool_result\\"") { next }
+$0 == "#grep failed" { bad = 1; next }
+{
+  if (file == "" || substr($0, 1, length(file) + 1) != file ":")
+    for (i = 1; i <= n; i++) if (substr($0, 1, length(F[i]) + 1) == F[i] ":") { out(); file = F[i]; count = 0; break }
+  $0 = substr($0, length(file) + 2)
+}
 !(index($0, "\\"type\\":\\"user\\"") || index($0, "\\"type\\":\\"assistant\\"") || index($0, "\\"type\\":\\"queued_command\\"") || index($0, "\\"subtype\\":\\"api_error\\"")) { next }
 index($0, "\\"isMeta\\":true") || index($0, "\\"isSidechain\\":true") || index($0, "\\"isCompactSummary\\":true") { next }
 index($0, "\\"type\\":\\"tool_use\\"") && !index($0, "\\"type\\":\\"text\\"") { next }
 all($0) { ring[count++ % M] = $0 }
-END { out() }' "$@"`;
+END { out(); exit bad }' "$p" "$k" "$@"`;
 const PER_FILE = 3, KEPT = 8;
 
 const BATCH = { files: 40, bytes: 40e6 };

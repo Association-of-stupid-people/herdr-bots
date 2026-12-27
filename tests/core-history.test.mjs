@@ -1,9 +1,9 @@
 // history.js: a bot's conversations, with the hard data: 500 chats, a 100 MB session, broken lines.
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdirSync, readFileSync, appendFileSync, utimesSync, existsSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync, appendFileSync, utimesSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { fake, reset, mod, makeBot } from "./support/harness.mjs";
+import { fake, reset, mod, makeBot, PASS } from "./support/harness.mjs";
 
 const H = await mod("bots/history.js");
 const S = await mod("bots/store.js");
@@ -119,6 +119,16 @@ test("a 100 MB conversation is searched in time, cut and exported without being 
   const forked = await H.fork(b, "c1", `${uid(2)}-0`);
   const copy = join(project(), `${(await S.listBots())[0].chats.find((c) => c.id === forked.chat).session}.jsonl`);
   assert.ok(existsSync(copy));
+});
+
+test("a search whose file can't be read says it looked at part", async () => {
+  const b = await scout([chat(1), chat(2)]);
+  write(1, [user(id(1), 1, "kim")]);
+  const gone = write(2, [user(id(2), 1, "kim")]);
+  // There when the chats are listed, gone when they are read.
+  fake.tools = { sh: (args) => { if (String(args[1]).includes("#grep failed")) rmSync(gone, { force: true }); return PASS; } };
+  const found = await H.search(b, "kim");
+  assert.deepEqual([found.partial, found.searched], [true, 0]);
 });
 
 test("a search can be left off between its steps, and says it looked at part", async () => {
