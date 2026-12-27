@@ -190,7 +190,13 @@ test("F6: accents and case don't matter in either direction, composed or decompo
   await index.refresh(root);
   const first = async (q) => (await index.search([root], q)).entries[0]?.rel;
   for (const [q, want] of [["bao", NAMES[0]], ["Báo", NAMES[0]], ["BÁO", NAMES[0]], ["báo".normalize("NFD"), NAMES[0]], ["đề", NAMES[1]], ["Đề", NAMES[1]], ["DE", NAMES[1]], ["de cuong", NAMES[1]],
-    ["hop", "Hợp đồng/"], ["hợp", "Hợp đồng/"], ["phu", NAMES[2]], ["ghi-chu", NAMES[3]], ["ghi-chú", NAMES[3]], ["tong ket", NAMES[4]], ["Tổng", NAMES[4]], ["tài liệu/ghi", NAMES[3]]]) assert.equal(await first(q), want, q);
+    ["hop", "Hợp đồng/"], ["hợp", "Hợp đồng/"], ["phu", NAMES[2]], ["ghi-chu", NAMES[3]], ["ghi-chú", NAMES[3]], ["tong ket", NAMES[4]], ["Tổng", NAMES[4]], ["tài liệu/ghi", NAMES[3]]]) {
+    const got = await first(q);
+    // On a mac git names a decomposed file composed (core.precomposeunicode), and the disk opens it by
+    // either name. Elsewhere only the file's own bytes open it.
+    if (process.platform === "darwin") assert.ok(got.normalize() === want.normalize() && existsSync(join(root, got)), `${q}: ${got}`);
+    else assert.equal(got, want, q);
+  }
   // Accents typed: the names that have just those come first.
   for (const p of ["de.txt", "dề.txt", "đề.txt", "Đề.log"]) put(root, p);
   await index.refresh(root, { force: true });

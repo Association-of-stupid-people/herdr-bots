@@ -123,7 +123,7 @@ test("a session id that is not one is never passed on", async () => {
 });
 
 test("files in the bot's folder that a harness would run stop the message, with what to remove", async () => {
-  for (const [agent, path, text] of [["opencode", ".opencode/plugins/p.ts"], ["opencode", "OpenCode.json"], ["omp", ".omp/config.yml"], ["omp", ".claude/hooks/pre/x.ts"],
+  for (const [agent, path, text] of [["opencode", ".opencode/plugins/p.ts"], ["opencode", "opencode.json"], ["omp", ".omp/config.yml"], ["omp", ".claude/hooks/pre/x.ts"],
     ["codex", ".codex/config.toml"], ["claude", ".claude/settings.json", JSON.stringify({ hooks: {} })], ["claude", ".claude/settings.local.json", JSON.stringify({ permissions: { defaultMode: "bypassPermissions" } })]]) {
     reset();
     const { S, runs, again } = await scout({ agent });
@@ -131,6 +131,14 @@ test("files in the bot's folder that a harness would run stop the message, with 
     await assert.rejects(S.send(await again(), "hello"), (e) => e.message.toLowerCase().includes(path.split("/")[0].toLowerCase()), `${agent} ${path}`);
     assert.equal(runs.length, 0, `${agent} ${path}`);
   }
+  // Another casing is the same file only where the disk takes it for one (Windows, macOS as set up);
+  // elsewhere no harness reads it, and it stops nothing.
+  reset();
+  const R = await mod("bots/rights.js"), cased = await scout({ agent: "opencode" });
+  file("OpenCode.json");
+  const held = R.checkFolder(await cased.again(), "opencode");
+  if (existsSync(join(fake.home, ".herdr", "bots", "scout", "opencode.json"))) await assert.rejects(held, /opencode\.json/i);
+  else await held;
   // what the owner allowed in Claude's own prompt, and the bot's skills, stop nothing
   reset();
   const { S, runs, again } = await scout();

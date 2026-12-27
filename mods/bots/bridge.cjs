@@ -27,6 +27,9 @@ function lockDown() {
   const sys = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
   const run = (exe, args) => execFileSync(path.join(sys, exe), args, { encoding: "utf8", windowsHide: true });
   const sid = /S-1-[\d-]+/.exec(run("whoami.exe", ["/user", "/fo", "csv", "/nh"]))[0];
+  // First back to what is inherited: entries of the folder's own would else stay (a newer Node's
+  // mkdir with this mode writes them, for SYSTEM and Administrators too; seen with 24.24).
+  run("icacls.exe", [dir, "/reset"]);
   run("icacls.exe", [dir, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`]);
 }
 

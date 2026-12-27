@@ -3,7 +3,7 @@
 import test, { after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
@@ -42,8 +42,9 @@ async function scout({ node = true } = {}) {
   if (WINDOWS) fake.env = { PATH: `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0;${process.env.PATH}` };
   fake.appHome = fileURLToPath(new URL("..", import.meta.url)).replaceAll("\\", "/").replace(/\/$/, "");
   const exe = (name) => ok(`${fake.bin.replaceAll("\\", "/")}/${name}.exe\r\n`);
-  fake.commands["where.exe"] = ([name]) => (name === "node" && node ? ok(`${process.execPath}\r\n`) : name === "hc" || name === "claude" ? exe(name) : { code: 1, stdout: "", stderr: "" });
+  fake.commands["where.exe"] = ([name]) => (name === "node" ? ok(`${process.execPath}\r\n`) : name === "hc" || name === "claude" ? exe(name) : { code: 1, stdout: "", stderr: "" });
   fake.commands.hc = core;
+  if (!node) fake.absent.add("node");
   const S = await mod("bots/store.js"), D = await mod("bots/drivers.js");
   const home = await makeBot("scout", { first: false });
   const [b] = await S.listBots();
@@ -172,6 +173,12 @@ test("output too large to keep leaves the files small enough to read", async () 
 
 test("only this user can read the bridge's files", async () => {
   const t = await scout();
+  // A newer Node's mkdir(0o700) writes the folder entries of its own, for Administrators among others:
+  // there before the bridge starts, they must be gone after it.
+  if (WINDOWS) {
+    mkdirSync(t.dir, { recursive: true });
+    execFileSync(`${process.env.SystemRoot}\\System32\\icacls.exe`, [t.dir.replaceAll("/", "\\"), "/grant", "*S-1-5-32-544:(OI)(CI)F"]);
+  }
   const id = await t.send("hello");
   await t.until(t.ended(id));
   if (!WINDOWS) return void assert.equal(statSync(t.dir).mode & 0o777, 0o700);

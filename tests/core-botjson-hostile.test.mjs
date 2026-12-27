@@ -1,10 +1,12 @@
 // bot.json is the bot's own to write. Whatever it puts there, Stop, Restart, lowering and deleting must
 // not fail, must end its own turns, and must never end another bot's.
-import test from "node:test";
+import { split } from "./support/parts.mjs";
 import assert from "node:assert/strict";
 import { fake, mod, makeBot } from "./support/harness.mjs";
 import { view } from "./ui-helpers.mjs";
 import { ok, programs } from "./support/programs.mjs";
+
+const test = split(3); // in parts side by side: a runner starts programs slowly
 
 const D = "2026-12-01T00:00:00";
 const OWN = { home: "ses_home", c1: "ses_side", "g-r1": "ses_room" };

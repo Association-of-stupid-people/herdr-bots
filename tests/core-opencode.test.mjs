@@ -19,7 +19,7 @@ async function world({ node = true, model = "", answers = () => undefined } = {}
   if (model) b.model = model;
   const sent = [], runs = [];
   programs("opencode", ...(node ? ["node"] : []));
-  if (!node) fake.commands["where.exe"] = ((was) => (args) => (args[0] === "node" ? no() : was(args)))(fake.commands["where.exe"]);
+  if (!node) fake.absent.add("node");
   fake.commands.opencode = (args) => {
     if (args[0] !== "api") return ok("2.0.16");
     const [, method, path] = args, data = args.includes("--data") ? JSON.parse(args[args.indexOf("--data") + 1]) : undefined;
@@ -648,8 +648,7 @@ test("OpenCode removed in the middle of a turn: the chat does not work for ever"
   await w.S.send(w.b, "one");
   w.wrote([["session.execution.started", {}]]);
   fake.terminals = [];
-  const was = fake.commands["where.exe"];
-  fake.commands["where.exe"] = (args) => (args[0] === "opencode" ? no() : was(args));
+  fake.absent.add("opencode");
   fake.commands.opencode = () => ({ code: 127, stdout: "", stderr: "opencode: not found" });
   // (The fake node would run a package that is not there.)
   fake.commands.node = (args) => (args.join(" ").includes("opencode") ? no("Cannot find module") : ok("v22.0.0"));

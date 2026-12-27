@@ -84,6 +84,7 @@ export function reset(options = {}) {
     after: null,           // run after each program and each file read, before the caller goes on
     tools: null,           // programs answered here, by name (inprocess.mjs)
     stubs: true,           // on Windows, where.exe names the fake hc and claude
+    absent: new Set(),     // programs this machine does not have, however they are looked for
     commands: {},          // name -> (args, options) => result, instead of spawning (also hc's)
     terminals: [], panes: [], spaces: [], agents: [], machines: [], knownAgents: [],
     focused: null, layout: null, props: {}, checking: false, pickFolder: null,
@@ -132,7 +133,9 @@ function programEnv() {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "PATH"));
   const git = join(env.ProgramFiles ?? "C:\\Program Files", "Git");
   const PATH = [fake.bin, join(git, "usr", "bin"), join(git, "cmd"), join(env.SystemRoot ?? "C:\\Windows", "System32")].join(delimiter);
-  return { ...env, PATH, USERPROFILE: fake.home, ...set };
+  // Under the runner TEMP stays its folder for Git's /tmp (tests/index.js says why).
+  const temp = process.env.HB_HOMES ? { TMP: process.env.TMP, TEMP: process.env.TEMP } : {};
+  return { ...env, PATH, USERPROFILE: fake.home, ...set, ...temp };
 }
 
 // Windows finds programs by .exe, so the fake hc and claude (sh scripts) are answered here:
@@ -173,11 +176,22 @@ function wrapped(command_, args) {
 }
 const handlerOf = (command_) => fake.commands[command_] ?? fake.tools?.[command_.split(/[\\/]/).at(-1).replace(/\.exe$/i, "")] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
 
+// What a call would find or run a program by: where.exe (Windows), the mod's "command -v" scripts
+// (Linux, macOS), or the path of one of the places an installer uses.
+function sought(command_, args) {
+  if (command_ === "where.exe") return args[0];
+  if (args[0] === "-c" && /command -v "?\$1/.test(String(args[1]))) return args[3];
+  return /[\\/]/.test(command_) ? command_.split(/[\\/]/).at(-1).replace(/\.(exe|cmd|bat)$/i, "") : null;
+}
+
 export function exec(command_, args = [], options = {}) {
   count("exec");
   fake.log.exec.push({ command: command_, args, options });
   return tracked(() => fake.after ? Promise.resolve(run()).then(async (r) => { await fake.after(); return r; }) : run());
   async function run() {
+    const name = sought(command_, args);
+    // Looked for: not found. Run by a path it was found at before: the code for no such program.
+    if (fake.absent.has(name)) return /[\\/]/.test(command_) ? { code: 127, stdout: "", stderr: `${name}: not found` } : undefinedProgram(name);
     // (A fake program answers for itself also when probe.js starts it through its wrapper.)
     const [program, ...rest] = wrapped(command_, args) ?? [];
     const wrappedFor = program && handlerOf(program);

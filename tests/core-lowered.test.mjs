@@ -1,6 +1,6 @@
 // The owner lowers a bot's mode while something of it is starting, runs, or cannot be ended. Another
 // window does the lowering, so it goes through a second bot object.
-import test from "node:test";
+import { split } from "./support/parts.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,6 +8,8 @@ import { fake, reset, mod, makeBot, idle, command } from "./support/harness.mjs"
 import { view } from "./ui-helpers.mjs";
 import { ok, programs } from "./support/programs.mjs";
 import { inProcess } from "./support/inprocess.mjs";
+
+const test = split(3); // in parts side by side: a runner starts programs slowly
 
 const json = (file) => JSON.parse(readFileSync(file, "utf8"));
 const put = (file, data) => { mkdirSync(join(file, ".."), { recursive: true }); writeFileSync(file, typeof data === "string" ? data : JSON.stringify(data)); };

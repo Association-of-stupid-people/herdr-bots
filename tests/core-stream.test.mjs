@@ -204,7 +204,7 @@ test("a Stop hook leaves the next turn, begun meanwhile, its batches", async () 
   const b = await bot("fin"), { show, stop } = await started(b), at = session(["p-1", "a1"], ["p-2"]);
   run(show, shown(at, "p-1", "m1", 0, "The first answer.\n", true));
   // It may start long after its turn: the queued one has written by the time it looks at anything.
-  const ending = running({ ...stop, args: [stop.args[0], `/usr/bin/sleep 4\n${stop.args[1]}`, ...stop.args.slice(2)] }, stopped(at, "p-1"));
+  const ending = running({ ...stop, args: [stop.args[0], `PATH=/usr/bin:/bin:$PATH sleep 4\n${stop.args[1]}`, ...stop.args.slice(2)] }, stopped(at, "p-1"));
   run(show, shown(at, "p-2", "m2", 0, "The queued one.\n"));
   run(show, shown(at, "p-2", "m2", 1, "It goes on.\n"));
   await ending;

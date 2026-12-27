@@ -18,6 +18,7 @@ const sandbox = (t) => {
 const envFor = (temp) => {
   const env = { ...process.env, TMPDIR: temp, TMP: temp, TEMP: temp };
   delete env.NODE_TEST_CONTEXT;
+  delete env.HB_HOMES;
   return env;
 };
 
@@ -95,6 +96,27 @@ test("a program the mod starts keeps its temp files in the fake home's folder", 
   const [used, home] = JSON.parse(run.out.trim());
   assert.ok(used.replaceAll("\\", "/").startsWith(home.replaceAll("\\", "/")), `${used} is under ${home}`);
   assert.deepEqual(readdirSync(temp), []);
+});
+
+test("the runner's shards are together all of the files, each in one", async (t) => {
+  const temp = sandbox(t), suite = sandbox(t);
+  const here = fileURLToPath(new URL(".", import.meta.url));
+  mkdirSync(join(suite, "tests", "support"), { recursive: true });
+  for (const name of ["index.js", "support/temps.mjs"]) cpSync(join(here, name), join(suite, "tests", name));
+  const all = Array.from({ length: 8 }, (_, i) => `f${i}.test.mjs`);
+  for (const name of all) writeFileSync(join(suite, "tests", name), "");
+  const run = (shard) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [join(suite, "tests", "index.js")], { env: { ...envFor(temp), HB_SHARD: shard }, stdio: ["ignore", "pipe", "pipe"] });
+    let text = "";
+    child.stdout.on("data", (d) => { text += d; });
+    child.stderr.on("data", (d) => { text += d; });
+    child.on("close", (status) => resolve({ status, ran: [...text.matchAll(/^Running (\S+)/gm)].map((m) => m[1]) }));
+  });
+  const parts = await Promise.all(["1/3", "2/3", "3/3"].map(run));
+  assert.deepEqual(parts.flatMap((p) => p.ran).sort(), all);
+  assert.deepEqual(parts.map((p) => p.status), [0, 0, 0]);
+  const wrong = await run("4/3");
+  assert.deepEqual([wrong.status === 0, wrong.ran], [false, []], "a part that isn't one runs nothing and fails");
 });
 
 test("the runner leaves nothing of a file it had to kill", async (t) => {

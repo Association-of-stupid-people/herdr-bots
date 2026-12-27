@@ -45,7 +45,12 @@ jobs:
           test ! -e "$HERDR_APP_HOME/mods/bots"
 
   # Two jobs, so that a failing test does not hide a failing installer, or the other way round.
+  # In three jobs: in one, a runner takes over ten minutes. tests/index.js deals the files out.
   windows-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -56,6 +61,8 @@ jobs:
         with:
           node-version: 24
       - run: node --test tests/
+        env:
+          HB_SHARD: ${{ matrix.shard }}/3
 
   windows-install:
     runs-on: windows-latest

@@ -2,7 +2,7 @@
 // the person does next, each word ends up sent once or back in its own chat's box. Files are real.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { deflateSync, crc32 } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
@@ -246,6 +246,8 @@ test("Enter while the menu is still looking does not send the half-typed message
 
 test("a picture's small copy is small, is per bot, and goes with the chip, the message and the chat", { skip: !shrinks }, async () => {
   const { b, cx, area, state, type, file, draw } = await composer();
+  // The mac's own shrinker: kept off the tests' PATH otherwise.
+  if (process.platform === "darwin") symlinkSync("/usr/bin/sips", join(fake.bin, "sips"));
   const thumbs = () => (existsSync(join(fake.appHome, "bot-thumbs")) ? readdirSync(join(fake.appHome, "bot-thumbs")) : []);
   const add = async (name) => { Composer.addFiles(state, [file(name, png(900, 600))], cx); await settle(cx); await state.thumbing; return state.draft.attachments.at(-1); };
   const one = await add("shot.png");

@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
-import { fake, reset, mod, makeBot } from "./support/harness.mjs";
+import { fake, reset, mod, makeBot, PASS } from "./support/harness.mjs";
 
 // (Sessions of their own for each test: where a session's file is stays known.)
 let tests = 0;
@@ -72,14 +72,15 @@ function slow() {
     return ok();
   };
   fake.commands = new Proxy(fake.commands, {
-    get: (all, name) => (/(^|[\\/])(sh|mkdir)(\.exe)?$/.test(String(name)) ? async (args) => {
+    get: (all, name) => (/(^|[\\/])(sh|mkdir)(\.exe)?$/.test(String(name)) ? (args) => (/command -v "?\$1/.test(String(args[1])) ? PASS : slowly(name, args)) : all[name]),
+  });
+  async function slowly(name, args) {
       seen.ran.push(`${String(name).split("/").pop()} ${String(args[1] ?? args[0]).replace(/\s+/g, " ").slice(0, 60)}`);
       seen.most = Math.max(seen.most, ++seen.running);
       await new Promise((r) => setTimeout(r, 20));
       seen.running--;
       return answer(name, args);
-    } : all[name]),
-  });
+  }
   return seen;
 }
 

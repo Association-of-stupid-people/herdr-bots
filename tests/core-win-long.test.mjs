@@ -141,8 +141,10 @@ test("an owner's post in a room and a bot's reply to it are kept whole", async (
     await G.post(g, `@Scout ${text(n)}`, all);
     same(await posted(), `@Scout ${text(n)}`, `post ${n}`);
   }
-  // Past what Windows takes on one command line, hc can't be given it: the room says so.
-  assert.match((await G.messages(g)).at(-1).text, /too long to send/);
+  // Past what Windows takes on one command line, hc can't be given it: the room says so. Linux and
+  // macOS take a line this long, so there it reaches the member.
+  if (W.IS_WINDOWS) assert.match((await G.messages(g)).at(-1).text, /too long to send/);
+  else assert.ok(prompt.includes(text(SIZES.at(-1))), "the member got the whole post");
 });
 
 test("a routine's result of any length is kept", async () => {
