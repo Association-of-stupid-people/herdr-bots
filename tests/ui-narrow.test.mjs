@@ -62,6 +62,23 @@ test("what would not keep a readable name is in the menu, and the open chat is a
   s.done();
 });
 
+test("the menu is as wide as its longest name needs, within a least and a most", async () => {
+  const wide = async (titles) => {
+    const s = await shown(900, { open: "home" });
+    s.v.bots = [{ ...s.v.bots[0], chats: titles.map((title, n) => ({ id: `c${n + 1}`, title, session: chats[0].session })) }];
+    fire(byId(s.draw(), "chat-more"), "on_click", {}, s.cx);
+    const w = call(byId(s.draw(), "chat-more-menu"), "w");
+    s.done();
+    return w;
+  };
+  const short = await wide(["Medium", "Large", "Dài", "Nặng", "Nữa", "Sáu", "Bảy"]);
+  const middle = await wide(["Large", "Dài", "Nặng", "Nữa", "Sáu", "Bảy", "Release notes of the week"]);
+  const long = await wide(["Large", "Dài", "Nặng", "Nữa", "Sáu", "Bảy", "A title that goes on and on, far past anything a menu could hold"]);
+  assert.equal(short, 160);
+  assert.ok(middle > short && middle < long, `${short} ${middle} ${long}`);
+  assert.equal(long, 320);
+});
+
 test("the row never asks for more than the bar has", async () => {
   for (const [width, zoom] of [[492, 1], [862, 1.5], [996, 1], [700, 1], [380, 1]]) {
     const s = await shown(width, { zoom, open: "c2" });

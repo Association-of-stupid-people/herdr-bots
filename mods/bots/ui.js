@@ -238,6 +238,8 @@ export function setupCard(v, t, where, agent = "claude") {
     .concat(small(`setup-check-${x.key}`, state.busy === "check" ? "Checking…" : "Check again", t, (cx) => v.recheck(cx)));
   const unreadText = !unread.length ? "" : unread[0].slug === "" ? unread[0].error
     : `Couldn't read ${unread.length === 1 ? `the bot “${unread[0].slug}”` : `${unread.length} bots`}: ${unread[0].error}`;
+  // The sidebar's row holds a few words: the rest is on the bot's page and on hover.
+  const unreadShort = !unread.length ? "" : unread[0].slug === "" ? unreadText : `Can't read ${unread.length === 1 ? `“${unread[0].slug}”` : `${unread.length} bots`}`;
   if (where === "rail") return [h_flex().id("setup-rail").h(24).flex_none().items_center().justify_center().cursor_pointer().text_color(ORANGE).font_bold()
     .tooltip([...problems.map(title), unreadText].filter(Boolean).join("\n")).on_click((_e, cx) => v.recheck(cx)).child("!")];
   const side = where === "side";
@@ -251,7 +253,7 @@ export function setupCard(v, t, where, agent = "claude") {
   // Such a bot has no row, so what it runs is stopped from here.
   const running = unread.filter((p) => p.slug && terminals().some((x) => x.state === "live" && x.labels?.bot === p.slug));
   if (unread.length) cards.push(h_flex().id("setup-unread").when(side && Boolean(unread[0].slug), (el) => el.cursor_pointer().on_click((_e, cx) => v.showBroken(unread[0].slug, cx))).flex_none().mx(side ? 8 : 0).mb(6).px(10).gap(6).h(PROBLEMS_ROW - 6).items_center().rounded(10).border_1().border_color(t.ansi1)
-    .text_size(11.5).text_color(t.ansi1).tooltip(unread.map((p) => `${p.slug}: ${p.error}`).join("\n")).child(div().flex_1().min_w(0).truncate().child(unreadText))
+    .text_size(11.5).text_color(t.ansi1).tooltip(unread.map((p) => `${p.slug}: ${p.error}`).join("\n")).child(div().flex_1().min_w(0).truncate().child(side ? unreadShort : unreadText))
     .children(running.map((p) => kitButton(`setup-stop-${p.slug}`, running.length > 1 ? `Stop ${p.slug}` : "Stop", t, (cx) => v.stopUnread(p.slug, cx), { size: "sm" }))));
   return cards;
 }

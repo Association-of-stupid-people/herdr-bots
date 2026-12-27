@@ -12,6 +12,7 @@ import { quick } from "./support/inprocess.mjs";
 quick();
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+const { lookSent } = await mod("bots/chatcomposer.js");
 const until = async (done) => { for (let i = 0; i < 300 && !done(); i++) await new Promise((r) => setTimeout(r, 50)); await idle(); };
 
 /** Scout's chat, after "look" was sent there with a picture and a file. */
@@ -34,7 +35,8 @@ async function sentOne() {
   await until(() => said.length === 1 && !v.box.box.going.size);
   const entry = v.box.sent.get("scout/home")?.[0];
   /** The conversation as it is read back: `items` of it, drawn. */
-  const read = (items) => { v.pending = []; v.items = items; v.loadedKey = v.chatKey(v.bot); return draw(); };
+  // (As a read of the chat does: the messages, then a look at what they were sent with.)
+  const read = (items) => { v.pending = []; v.items = items; v.loadedKey = v.chatKey(v.bot); lookSent(v.box, cx); return draw(); };
   return { ...m, entry, picture, notes, read };
 }
 const mine = (id, text, at) => ({ id, kind: "user", text, at });
@@ -122,4 +124,34 @@ test("New Home Chat takes the record to the conversation it keeps", async () => 
   v.selectChat("home", cx);
   await until(() => !v.box.sent.get("scout/home")?.length);
   assert.equal(v.box.sent.get("scout/home").length, 0, "and the new one starts without it");
+});
+
+test("a sent picture keeps its own name, cleaned", async () => {
+  const D = await mod("bots/drafts.js");
+  await makeBot("scout", { first: false });
+  const [b] = await (await mod("bots/store.js")).listBots();
+  const from = join(fake.home, "Ảnh [1] $(x).PNG").replace(/\\/g, "/");
+  writeFileSync(from, PNG);
+  const item = await D.attach(b, from, { draft: { attachments: [] } });
+  assert.match(item.path, /\/attachments\/image-\d+-\d+-[0-9a-f]{8}-Ảnh -1- -\(x\)\.png$/);
+  const [e] = await D.changeSent(b, "home", () => [{ at: 1, text: `[Image: ${item.path}]`, files: [{ path: item.path }] }]);
+  assert.equal(e.files[0].name, "Ảnh -1- -(x).png");
+  await D.discard(b, item);
+  assert.ok(!existsSync(item.path), "and it is still known as the app's own copy");
+});
+
+test("a path in the record that no message of the chat has is not looked at", async () => {
+  const { v, cx, entry, read } = await sentOne();
+  const file = join(fake.home, ".herdr", "bots-state", "scout", "sent-home.json");
+  const stray = "//nohost/share/x.png";
+  writeFileSync(file, JSON.stringify([{ at: entry.at, text: `never said\n[Image: ${stray}]`, files: [{ path: stray }] }, entry]));
+  v.selectChat("side", cx); await idle();
+  v.box.files.clear();
+  v.selectChat("home", cx);
+  await until(() => v.box.sent.get("scout/home")?.length === 2);
+  read([mine("m1", entry.text, entry.at)]);
+  lookSent(v.box, cx);
+  await until(() => v.box.files.size);
+  assert.ok(v.box.files.has(entry.files[1].path));
+  assert.ok(!v.box.files.has(stray), [...v.box.files.keys()].join(" "));
 });

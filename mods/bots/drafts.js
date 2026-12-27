@@ -24,7 +24,7 @@ export const PAUSE = 700;
 // What an image begins with, whatever it is named. ("BM" begins ordinary text too: a bitmap must say so.)
 const IMAGES = { png: /^89504e470d0a1a0a/, jpg: /^ffd8ff/, gif: /^47494638/, webp: /^52494646.{8}57454250/, bmp: /^424d/ };
 // The names this module gives its copies.
-const OWN = /^(image|pasted-text)-\d+-\d+-[0-9a-f]{8}\.(png|jpg|gif|webp|bmp|txt)$/;
+const OWN = /^(image|pasted-text)-\d+-\d+-[0-9a-f]{8}(-[\p{L}\p{M}\p{N} _.()-]+)?\.(png|jpg|gif|webp|bmp|txt)$/u;
 
 const slashes = (p) => String(p ?? "").replace(/\\/g, "/");
 const nameOf = (p) => slashes(p).replace(/\/+$/, "").split("/").pop();
@@ -66,7 +66,7 @@ function fromText(x) {
   let n = lines.length;
   for (let m; n > 0 && files.length < x.files.length && (m = FILE_LINE.exec(lines[n - 1])); n--) {
     const path = m[2], kind = m[1] === "Image" ? "image" : m[1] === "Pasted text" ? "paste" : x.files.some((f) => f?.path === path && f.kind === "folder") ? "folder" : "file";
-    files.unshift({ id: idOf(path), kind, path, name: kind === "paste" ? "Pasted text" : nameOf(path) });
+    files.unshift({ id: idOf(path), kind, path, name: kind === "paste" ? "Pasted text" : calledAs(path) });
   }
   return { at: x.at, text: x.text, words: lines.slice(0, n).join("\n").trim(), files };
 }
@@ -200,7 +200,11 @@ async function onto(draft, what, make) {
   } finally { coming.set(draft, coming.get(draft) - 1); }
 }
 const attachments = (b) => `${slashes(b.home)}/attachments`;
-const ownName = (kind, ext, now) => `${kind}-${now}-${++serial}-${uuid().slice(0, 8)}.${ext}`;
+const ownName = (kind, ext, now, stem = "") => `${kind}-${now}-${++serial}-${uuid().slice(0, 8)}${stem && `-${stem}`}.${ext}`;
+// The picture's own name, for the copy to carry: letters, digits and a few marks, never a folder's.
+const stemOf = (name) => [...name.replace(/\.[^.]*$/, "").replace(/[^\p{L}\p{M}\p{N} _.()-]/gu, "-")].slice(0, 40).join("").trim();
+// And back: what a copy is called, without what this module put before it.
+const calledAs = (path) => nameOf(path).replace(slashes(path).includes("/attachments/") ? /^image-\d+-\d+-[0-9a-f]{8}-(?=[^.])/ : "", "");
 
 /**
  * A file or folder as an attachment: checked, an image copied into the attachments folder, and put on
@@ -223,7 +227,7 @@ async function keep(b, path, now) {
   // One the bot already has is referred to: it has its owner.
   const theirs = [attachments(b), `${slashes(b.home)}/uploads`].some((dir) => from.startsWith(`${dir}/`)) && !from.split("/").includes("..");
   if (theirs) return { ...item, kind: "image" };
-  const to = `${attachments(b)}/${ownName("image", ext, now)}`;
+  const to = `${attachments(b)}/${ownName("image", ext, now, stemOf(item.name))}`;
   await exec("mkdir", ["-p", attachments(b)]);
   const copied = await exec("cp", ["--", from, to]);
   if (copied.code !== 0) throw new Error(copied.stderr.trim() || `Couldn't keep ${item.name}.`);

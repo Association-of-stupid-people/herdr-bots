@@ -24,6 +24,7 @@ import { fullOfAsk } from "./asks.js";
 import { isTrusting } from "./keeper.js";
 import { shares } from "./chatparts.js";
 import * as K from "./kit.js";
+import { time } from "./time.js";
 import { side } from "./home.js";
 import { renderRoom } from "./room.js";
 
@@ -64,7 +65,24 @@ function rightsBars(v, b, t) {
 }
 
 // A bot whose bot.json can't be read: which one, where the file is, and the two things to do.
+// Try again: reads anew, and says how it went. A read that fails again would else look like nothing done.
+function retry(v, p, cx) {
+  if (v.retried?.busy) return;
+  v.retried = { slug: p.slug, busy: true };
+  cx.notify();
+  cx.spawn(async (cx) => {
+    try {
+      await v.reload(cx);
+      if (v.bot) v.pick(v.sel, cx);
+    } finally {
+      v.retried = { slug: p.slug, at: Date.now() };
+      cx.notify();
+    }
+  });
+}
+
 function brokenBot(v, t, p) {
+  const tried = v.retried?.slug === p.slug ? v.retried : null;
   return v_flex().id("broken-bot").flex_1().min_w(0).h_full().items_center().justify_center().px(24)
     .child(v_flex().w_full().max_w(520).min_w(0).gap(10)
       .child(div().w_full().min_w(0).text_size(16).font_semibold().child(`Couldn’t read the bot “${p.slug}”`))
@@ -72,8 +90,9 @@ function brokenBot(v, t, p) {
       .child(div().id("broken-path").w_full().min_w(0).text_size(12).child(`${p.home}/bot.json`))
       .child(h_flex().gap(8).flex_wrap().pt(4)
         .child(button("broken-open", "Open folder", t, () => openPath(p.home)))
-        .child(button("broken-retry", "Try again", t, (cx) => cx.spawn(async (cx) => { await v.reload(cx); if (v.bot) v.pick(v.sel, cx); cx.notify(); }), true))
+        .child(button("broken-retry", tried?.busy ? "Trying…" : "Try again", t, (cx) => retry(v, p, cx), true))
         .when(v.inView, (el) => el.child(button("first-close", "Close", t, (cx) => v.leave(cx)))))
+      .when(Boolean(tried?.at), (el) => el.child(div().id("broken-still").text_size(12).text_color(t.ansi1).child(`Still can’t be read (tried ${time(tried.at)})`)))
       .child(div().w_full().min_w(0).text_size(11).text_color(t.dim).child(p.why)));
 }
 
@@ -146,6 +165,8 @@ const BROAD = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\uff00-\uff6
 const textWide = (s, px = 7) => [...String(s)].reduce((sum, c) => sum + (BROAD.test(c) ? 13 : px), 0);
 const READABLE = 8; // the letters of a name a tab keeps at the least
 const GAP = 3, ICON_BUTTON = 30, MORE = 92;
+// The "more" menu: its longest name or word, with the mark and the room around them.
+const menuWide = (items) => Math.min(320, Math.max(160, 54 + Math.max(...items.map((x) => Math.max(textWide(x.label), textWide(x.hint ?? "", 6))))));
 const labelled = (text) => 8 * 2 + 14 + 5 + textWide(text, 6.6);
 
 /** A tab's width with its whole name, and the least it is still read at. */
@@ -211,14 +232,15 @@ function strip(v, b, t, wide, width) {
       : `${b.name} keeps its soul and memory, but not this conversation.`, "newchatyes")
     : v.freshChat(b, cx));
   const marked = (st) => hidden.some((x) => st.includes(S.statusOf(b, x.c.id)));
+  const rest = hidden.map(({ c }) => {
+    const st = S.statusOf(b, c.id);
+    return { key: c.id, label: c.id === S.HOME ? b.name : c.title, icon: c.past ? "history" : "message-square",
+      ...(st === "blocked" ? { hint: "Needs your answer" } : st === "working" || st === "starting" ? { hint: "Working" } : {}) };
+  });
   const more = () => h_flex().id("chat-more-slot").flex_none().items_center().gap(4)
     .child(K.popMenu("chat-more", `${hidden.length} more`, t, {
-      menu: v.moreMenu, width: 320, say: `${hidden.length} more chats${marked(["blocked"]) ? ", one needs your answer" : marked(["working", "starting"]) ? ", one is working" : ""}`,
-      items: hidden.map(({ c }) => {
-        const st = S.statusOf(b, c.id);
-        return { key: c.id, label: c.id === S.HOME ? b.name : c.title, icon: c.past ? "history" : "message-square",
-          ...(st === "blocked" ? { hint: "Needs your answer" } : st === "working" || st === "starting" ? { hint: "Working" } : {}) };
-      }),
+      menu: v.moreMenu, width: menuWide(rest), say: `${hidden.length} more chats${marked(["blocked"]) ? ", one needs your answer" : marked(["working", "starting"]) ? ", one is working" : ""}`,
+      items: rest,
       onPick: (x, cx) => v.selectChat(x.key, cx),
     }))
     .when(marked(["blocked"]), (el) => el.child(div().id("chat-more-needs").size(6).rounded(3).flex_none().bg(ORANGE)))

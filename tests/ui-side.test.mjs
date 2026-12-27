@@ -168,7 +168,9 @@ test("setup is looked at again while something is missing", async () => {
 test("bot folders that can't be read are said", async () => {
   const { v, draw } = await view("sidebar");
   v.problems = [{ slug: "odd", error: "bot.json is not JSON" }];
-  assert.match(texts(draw()).join("\n"), /odd.*not JSON/);
+  const card = byId(draw(), "setup-unread");
+  assert.equal(texts(card)[0], "Can't read “odd”");
+  assert.match(card.$calls.find(([n]) => n === "tooltip")[1][0], /odd.*not JSON/);
 });
 
 // Every action is a control with a name, so the keyboard and a screen reader reach it.

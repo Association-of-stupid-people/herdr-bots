@@ -77,7 +77,7 @@ test("attachments: an image is checked and kept, anything else is referred to wh
   const b = await scout();
   const shot = await D.attach(b, file("My Shot.PNG", PNG), { draft: none() });
   assert.deepEqual([shot.kind, shot.stored, shot.size, shot.name], ["image", true, PNG.length, "My Shot.PNG"]);
-  assert.ok(shot.path.startsWith(`${b.home.replaceAll("\\", "/")}/attachments/image-`) && shot.path.endsWith(".png"));
+  assert.ok(shot.path.startsWith(`${b.home.replaceAll("\\", "/")}/attachments/image-`) && shot.path.endsWith("-My Shot.png"), shot.path);
   assert.deepEqual(readFileSync(shot.path), PNG);
   const same = await D.attach(b, shot.path, { draft: none() }); // one already kept isn't copied again, and has its owner
   assert.deepEqual([same.path, same.stored], [shot.path, false]);

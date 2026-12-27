@@ -41,7 +41,7 @@ import { Deck, feedTail, isLive } from "./cards.js";
 import { readAsks, readState, answer as answerAsk, requestKey } from "./asks.js";
 import { askState, askLeft } from "./chatasks.js";
 import { watch as watchTurn, asksQuestion, askIds } from "./opencode.js";
-import { composerState, openDraft, submit, holdWaiting, addFiles, addText, giveBack as intoBox } from "./chatcomposer.js";
+import { composerState, openDraft, submit, holdWaiting, lookSent, addFiles, addText, giveBack as intoBox } from "./chatcomposer.js";
 import { composerSays } from "./room.js";
 import { settingsSays, keepFile, keptFile, flushFiles } from "./files.js";
 import * as F from "./folders.js";
@@ -1322,7 +1322,7 @@ export default class Bots extends View {
     this.msg.set_auto_grow(1, 10);
     this.msg.on("submit", (e, cx) => { if (!e?.shift) this.sendMsg(cx); });
     // The box with its drafts, attachments and "@" and "/" menus (chatcomposer.js). It hears the typing.
-    this.box = composerState(cx, { area: this.msg, same: () => this.typedDrawn?.msg === this.typedSays("msg"), sources: () => this.menuSources() });
+    this.box = composerState(cx, { area: this.msg, said: () => [...this.items, ...this.pending], same: () => this.typedDrawn?.msg === this.typedSays("msg"), sources: () => this.menuSources() });
     (this.typedParts ??= new Set()).add("msg");
     this.modelMenu = menuState(cx); // the agent and model chip's
     this.replyMenu = menuState(cx); // who answers in a room
@@ -2343,12 +2343,14 @@ export default class Bots extends View {
             const said = [...items].reverse().find((i) => i.kind === "text");
             const last = shared("bots.last") ?? {};
             const text = said ? clip(said.text, 60) : "";
-            if (text && last[b.slug]?.text !== text) setShared("bots.last", { ...last, [b.slug]: { text, at: said.at || Date.now() } });
+            // (A side chat may have spoken since: opening an older Home Chat takes nothing back.)
+            if (text && last[b.slug]?.text !== text && (said.at || Date.now()) >= (last[b.slug]?.at ?? 0)) setShared("bots.last", { ...last, [b.slug]: { text, at: said.at || Date.now() } });
             setShared("bots.seen", { ...(shared("bots.seen") ?? {}), [b.slug]: Date.now() });
           }
           this.items = kept;
         }
         this.loadedKey = key; this.readError = null;
+        lookSent(this.box, cx);
         if (found) seek.read = true;
         else if (seek && !seek.began) this.readBack(b, chat, seek, cx);
         this.keepChat();
@@ -2385,6 +2387,7 @@ export default class Bots extends View {
         this.items = keepOlder(older, this.items, gapBefore, this.at.shown);
         seek.read = true;
         this.keepChat();
+        lookSent(this.box, cx);
       } else { this.seek = null; this.note = TOO_FAR; }
       cx.notify();
     });

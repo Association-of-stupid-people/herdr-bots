@@ -55,10 +55,10 @@ const NONE = newSheet();
  * `same()`: true when what the view draws of the typed words (is Send ready) hasn't changed, so that
  * plain typing draws nothing.
  */
-export function composerState(cx, { area, sources, same, drafts = createDrafts(), index = createFileIndex() }) {
+export function composerState(cx, { area, sources, same, said = () => [], drafts = createDrafts(), index = createFileIndex() }) {
   // Only while a menu is open does the box wear the context these are bound to: else its own keys work.
   if (!bound) { bound = true; cx.bind_keys(KEYS.map((k) => ({ keystroke: k, action: `${ACTION}${k}`, context: "BotsTypeahead > Input" }))); }
-  const state = { area, sources, same, drafts, index, boxes: new Map(), box: null, key: null, value: "", focused: false, seq: 0, order: new WeakMap(),
+  const state = { area, sources, same, said, drafts, index, boxes: new Map(), box: null, key: null, value: "", focused: false, seq: 0, order: new WeakMap(),
     menu: null, closed: null, asked: 0, preview: null, text: null, thumbs: new Map(), thumbing: Promise.resolve(), swept: false, sent: new Map(), files: new Map(), scroll: chipScroll(), width: 0,
     // What is on screen: the attachments waiting in the box, what to say there, whether it is still read.
     get draft() { return this.box?.sheet ?? NONE; },
@@ -308,21 +308,45 @@ function loadSent(state, box, cx) {
     const list = await readSent(b, chat);
     state.sent.set(id, list); // (none any more: a chat begun again)
     if (!list.length) return;
-    // The newest ones: a command line has its limit.
-    const files = [...new Map(list.flatMap((e) => e.files).map((f) => [f.path, f])).values()].slice(-LOOKED);
-    const app = appHome().replace(/\\/g, "/");
-    const pictures = files.filter((f) => f.kind === "image").slice(-SHOWN);
-    const r = await exec("sh", ["-c", LOOKS, "sh", ...files.map((f) => f.path), ...pictures.map((f) => `${app}/${thumbName(b, f)}`)]);
-    const there = r.stdout.split("\n").map((x) => x.trim() === "1");
-    if (r.code !== 0) return;
-    files.forEach((f, n) => state.files.set(f.path, { gone: !there[n], thumb: null }));
     cx.notify();
-    for (const [n, f] of pictures.entries()) {
-      const known = state.files.get(f.path), to = thumbName(b, f);
-      if (known.gone) continue;
-      try { if (there[files.length + n] || (await shrink(f.path, `${app}/${to}`))) { known.thumb = to; cx.notify(); } } catch {}
-    }
+    await look(state, box, cx, named(state, id));
   });
+}
+
+/** After a read of the chat: what its messages were sent with is looked at, what is new of it. */
+export function lookSent(state, cx) {
+  const box = state.box;
+  if (!box) return;
+  const files = named(state, box.id).filter((f) => !state.files.has(f.path));
+  if (files.length) cx.spawn((cx) => look(state, box, cx, files));
+}
+
+// The files of the records that a message of the chat has. A record that fits none says nothing, and
+// its paths are not so much as looked at: one someone wrote in could name another machine's share.
+function named(state, id) {
+  const list = state.sent.get(id);
+  if (!list?.length) return [];
+  const said = new Set(state.said().map((x) => x.text));
+  // The newest ones: a command line has its limit.
+  return [...new Map(list.filter((e) => said.has(e.text)).flatMap((e) => e.files).map((f) => [f.path, f])).values()].slice(-LOOKED);
+}
+
+async function look(state, box, cx, files) {
+  if (!files.length) return;
+  const { b } = box;
+  for (const f of files) if (!state.files.has(f.path)) state.files.set(f.path, { gone: false, thumb: null });
+  const app = appHome().replace(/\\/g, "/");
+  const pictures = files.filter((f) => f.kind === "image").slice(-SHOWN);
+  const r = await exec("sh", ["-c", LOOKS, "sh", ...files.map((f) => f.path), ...pictures.map((f) => `${app}/${thumbName(b, f)}`)]);
+  const there = r.stdout.split("\n").map((x) => x.trim() === "1");
+  if (r.code !== 0) return;
+  files.forEach((f, n) => state.files.set(f.path, { gone: !there[n], thumb: state.files.get(f.path)?.thumb ?? null }));
+  cx.notify();
+  for (const [n, f] of pictures.entries()) {
+    const known = state.files.get(f.path), to = thumbName(b, f);
+    if (known.gone) continue;
+    try { if (there[files.length + n] || (await shrink(f.path, `${app}/${to}`))) { known.thumb = to; cx.notify(); } } catch {}
+  }
 }
 
 function remove(state, a, cx) {

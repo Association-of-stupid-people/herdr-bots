@@ -154,7 +154,7 @@ test("a bot whose bot.json can't be read has a Stop on its notice while somethin
   fake.terminals = [...fake.terminals, term("clerk", "working", { chat: "home" })];
   await w.view.reload(w.cx);
   await idle();
-  assert.match(w.said(), /Couldn't read the bot “clerk”/);
+  assert.match(w.said(), /Can't read “clerk”/);
   assert.match(w.said(), /(^|\n)Stop(\n|$)/);
 });
 

@@ -58,3 +58,22 @@ test("the sidebar keeps the word, and a press opens the page", async () => {
   fire(card, "on_click", {}, cx);
   assert.equal(fake.shared.get("bots.pick")?.slug, "hong");
 });
+
+test("Try again shows that it is trying, and says when it fails again", async () => {
+  const { v, cx, draw } = await shown();
+  v.pick("hong", cx); await settle();
+  assert.ok(!texts(draw()).join("\n").includes("Still"));
+  fire(byId(draw(), "broken-retry"), "on_click", { stop_propagation() {} }, cx);
+  assert.ok(texts(byId(draw(), "broken-retry")).includes("Trying…"));
+  await settle();
+  const said = texts(draw()).join("\n");
+  assert.match(said, /Still can’t be read \(tried \d{1,2}:\d\d [AP]M\)/);
+  assert.ok(texts(byId(draw(), "broken-retry")).includes("Try again"));
+});
+
+test("the sidebar's card says it in words that fit", async () => {
+  const { draw } = await shown("sidebar");
+  const card = byId(draw(), "setup-unread");
+  assert.equal(texts(card)[0], "Can't read “hong”");
+  assert.match(card.$calls.find(([n]) => n === "tooltip")[1][0], /hong\/bot\.json/);
+});
