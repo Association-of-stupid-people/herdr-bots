@@ -44,11 +44,19 @@ const setup = (v, t) => setupCard(v, t, "view").map((card) => div().w_full().min
 function rightsBars(v, b, t) {
   const bar = (id, text, button) => h_flex().id(id).w_full().min_w(0).flex_none().px(K.SPACE.xl).pt(K.SPACE.sm).gap(K.SPACE.sm).items_center()
     .child(div().flex_1().min_w(0).text_size(K.TEXT.sm).text_color(K.tones(t).warn).child(text)).when(Boolean(button), (el) => el.child(button));
-  const note = S.rightsNote(b), stale = S.staleTerms(b), one = stale.length === 1;
+  const note = S.rightsNote(b), stale = S.staleTerms(b);
+  // A terminal that doesn't say its rights was started by the version before: they may well be the same.
+  const old = stale.filter((x) => !x.labels?.rights).length, other = stale.length - old;
+  const some = (n, one, many) => `${n === 1 ? "A terminal" : `${n} terminals`} of ${b.name} ${n === 1 ? one : many}.`;
+  const bars = [
+    ...(other ? [["rights-stale", some(other, "still runs with other rights than it has now", "still run with other rights than it has now")]] : []),
+    ...(old ? [["rights-old", some(old, "was started before the update", "were started before the update")]] : []),
+  ];
+  // One Restart for all of them, under the last line.
+  const restart = () => K.button("rights-restart", "Restart", t, (cx) => v.restartStale(b, cx), { size: "sm", say: `Restart ${b.name}'s terminals` });
   return [
     ...(note ? [bar("rights-note", note)] : []),
-    ...(stale.length ? [bar("rights-stale", `${one ? "A terminal" : `${stale.length} terminals`} of ${b.name} still ${one ? "runs" : "run"} with other rights than it has now.`,
-      K.button("rights-restart", "Restart", t, (cx) => v.act(cx, () => S.restartStale(b)), { size: "sm", say: `Restart ${b.name}'s terminals` }))] : []),
+    ...bars.map(([id, text], n) => bar(id, text, n === bars.length - 1 ? restart() : null)),
   ];
 }
 
@@ -500,7 +508,8 @@ function chat(v, b, t) {
   ];
   // (A model's own name may hold a ":".)
   const choose = ({ key }, cx) => {
-    if (key === "harness:") return v.pickHarness(b, cx);
+    // (A menu is no control that asks for a dialog, so where the keyboard goes back to is said here.)
+    if (key === "harness:") { K.holdPlace(v.hung, v.msg); return v.pickHarness(b, cx); }
     const at = key.indexOf(":"); v.configure(b, { [key.slice(0, at)]: key.slice(at + 1) }, cx);
   };
   return v_flex().id("chat-column").flex_1().min_h(0)

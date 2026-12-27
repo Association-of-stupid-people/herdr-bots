@@ -2234,6 +2234,7 @@ export default class Bots extends View {
     else if (what === "fresh") this.freshChat(b, cx, more);
     else if (what === "agent") this.configure(b, { agent: more, ...(this.switchTo === more && this.switchModel ? { model: this.switchModel } : {}) }, cx);
     else if (what === "lower") this.configure(b, { permission: more }, cx, true);
+    else if (what === "restart") this.restartStale(b, cx, this.restartNamed);
     else if (what !== "bot") return;
     else if (this.role === "panel") this.remove(b, cx);
     else this.act(cx, async () => { await Trash.deleteBot(b, stamp()); if (shared("bots.shown") === slug) { setShared("bots.shown", null); if (viewOpen()) closeView(); } });
@@ -2820,6 +2821,17 @@ export default class Bots extends View {
     cx.notify();
   }
 
+  // Ends what still runs with other rights (panel.js). What is at work would be cut off, so that is
+  // asked about first; `named`: the ones at work the owner has already agreed to end.
+  restartStale(b, cx, named = []) {
+    const ends = S.staleTerms(b), atWork = (t) => ["working", "starting", "blocked"].includes(S.statusAt(t));
+    const busy = ends.filter(atWork).map((t) => t.address);
+    if (!busy.some((a) => !named.includes(a))) return this.act(cx, () => S.restartStale(b));
+    this.restartNamed = busy;
+    const list = ends.map((t) => `${S.termName(b, t)}${atWork(t) ? " (at work)" : ""}`).join(", ");
+    this.confirm(b, `Restart ${b.name}’s terminals?`, `This ends ${list}. Work under way is cut off; a chat goes on with your next message.`, "restartyes");
+  }
+
   shutModels() { if (this.modelMenu) this.modelMenu.open = false; }
   // The models the bot's agent offers, asked when its menu is first opened.
   loadModels(b, cx) {
@@ -2896,10 +2908,10 @@ export default class Bots extends View {
 
   peek(address) { run("terminal.peek", { terminal: address }); }
 
-  // Asks first, then does `command` ("deleteyes", "newchatyes", "switchyes" or "loweryes", `to` the agent or mode) to what
+  // Asks first, then does `command` ("deleteyes", "newchatyes", "switchyes", "loweryes" or "restartyes", `to` the agent or mode) to what
   // was asked about: the bot, and the chat in view now, whatever is in view when it is answered.
   confirm(b, title, detail, command, to) {
-    const [what, more] = { deleteyes: ["bot"], newchatyes: ["fresh", this.chat], switchyes: ["agent", to], loweryes: ["lower", to] }[command];
+    const [what, more] = { deleteyes: ["bot"], newchatyes: ["fresh", this.chat], switchyes: ["agent", to], loweryes: ["lower", to], restartyes: ["restart"] }[command];
     sureDialog(this, { title, detail }, what, more ? `${b.slug}~${more}` : b.slug);
   }
 

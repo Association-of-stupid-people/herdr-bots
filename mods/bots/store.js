@@ -1105,7 +1105,7 @@ async function endTurns(b, how, spare) {
   if (bad.length) throw new Error(`${done.find((d) => d.status === "rejected").reason.message} (${bad.map((c) => c.title).join(", ")})`);
 }
 const chatTerms = (b) => termsOf(b).filter((t) => !t.labels?.worker);
-const termName = (b, t) => (t.labels?.worker ? `worker ${t.labels.worker}` : t.labels?.run ? "a scheduled run" : chatOf(b, t.labels?.chat ?? HOME).title);
+export const termName = (b, t) => (t.labels?.worker ? `worker ${t.labels.worker}` : t.labels?.run ? "a scheduled run" : chatOf(b, t.labels?.chat ?? HOME).title);
 // Ends every one of them, whatever fails for one; then what is left is named, after `before`.
 async function endEach(b, terms, before = null, end = signal) {
   const left = [];

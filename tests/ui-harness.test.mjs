@@ -186,3 +186,22 @@ test("the dialog is no taller than the window", async () => {
   try { N.harnessDialog({ id: "x", slug: "scout" }); } finally { globalThis.window = was; }
   assert.equal(fake.log.openOverlay.at(-1).height, 476);
 });
+
+test("opened from the chip above the composer, the dialog gives the keyboard back to the message box", async () => {
+  const { v, cx, draw } = await view("view");
+  machine();
+  await makeBot("scout", { first: false, name: "Scout" });
+  const S = await mod("bots/store.js");
+  v.bots = await S.listBots(); v.sel = "scout"; v.chat = "home"; v.itemsBy.scout = []; v.workersBy.scout = []; v.purpose.scout = "";
+  draw();
+  v.modelMenu.open = true;
+  const item = walk(draw()).find((e) => e.$on.on_click && texts(e).join("") === "Harness and model…");
+  assert.ok(item, "the menu's item");
+  fire(item, "on_click", { stop_propagation() {} }, cx);
+  assert.equal(fake.log.openOverlay.at(-1).props.role, "harness");
+  v.msg.focused = false;
+  for (const wake of fake.waiting.splice(0)) wake("back"); // the dialog is gone
+  await idle();
+  draw(); cx.tick(30);
+  assert.ok(v.msg.focused);
+});

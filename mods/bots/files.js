@@ -231,7 +231,7 @@ function factRows(v, b, t, facts) {
 }
 
 // ---- Settings ----
-// Agent and model first, then what it may do, what it says, what runs by itself, what it has, and what
+// Harness and model first, then what it may do, what it says, what runs by itself, what it has, and what
 // deletes it last.
 
 export function settingsTab(v, b, t) {

@@ -51,6 +51,11 @@ test("every module the view is handed to calls it by a name the check above read
   assert.ok(seen.includes("sureDialog") && seen.includes("renderSidebar") && seen.length > 8, seen.join(" "));
 });
 
+test("the view has one method of each name: a second one takes the first one's place, and says nothing", () => {
+  const names = [...source["main.js"].matchAll(/^  (?:async |static )?([A-Za-z_]\w*)\([^)]*\) \{/gm)].map((m) => m[1]);
+  assert.deepEqual(names.filter((n, at) => names.indexOf(n) !== at), []);
+});
+
 test("no module puts a field where the view has a method", () => {
   const methods = new Set([...source["main.js"].matchAll(/^  (?:async |static )?([A-Za-z_]\w*)\([^)]*\) \{/gm)].map((m) => m[1]));
   assert.ok(methods.has("slow") && methods.has("confirm"));
