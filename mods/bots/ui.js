@@ -222,8 +222,9 @@ export const setupHeight = (v) => setupProblems(v).length * SETUP_ROW + (v.probl
  * card of a fixed height each), "rail" (a mark), else the full card of the bot view and New bot.
  * `v` (main.js) does what the buttons say.
  */
-export function setupCard(v, t, where) {
-  const problems = setupProblems(v), state = v.setup ?? {};
+export function setupCard(v, t, where, agent = "claude") {
+  // A bot on another harness needs neither Claude Code nor its sign-in.
+  const problems = setupProblems(v).filter((x) => agent === "claude" || (x.key !== "claude" && !x.signIn)), state = v.setup ?? {};
   const unread = v.problems ?? [];
   if (!problems.length && !unread.length) return [];
   const title = (x) => (x.signIn ? "Claude Code isn't signed in" : x.path ? `${x.name} needs an update` : `${x.name} is missing`);

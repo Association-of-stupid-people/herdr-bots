@@ -44,6 +44,8 @@ const dialog = (spec) => { stepOut(); openOverlay(spec); };
 export const newBotDialog = (template, offer) => dialog({ mod: "bots", props: { role: "new", template: template ?? null, offer: offer ?? null }, kind: "dialog", width: 520 });
 // A dialog with a list has a size of its own, less where the window is smaller.
 const within = (width, height) => { const s = windowSize(); return { width: Math.min(width, Math.floor(s.width) - 24), height: Math.min(height, Math.floor(s.height) - 24) }; };
+/** A bot's harness and model: `props` { id (the answer's), slug }. */
+export const harnessDialog = (props) => dialog({ mod: "bots", props: { role: "harness", ...props }, kind: "dialog", ...within(520, 560) });
 /** `at`: the template picked when it opens. */
 export const templatesDialog = (at) => dialog({ mod: "bots", props: { role: "templates", ...(at ? { at } : {}) }, kind: "dialog", ...within(920, 620) });
 /** Finds a bot, chat, item or action. */
@@ -98,13 +100,13 @@ export const confirmDialog = (spec) => dialog({ mod: "bots", props: { role: "con
 // was cancelled or closed leaves nothing that a later Confirm could set off.
 /** Asks before something destructive. `asker`: the view that will act (`answered`). */
 export function sureDialog(asker, { title, detail }, what, id) {
-  asker.asking = Math.random().toString(36).slice(2, 10);
-  confirmDialog({ title, detail, command: { name: `bots.yes-${asker.asking}-${what}-${id}`, args: {} } });
+  asker.confirmWord = Math.random().toString(36).slice(2, 10);
+  confirmDialog({ title, detail, command: { name: `bots.yes-${asker.confirmWord}-${what}-${id}`, args: {} } });
 }
 /** `c` as the yes to what this copy asked: { what, id }; else null. */
 export function answered(asker, c) {
   const [, once, what, id] = /^yes-([a-z0-9]+)-([a-z]+)-(.+)$/.exec(c) ?? [];
-  if (!once || once !== asker.asking) return null;
-  asker.asking = null;
+  if (!once || once !== asker.confirmWord) return null;
+  asker.confirmWord = null;
   return { what, id };
 }

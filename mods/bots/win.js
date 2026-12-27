@@ -114,7 +114,7 @@ const lastLine = (text) => String(text ?? "").trim().split("\n").pop().trim();
 // (tools a profile adds to PATH, like ~/.opencode/bin). A profile may block, so it has a limit.
 async function findUnix(name) {
   const h = home();
-  const places = [`${h}/.local/bin`, `${h}/.claude/local`, `${h}/.opencode/bin`, `${h}/.npm-global/bin`, "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"];
+  const places = [`${h}/.local/bin`, `${h}/.claude/local`, `${h}/.opencode/bin`, `${h}/.npm-global/bin`, `${h}/.bun/bin`, `${h}/.local/share/pnpm`, `${h}/Library/pnpm`, "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"];
   const here = await settle("sh", ["-c", 'p=$(command -v "$1") && { printf "%s\\n" "$p"; exit 0; }; shift; for f in "$@"; do [ -f "$f" ] && [ -x "$f" ] && { printf "%s\\n" "$f"; exit 0; }; done; exit 1', "sh", name, ...places.map((d) => `${d}/${name}`)]);
   if (here.code === 0 && isAbsolute(lastLine(here.stdout))) return lastLine(here.stdout);
   if (!/^[\w.+-]+$/.test(name)) return null;
@@ -136,7 +136,7 @@ function windowsPlaces(name) {
   if (name === "node") return ["C:/Program Files/nodejs/node.exe", `${local}/Programs/nodejs/node.exe`];
   // the native installers' places first, npm's shim last
   return [`${h}/.local/bin/${name}.exe`, `${h}/.claude/local/${name}.exe`, `${h}/.opencode/bin/${name}.exe`,
-    `${local}/Microsoft/WinGet/Links/${name}.exe`, `${h}/scoop/shims/${name}.exe`, npm];
+    `${local}/Microsoft/WinGet/Links/${name}.exe`, `${h}/scoop/shims/${name}.exe`, `${h}/.bun/bin/${name}.exe`, `${local}/pnpm/${name}.cmd`, npm];
 }
 
 // Where npm's packages keep the program their `.cmd` runs, under the shim's folder. The platform

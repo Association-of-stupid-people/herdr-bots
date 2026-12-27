@@ -4,6 +4,7 @@
 import { exec, find, platform, powershell, IS_WINDOWS } from "./win.js";
 import { home, appHome, readTextFile, writeTextFile } from "herdr";
 import { put, saveMeta, isoNow, removedDir } from "./store.js";
+import { newRights } from "./rights.js";
 import { root, slugify, soulStarter, MEMORY_STARTER } from "./bot.js";
 
 // The first of base, base-2, base-3… that was never a bot's: no folder under the bots root, whatever
@@ -96,6 +97,7 @@ export async function createBot(spec, bots) {
       if (r.code !== 0) throw new Error(`Couldn't copy the old bot's files: ${r.stderr.trim() || "cp failed"}`);
     }
     if (spec.picture) await exec("cp", [`${appHome()}/${spec.picture}`, `${dir}/avatar.png`]);
+    await newRights(slug, meta); // what it may do is kept by the app; bot.json only shows it
     await make(`${dir}/bot.json`, JSON.stringify(meta, null, 2) + "\n");
     return slug;
   });
@@ -153,6 +155,7 @@ export async function importPackage(path, bots) {
       JSON.stringify({ name: s.name, cron: s.cron, prompt: String(s.prompt ?? ""), ...(s.runs_in ? { runs_in: s.runs_in } : {}), ...(s.react ? { react: true } : {}), enabled: false }, null, 2) + "\n");
     let picture = null;
     if ((await exec("test", ["-f", `${home_}/avatar.png`])).code === 0) { try { picture = await makePicture(`${home_}/avatar.png`, slug); } catch {} }
+    await newRights(slug, { agent: from.agent || "claude" });
     await make(`${home_}/bot.json`, JSON.stringify({ name, agent: from.agent || "claude", avatar: picture ? "image" : from.avatar ?? "mascot:A1", color: from.color ?? "#b3dbf4",
       ...(from.outfit ? { outfit: from.outfit } : {}), ...(picture ? { picture } : {}), created: new Date().toISOString(), first: true,
       kick: "You were brought over from a package: your soul, skills and notes came with you, and your schedules arrived turned off. In your first reply, say in one line what you are for, then ask whether to turn each schedule on.", imported: isoNow() }, null, 2) + "\n");

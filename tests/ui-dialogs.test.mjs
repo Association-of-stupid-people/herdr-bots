@@ -65,7 +65,7 @@ test("New bot: every choice is a control, and Template hands over to the lasting
   const { view, draw, cx } = await dialog({ role: "new", template: "pr" });
   let el = draw();
   assert.equal(view.fName.value(), "Pull request review");
-  for (const id of ["new-pic", "new-agent", "new-model", "new-effort", "new-perm", "skill-check", "to-templates", "cancel", "create"]) assert.ok(byId(el, id), id);
+  for (const id of ["new-pic", "new-harness", "new-effort", "new-perm", "skill-check", "to-templates", "cancel", "create"]) assert.ok(byId(el, id), id);
   press(el, "skill-check", cx);
   assert.ok(view.skillsOff.has("check"));
   press(el, "new-pic", cx);
@@ -83,7 +83,7 @@ test("Templates: a row picks, and using one or a blank bot is asked of the lasti
   const two = [TEMPLATE, { ...TEMPLATE, id: "bug", name: "Bug investigation" }];
   const { view, draw, cx } = await dialog({ role: "templates" }, { templates: two });
   press(draw(), "tpl-bug", cx);
-  assert.equal(view.at, "bug");
+  assert.equal(view.tplAt, "bug");
   press(draw(), "tpl-use", cx);
   press(draw(), "tpl-blank", cx);
   assert.deepEqual([ran(), fake.log.openOverlay], [["bots.newfrom-bug", "bots.new"], []]);

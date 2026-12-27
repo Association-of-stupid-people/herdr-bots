@@ -4,6 +4,7 @@
 //   const S = await mod("bots/store.js");
 import "./register.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fake, idle } from "./herdr.mjs";
 import { createContext } from "./gpui.mjs";
@@ -25,6 +26,12 @@ export async function makeBot(slug, meta = {}) {
   await writeFile(join(dir, "bot.json"), JSON.stringify({ name: slug[0].toUpperCase() + slug.slice(1), agent: "claude", created: "2026-01-01T00:00:00", ...meta }));
   await writeFile(join(dir, "SOUL.md"), `# ${slug}\n\nA test bot.\n`);
   await writeFile(join(dir, "MEMORY.md"), "# Memory\n");
+  // Made as the app makes one: once it has taken the bots over, a new one comes with its rights.
+  const state = join(fake.home, ".herdr", "bots-state");
+  if (existsSync(join(state, "rights-adopted"))) {
+    await mkdir(join(state, slug), { recursive: true });
+    await writeFile(join(state, slug, "rights.json"), JSON.stringify({ agent: "claude", model: "", effort: "", ...meta, permission: meta.permission ?? "edits" }));
+  }
   return dir;
 }
 

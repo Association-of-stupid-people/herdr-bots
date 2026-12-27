@@ -17,11 +17,13 @@ import { MASCOTS, TILES, QUICK, ic, picture, lookOf, isDark, copyWorked, setupCa
 import { TEXT, SPACE, RADIUS, HEIGHT, tones, button, textField, dropdown, listRow, field, chip, menuState, menuList, dialogState, dialogFrame, loadingState, emptyState, windowSize } from "./kit.js";
 import { openPanel, openRoom, menuRows } from "./nav.js";
 import { faces } from "./side.js";
+import * as H from "./harness.js";
+import { initPicker, look, pickerFrame, modelsIn } from "./harnessview.js";
 import { pickerRows } from "./pictures.js";
 import { dayTime, upcoming } from "./time.js";
 import { SCREENS, initScreen, drawScreen } from "./screens.js";
 
-export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "confirm", ...SCREENS];
+export const DIALOGS = ["new", "templates", "menu", "ask", "snooze", "group", "review", "hand", "importapp", "confirm", "harness", ...SCREENS];
 const close = () => closeOverlay(props()?.overlay);
 // Closed with nothing else taking over: the view that opened it takes the keyboard back. A dialog that
 // leads somewhere (a new bot's chat, a room, the next dialog) uses `close`.
@@ -60,7 +62,7 @@ export function snoozePresets(now = new Date(), week = false) {
 // ---- starting each role ----
 
 // Where the keyboard starts: a field's state, else nowhere in particular.
-const FIRST = { new: "fName", templates: "search", ask: "text", group: "gName" };
+const FIRST = { new: "fName", templates: "search", ask: "text", group: "gName", harness: "hq" };
 
 export function initDialog(v, cx) {
   const role = v.role, p = props() ?? {};
@@ -77,20 +79,21 @@ export function initDialog(v, cx) {
   initFields(v, cx, role, p);
   const first = v[FIRST[role]];
   v.dlg = dialogState(cx, { focus: role === "confirm" ? "frame" : first });
-  for (const x of [v.fName, v.fAbout, v.pic?.hex, v.search, v.text, v.date, v.time, v.gName, v.gFilter, v.goal, v.iName, v.iReply]) if (x?.on) watch(v, x);
+  for (const x of [v.fName, v.fAbout, v.pic?.hex, v.hq, v.search, v.text, v.date, v.time, v.gName, v.gFilter, v.goal, v.iName, v.iReply]) if (x?.on) watch(v, x);
 }
 
 function initFields(v, cx, role, p) {
   if (role === "new") initNew(v, cx);
+  else if (role === "harness") initHarness(v, cx);
   else if (role === "templates") {
-    v.list = []; v.category = "all"; v.at = null; v.catMenu = menuState(cx);
+    v.list = []; v.category = "all"; v.tplAt = null; v.catMenu = menuState(cx);
     v.search = InputState.new({ placeholder: "Search templates", value: "" });
     v.search.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
-    v.loading = true;
+    v.listing = true;
     cx.spawn(async (cx) => {
-      try { v.list = (await v.templates()).templates; v.at = (v.list.find((x) => x.id === p.at) ?? v.list[0])?.id ?? null; }
-      finally { v.loading = false; cx.notify(); }
+      try { v.list = (await v.templates()).templates; v.tplAt = (v.list.find((x) => x.id === p.at) ?? v.list[0])?.id ?? null; }
+      finally { v.listing = false; cx.notify(); }
     });
     cx.timer.after(400, (cx) => cx.notify()); cx.timer.after(1200, (cx) => cx.notify());
   } else if (role === "ask") {
@@ -106,46 +109,46 @@ function initFields(v, cx, role, p) {
     v.time = InputState.new({ placeholder: "HH:MM", value: "09:00" });
     v.date.on("change", (_e, cx) => cx.notify()); v.time.on("change", (_e, cx) => cx.notify());
   } else if (role === "group") {
-    v.picked = []; v.group = null; v.busy = false; v.all = [];
+    v.members = []; v.group = null; v.busy = false; v.all = [];
     v.gName = InputState.new({ placeholder: "Name your group", value: "" });
     v.gName.on("change", (_e, cx) => { v.named = true; cx.notify(); });
     v.gFilter = InputState.new({ placeholder: "Filter bots", value: "" });
     v.gFilter.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
-    v.loading = true;
+    v.listing = true;
     cx.spawn(async (cx) => {
       try {
         v.all = await S.listBots(); for (const b of v.all) v.purpose[b.slug] = await S.purposeOf(b);
         if (p.group) {
           v.group = (await G.listGroups()).find((g) => g.id === p.group) ?? null;
-          if (v.group) { v.picked = v.group.members.filter((s) => v.all.some((b) => b.slug === s)); v.gName.set_value(v.group.name); v.named = true; }
+          if (v.group) { v.members = v.group.members.filter((s) => v.all.some((b) => b.slug === s)); v.gName.set_value(v.group.name); v.named = true; }
           else v.note = "This group is gone. Close this and pick another.";
         }
       } catch (e) { v.note = `Couldn't read your bots: ${e?.message ?? e}`; }
-      v.loading = false;
+      v.listing = false;
       cx.notify();
     });
     cx.timer.after(400, (cx) => cx.notify()); cx.timer.after(1200, (cx) => cx.notify());
   } else if (role === "review") {
     v.tidy = null; v.row = null; v.who = null; // `bot` is the view's own getter
     if (checking()) return;
-    v.loading = true;
+    v.listing = true;
     cx.spawn(async (cx) => {
       try {
         v.who = (await S.listBots()).find((b) => b.slug === p.slug) ?? null;
         if (v.who) { v.tidy = await W.tidyState(v.who); v.row = (await M.history(v.who)).find((r) => r.id === v.tidy?.historyId) ?? null; }
       } catch (e) { v.note = `Couldn't read the tidy-up: ${e?.message ?? e}`; }
-      v.loading = false;
+      v.listing = false;
       cx.notify();
     });
   } else if (role === "hand") {
     v.all = []; v.to = p.space?.bot ?? null; v.space = spaces().find((s) => s.active)?.id ?? spaces()[0]?.id ?? null; v.busy = false; v.spaceMenu = menuState(cx);
     v.goal = InputState.new({ placeholder: "e.g. get it merged by Friday", value: "" });
     if (checking()) return;
-    v.loading = true;
+    v.listing = true;
     cx.spawn(async (cx) => {
       try { v.all = await S.listBots(); } catch (e) { v.note = `Couldn't read your bots: ${e?.message ?? e}`; }
-      v.loading = false;
+      v.listing = false;
       if (!v.to) v.to = v.all[0]?.slug ?? null;
       cx.notify();
     });
@@ -170,8 +173,30 @@ function renderConfirm(v, t) {
 }
 
 export function renderDialog(v, t) {
-  const drawn = { confirm: renderConfirm, new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport, find: drawScreen, automations: drawScreen, chats: drawScreen }[v.role](v, t);
+  const drawn = { confirm: renderConfirm, new: renderNew, templates: renderTemplates, menu: renderMenu, ask: renderAsk, snooze: renderSnooze, group: renderGroup, review: renderReview, hand: renderHand, importapp: renderImport, harness: renderHarness, find: drawScreen, automations: drawScreen, chats: drawScreen }[v.role](v, t);
   return drawn.opacity(v.arrived ? 1 : 0).transition("opacity", QUICK);
+}
+
+// ---- Harness and model ----
+
+/** A bot's harness and model, picked from its settings or its composer; the panel takes the answer. */
+function initHarness(v, cx) {
+  v.picks = null; // the bot it is for
+  const slug = props()?.slug; // read now: after a wait the props may be another copy's
+  initPicker(v, cx);
+  if (checking()) return;
+  cx.spawn(async (cx) => {
+    try { v.picks = (await S.listBots()).find((b) => b.slug === slug) ?? null; } catch {}
+    cx.notify();
+  });
+}
+function renderHarness(v, t) {
+  const b = v.picks;
+  return pickerFrame(v, t, {
+    agent: b ? S.agentOf(b) : null, model: b?.model ?? "",
+    detail: b ? `Another harness starts new conversations: those so far stay with ${S.agentName(S.agentOf(b))}. Soul, memory, items and automations carry over.` : null,
+    onPick: (pick) => answer(pick), onClose: () => dismiss(), state: v.dlg, focused: v.focused === v.hq,
+  });
 }
 
 // ---- New bot ----
@@ -180,7 +205,7 @@ function initNew(v, cx) {
   if (!checking()) cx.spawn(async (cx) => { v.taken = await takenFolders(); cx.notify(); });
   const p = props() ?? {};
   v.agents = ["claude"]; v.busy = false; v.template = null; v.offer = p.offer ?? null; v.models = {}; v.picking = false; v.pic = {};
-  v.form = { agent: "claude", model: "", effort: "", permission: "edits", mascot: MASCOTS[Math.floor(Math.random() * MASCOTS.length)], color: TILES[0][1], outfit: "", image: null };
+  v.form = { agent: "claude", model: "", effort: "", permission: "", mascot: MASCOTS[Math.floor(Math.random() * MASCOTS.length)], color: TILES[0][1], outfit: "", image: null };
   v.skillsOff = new Set();
   v.menus = { agent: menuState(cx), model: menuState(cx), effort: menuState(cx), perm: menuState(cx) };
   v.fName = InputState.new({ placeholder: "Name", value: v.offer?.name ?? "" });
@@ -191,6 +216,8 @@ function initNew(v, cx) {
   v.fAbout.on("change", (_e, cx) => cx.notify());
   v.pic.hex = InputState.new({ placeholder: "#rrggbb", value: "" });
   v.pic.hex.on("change", (_e, cx) => cx.notify());
+  v.harnessPage = false;
+  initPicker(v, cx, { look: false });
   if (checking()) return;
   v.fName.focus();
   // The picture is drawn once it has loaded: look again shortly after opening.
@@ -226,9 +253,10 @@ function create(v, cx) {
   cx.spawn(async (cx) => {
     try {
       const f = v.form, tp = v.template, all = tp ? await v.templates() : null;
-      const slug = await createBot({ name: v.fName.value(), about: v.fAbout.value(), agent: f.agent, model: f.model, effort: f.effort, permission: f.permission === "edits" ? "" : f.permission,
+      const slug = await createBot({ name: v.fName.value(), about: v.fAbout.value(), agent: f.agent, model: f.model, effort: f.effort, permission: savedMode(f),
         mascot: f.mascot, color: f.color, outfit: f.outfit, picture: f.image, template: tp, templates: all, skills: tp ? (tp.skills ?? []).filter((s) => !v.skillsOff.has(s)) : [] }, v.bots);
       if (v.offer) { const by = v.bots.find((b) => b.slug === v.offer.by); if (by) { try { await W.dropOffer(by, v.offer.id); } catch {} } }
+      await H.remember(f.agent, f.model, S.put).catch(() => {});
       openPanel({ slug }, v.fName.value().trim()); // its view starts it: a bot marked `first` greets when first shown
       close();
       return;
@@ -238,15 +266,29 @@ function create(v, cx) {
   });
 }
 
+// Claude's own default is left unsaid, as before. Elsewhere what the form showed is written down.
+const savedMode = (f) => (f.agent === "claude" ? (f.permission === "edits" ? "" : f.permission) : H.modeOf(f, f.agent) ?? "");
+
+// The harness page takes the form's place, and hands the keyboard back when it goes.
+function harnessPage(v, cx) { v.harnessPage = true; look(v, cx); v.hq.focus(); cx.notify(); }
+function formAgain(v, cx) { v.harnessPage = false; v.fName.focus(); cx.notify(); }
+
 function renderNew(v, t) {
+  if (v.harnessPage) return pickerFrame(v, t, {
+    agent: v.form.agent, model: v.form.model, fit: 440, state: v.dlg, focused: v.focused === v.hq,
+    onClose: (cx) => formAgain(v, cx),
+    onPick: ({ agent, model }, cx) => {
+      if (agent !== v.form.agent) Object.assign(v.form, { effort: "", permission: "" });
+      Object.assign(v.form, { agent, model });
+      formAgain(v, cx);
+    },
+  });
   const f = v.form, name = v.fName.value().trim(), tp = v.template;
-  const models = v.models[f.agent] ?? S.AGENTS[f.agent]?.models ?? [["", "Default"]], efforts = S.AGENTS[f.agent]?.efforts ?? null;
+  const efforts = S.AGENTS[f.agent]?.efforts ?? null;
+  const row = v.hrows.find((r) => r.key === f.agent);
+  const picked = [S.agentName(f.agent), (row ? modelsIn(row) : S.AGENTS[f.agent]?.models ?? [["", "Default"]]).find(([id]) => id === f.model)?.[1] ?? (f.model || "Default")].join(" · ");
+  const mode = H.modeOf(f, f.agent);
   const skills = tp?.skills ?? [], on = skills.filter((s) => !v.skillsOff.has(s)).length;
-  const pickAgent = (key, cx) => {
-    f.agent = key; f.model = ""; f.effort = "";
-    if (!v.models[key]) cx.spawn(async (cx) => { try { v.models[key] = await S.modelsOf(key); } catch {} cx.notify(); });
-    cx.notify();
-  };
   const change = (cx) => { v.picking = !v.picking; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); };
   const choose = (id, caption, menu, options, value, pick) => div().flex_1().min_w(160)
     .child(field(t, caption, dropdown(id, options, value, t, pick, { menu, fill: true, label: caption })));
@@ -278,13 +320,16 @@ function renderNew(v, t) {
         return button(`skill-${s}`, s, t, (cx) => { if (off) v.skillsOff.delete(s); else v.skillsOff.add(s); cx.notify(); },
           { size: "sm", icon: off ? "circle" : "check", selected: !off, say: `Skill ${s}, ${off ? "off" : "on"}` });
       }))] : []),
-      pair(choose("new-agent", "Runs with", v.menus.agent, v.agents.map((key) => [key, S.agentName(key)]), f.agent, pickAgent),
-        ...(S.AGENTS[f.agent] != null ? [choose("new-model", "Model", v.menus.model, models, f.model, set("model"))] : [])),
-      pair(...(efforts ? [choose("new-effort", "Effort", v.menus.effort, efforts, f.effort, set("effort"))] : []),
-        choose("new-perm", "Permission", v.menus.perm, S.PERMISSIONS.map(([key, text, hint]) => [key, text, hint]), f.permission, set("permission"))),
+      // The harness and its model are picked from what this computer has; only the modes that can be held are offered.
+      pair(div().flex_1().min_w(160).child(field(t, "Harness and model",
+        button("new-harness", picked, t, (cx) => harnessPage(v, cx), { say: `Harness and model: ${picked}` }))),
+        ...(efforts ? [choose("new-effort", "Effort", v.menus.effort, efforts, f.effort, set("effort"))] : [])),
+      ...(mode != null ? [pair(choose("new-perm", "Permission", v.menus.perm,
+        S.PERMISSIONS.filter(([key]) => H.modesOf(f.agent).includes(key)).map(([key, text, hint]) => [key, text, f.agent === "claude" ? hint : undefined]), mode, set("permission")))] : []),
+      ...(f.agent !== "claude" ? [words(t, H.modeWords(f.agent, mode, S.agentName(f.agent)))] : []),
       words(t, `Runs on this computer. Folder: ~/.herdr/bots/${name ? folderFor(name, v.taken) : "{name}"}`),
       ...(v.note ? [problem(t, v.note)] : []),
-      ...setupCard(v, t, "new"),
+      ...setupCard(v, t, "new", f.agent),
     ],
     lead: button("to-templates", "Template", t, () => replaceWith("templates"), { kind: "ghost" }),
     actions: [cancel("cancel", t), button("create", "Create", t, (cx) => create(v, cx), { kind: "primary", loading: v.busy })],
@@ -297,12 +342,12 @@ function renderTemplates(v, t) {
   const CATS = [["all", "All"], ["coding", "Coding"], ["releases", "Releases & CI"], ["support", "Support & triage"], ["planning", "Planning & docs"], ["ops", "Ops"], ["personal", "Personal assistant"]];
   const typed = v.search.value().trim(), q = typed.toLowerCase();
   const list = v.list.filter((x) => (v.category === "all" || x.category === v.category) && (!q || x.name.toLowerCase().includes(q) || x.line.toLowerCase().includes(q)));
-  const cur = list.find((x) => x.id === v.at) ?? list[0] ?? null;
+  const cur = list.find((x) => x.id === v.tplAt) ?? list[0] ?? null;
   const use = (x) => replaceWith(`newfrom-${x.id}`);
   const blank = () => replaceWith("new");
   const face = (x, size) => picture(MASCOTS.includes(x.mascot) ? x.mascot : MASCOTS[0], TILES[Math.max(0, MASCOTS.indexOf(x.mascot)) % 8][1], size);
   const part = (title, text) => v_flex().w_full().gap(SPACE.hair).child(div().text_size(TEXT.xs).font_semibold().text_color(tones(t).sub).child(title)).child(div().w_full().min_w(0).text_size(TEXT.sm).child(text));
-  const nothing = v.loading ? loadingState(t, { rows: 6, height: 44, id: "tpl-loading" })
+  const nothing = v.listing ? loadingState(t, { rows: 6, height: 44, id: "tpl-loading" })
     : emptyState(t, { id: "tpl-none", icon: "search", title: typed ? `No templates match “${typed}”` : "No templates here.",
       actions: typed ? [button("tpl-blank-for", `Blank bot for “${typed.slice(0, 30)}”`, t, blank, { kind: "primary" }),
         button("tpl-clear", "Clear search", t, (cx) => { v.search.set_value(""); v.search.focus(); cx.notify(); })] : [] });
@@ -311,7 +356,7 @@ function renderTemplates(v, t) {
     tools: [button("tpl-blank", "Blank bot", t, blank)],
     top: [div().flex_1().min_w(180).child(entry(v, "tpl-search", v.search, t, { icon: "search", label: "Search templates" })),
       div().w(200).flex_none().child(dropdown("tpl-cat", CATS, v.category, t, (key, cx) => { v.category = key; cx.notify(); }, { menu: v.catMenu, fill: true, label: "Category" }))],
-    body: list.length ? list.map((x) => listRow(`tpl-${x.id}`, t, { leading: face(x, 32), title: x.name, sub: x.line, selected: cur?.id === x.id, onPress: (cx) => { v.at = x.id; cx.notify(); } })) : [nothing],
+    body: list.length ? list.map((x) => listRow(`tpl-${x.id}`, t, { leading: face(x, 32), title: x.name, sub: x.line, selected: cur?.id === x.id, onPress: (cx) => { v.tplAt = x.id; cx.notify(); } })) : [nothing],
     aside: cur ? { width: Math.min(320, Math.floor(windowSize().width * 0.42)), children: [
       h_flex().w_full().gap(SPACE.sm).items_center().child(face(cur, 44)).child(div().flex_1().min_w(0).text_size(TEXT.lg).font_semibold().child(cur.name)),
       words(t, cur.firstChat),
@@ -373,13 +418,13 @@ function renderSnooze(v, t) {
 
 function renderGroup(v, t) {
   const edit = Boolean(v.group), q = v.gFilter.value().trim().toLowerCase();
-  const picked = v.picked.map((s) => v.all.find((b) => b.slug === s)).filter(Boolean);
+  const picked = v.members.map((s) => v.all.find((b) => b.slug === s)).filter(Boolean);
   const suggestion = picked.length >= 2 ? G.suggestName(picked) : "", name = v.gName.value().trim();
   // Saved members first, then new picks in the order they were picked.
   const rows = [...v.all].filter((b) => !q || b.name.toLowerCase().includes(q)).sort((a, b) => (edit ? Number(v.group.members.includes(b.slug)) - Number(v.group.members.includes(a.slug)) : 0));
   const changed = !edit || name !== v.group.name || picked.length !== v.group.members.length || picked.some((b) => !v.group.members.includes(b.slug));
   const hint = picked.length < (edit ? 1 : 2) ? (edit ? "Pick a bot" : "Pick 2 or more bots") : !name ? "Name the group" : "";
-  const lost = edit && v.group.reply?.kind === "bot" && !v.picked.includes(v.group.reply.bot) ? v.all.find((b) => b.slug === v.group.reply.bot) : null;
+  const lost = edit && v.group.reply?.kind === "bot" && !v.members.includes(v.group.reply.bot) ? v.all.find((b) => b.slug === v.group.reply.bot) : null;
   const save = (cx) => {
     if (hint || v.busy || !changed) return;
     v.busy = true; v.note = null;
@@ -411,12 +456,12 @@ function renderGroup(v, t) {
         .child(div().flex_1().child("Members")).child(div().child(`${picked.length} picked`)))
       .when(v.all.length > 10, (el) => el.child(entry(v, "group-filter", v.gFilter, t, { icon: "search", label: "Filter bots" })))],
     body: [
-      ...(v.loading ? [loadingState(t, { rows: 3, height: 44, id: "group-loading" })] : []),
+      ...(v.listing ? [loadingState(t, { rows: 3, height: 44, id: "group-loading" })] : []),
       rows.map((b) => {
-        const on = v.picked.includes(b.slug);
+        const on = v.members.includes(b.slug);
         return listRow(`group-${b.slug}`, t, { leading: picture(lookOf(b), 30), title: b.name, sub: v.purpose[b.slug] || " ", selected: on,
           trailing: on ? ic("check", 14, t.accent) : undefined, reserve: 20, say: `${b.name}, ${on ? "picked" : "not picked"}`,
-          onPress: (cx) => { v.picked = on ? v.picked.filter((s) => s !== b.slug) : [...v.picked, b.slug]; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); } });
+          onPress: (cx) => { v.members = on ? v.members.filter((s) => s !== b.slug) : [...v.members, b.slug]; cx.timer.after(300, (cx) => cx.notify()); cx.notify(); } });
       }),
       ...(lost ? [words(t, `Removing ${lost.name} changes Replies to Only when mentioned.`)] : []),
       ...(v.note ? [problem(t, v.note)] : []),
@@ -452,7 +497,7 @@ function renderReview(v, t) {
   };
   return frame(v, "bots-review", t, {
     title: "Last night’s tidy-up", fit: 360,
-    detail: v.loading ? "Loading…" : v.tidy?.last ? `${b?.name ?? ""} · ${dayTime(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : "It hasn’t tidied yet.",
+    detail: v.listing ? "Loading…" : v.tidy?.last ? `${b?.name ?? ""} · ${dayTime(v.tidy.last)} · ${v.tidy.changes ?? 0} ${v.tidy.changes === 1 ? "change" : "changes"}` : "It hasn’t tidied yet.",
     body: [
       ...(s ? [...group("Learned from chats", (s.learned ?? []).map(strip)), ...group("Tidied", tidied)] : []),
       ...(s && !(s.learned ?? []).length && !tidied.length ? [words(t, "Nothing needed changing.")] : []),
@@ -503,7 +548,7 @@ function renderHand(v, t) {
     body: [
       field(t, "Space", all.length ? dropdown("hand-space", all.map((s) => [s.id, s.name]), v.space ?? "", t, (key, cx) => { v.space = key; cx.notify(); }, { menu: v.spaceMenu, fill: true, label: "Space" })
         : words(t, "No space is open.")),
-      div().text_size(TEXT.xs).font_semibold().text_color(tones(t).sub).child(v.loading ? "Bot · Loading…" : "Bot"),
+      div().text_size(TEXT.xs).font_semibold().text_color(tones(t).sub).child(v.listing ? "Bot · Loading…" : "Bot"),
       v.all.map((b) => listRow(`hand-${b.slug}`, t, { leading: picture(lookOf(b), 24), title: b.name, selected: v.to === b.slug, reserve: 20,
         trailing: v.to === b.slug ? ic("check", 14, t.accent) : undefined, say: `${b.name}, ${v.to === b.slug ? "picked" : "not picked"}`,
         onPress: (cx) => { v.to = b.slug; cx.notify(); } })),

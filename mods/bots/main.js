@@ -27,7 +27,7 @@ import { sawNow } from "./context.js";
 import { CLEAR, FADE, QUICK, clip, setOutfits, hhmm, iconButton, copyWorked, setupProblems, LEAD, EARLIER, FOOT_SHORT } from "./ui.js";
 import * as Env from "./env.js";
 import { trustFor } from "./trust.js";
-import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, handDialog, importDialog, sureDialog, answered, automationsDialog } from "./nav.js";
+import { hasView, viewOpen, closeView, openPanel, openRoom, newBotDialog, templatesDialog, menu, askDialog, snoozeDialog, groupDialog, handDialog, importDialog, sureDialog, answered, automationsDialog, harnessDialog } from "./nav.js";
 import { renderSidebar, botUndo, heightOf, face, lineOf, matchOf, nestedCount, snapshot, ROW, SUB } from "./side.js";
 import { hangIn, hangState, hangLet, menuIn, menuState, comeBack, handBack } from "./kit.js";
 import * as G from "./groups.js";
@@ -138,7 +138,7 @@ export default class Bots extends View {
     this.idle = {}; this.was = {}; this.wasChat = {}; this.running = {};
     if (this.role === "sidebar") {
       setShared("bots.sidebar", shared("layout"));
-      cx.timer.every(500, (cx) => { this.fit(cx); this.askKinds(cx); }); // the section grows and shrinks with what it shows
+      cx.timer.every(500, (cx) => { this.step("fit", () => this.fit(cx)); this.step("askKinds", () => this.askKinds(cx)); }); // the section grows and shrinks with what it shows
       cx.timer.every(2000, (cx) => cx.spawn((cx) => this.refreshFolders(cx))); // the file is outside the watched folder
       this.listen(cx);
     }
@@ -167,7 +167,7 @@ export default class Bots extends View {
     // Messages waiting their turn, and the one copy that sends them and keeps permission hooks waiting.
     this.queue = createQueue({ send: (b, text, chat, opts) => this.sendTo(b, text, chat, opts) });
     this.keeper = startKeeper(cx, { rank: this.role === "sidebar" ? 2 : 1, bots: () => this.bots, queue: this.queue });
-    cx.timer.every(2000, (cx) => { if (this.leads()) { this.watchBots(cx); this.autoTrust(cx); } });
+    cx.timer.every(2000, (cx) => { if (this.leads()) { this.step("watchBots", () => this.watchBots(cx)); this.step("autoTrust", () => this.autoTrust(cx)); } });
   }
 
   // An error line: the panel and the dialogs draw it; the sidebar has no place for one, so there it is a notification.
@@ -178,18 +178,30 @@ export default class Bots extends View {
   }
   // One notification for a text, not one each time it comes back: failures can take turns.
   say(text) {
-    const said = (this.said ??= new Map()), now = Date.now();
-    for (const [k, at] of said) if (now - at >= SAY_AGAIN) said.delete(k);
-    if (said.has(text)) return;
-    said.set(text, now);
+    const told = (this.notified ??= new Map()), now = Date.now();
+    for (const [k, at] of told) if (now - at >= SAY_AGAIN) told.delete(k);
+    if (told.has(text)) return;
+    told.set(text, now);
     notify({ title: text, level: "error" });
   }
   // What the owner asked for didn't work: said even if it said so before. A missing tool also looks again.
   failed(prefix, e, cx) {
     const text = `${prefix}${e?.message ?? e}`;
-    this.said?.delete(text); this.note = text;
+    this.notified?.delete(text); this.note = text;
     if (e?.tool) this.missing = { tool: e.tool, text }; // the line goes when setup finds it (afterSetup)
     if (e?.tool && cx) this.checkSetup(cx, true);
+  }
+
+  // One step of a look. One that throws is logged (once, until it works again) and keeps none of the
+  // others from running: a timer's error is shown nowhere.
+  step(name, work) {
+    try { work(); this.broken?.delete(name); }
+    catch (e) {
+      const said = `${e?.message ?? e}`;
+      this.broken ??= new Map();
+      if (this.broken.get(name) !== said) console.log(`bots: ${name} failed: ${said}\n${e?.stack ?? ""}`);
+      this.broken.set(name, said);
+    }
   }
 
   /** One of a kind at a time. One that hangs stops counting after `ms`; `mine()` tells it its result is too late. */
@@ -1241,7 +1253,7 @@ export default class Bots extends View {
     // Where Home and an open item are scrolled: a key on a row out of sight only brings it back.
     this.homeScroll = ScrollHandle.new(); this.itemScroll = ScrollHandle.new();
     this.setScroll = ScrollHandle.new(); this.factScroll = ScrollHandle.new(); this.histScroll = ScrollHandle.new();
-    this.setMenus = Object.fromEntries(["set-agent", "set-model", "set-effort", "set-perm", "set-tidy", "set-stale", "set-look-every"].map((id) => [id, menuState(cx)]));
+    this.setMenus = Object.fromEntries(["set-effort", "set-perm", "set-tidy", "set-stale", "set-look-every"].map((id) => [id, menuState(cx)]));
     // gpui leaves the keyboard nowhere when the control that has it goes away, and Tab then does
     // nothing: what takes its own control away gives it to the panel first.
     this.bodyFocus = cx.focus_handle(); this.hung = hangState(cx, this.bodyFocus);
@@ -1395,15 +1407,18 @@ export default class Bots extends View {
 
   // Four times a second: picks from the sidebar, and stepping aside when the person goes elsewhere.
   quick(cx) {
-    if (Date.now() - (this.publishedAt ?? 0) > 20000) this.publishView();
-    if (this.noteText && !this.note) { this.noteText = null; cx.notify(); }
-    const at = this.room ? this.roomAt : this.at;
-    if (placed(at)) cx.notify(); // a reader's place is back where they left it
-    if (look(at)) cx.notify();
-    // A follower the layout left short of the end (the newest lines under the composer) is taken back.
-    if (catchUp(at)) cx.notify();
+    this.step("publishView", () => { if (Date.now() - (this.publishedAt ?? 0) > 20000) this.publishView(); });
+    this.step("note", () => { if (this.noteText && !this.note) { this.noteText = null; cx.notify(); } });
+    this.step("place", () => {
+      const at = this.room ? this.roomAt : this.at;
+      if (placed(at)) cx.notify(); // a reader's place is back where they left it
+      if (look(at)) cx.notify();
+      // A follower the layout left short of the end (the newest lines under the composer) is taken back.
+      if (catchUp(at)) cx.notify();
+    });
     const justOpened = this.inView && !this.wasOpen;
-    if (this.inView) {
+    this.step("view", () => {
+      if (!this.inView) return;
       const open = shared("bots.view") === true, f = focused();
       if (open && f) {
         const key = `${f.space}|${f.tab}`;
@@ -1417,13 +1432,20 @@ export default class Bots extends View {
       this.wasOpen = open;
       // Shown again without a pick: it comes in here.
       if (open && justOpened && !this.anim && !this.leaving) this.enter(cx);
-    }
-    this.takeAnswer(cx);
+    });
+    this.step("takeAnswer", () => this.takeAnswer(cx));
     // A read back that Herdr cut off ends in no code of its own.
-    if (this.seek?.began && !this.seek.read && Date.now() - this.seek.began > HANG.load) { this.seek = null; this.note = TOO_FAR; cx.notify(); }
-    const ran = shared("bots.ran");
-    if (ran && ran.at !== this.ranAt) { this.ranAt = ran.at; this.reload(cx, new Map([[ran.slug, new Set()]])); }
-    this.followFile(cx);
+    this.step("seek", () => { if (this.seek?.began && !this.seek.read && Date.now() - this.seek.began > HANG.load) { this.seek = null; this.note = TOO_FAR; cx.notify(); } });
+    this.step("ran", () => {
+      const ran = shared("bots.ran");
+      if (ran && ran.at !== this.ranAt) { this.ranAt = ran.at; this.reload(cx, new Map([[ran.slug, new Set()]])); }
+    });
+    this.step("followFile", () => this.followFile(cx));
+    this.step("pick", () => this.takePick(justOpened, cx));
+  }
+
+  // A pick from the sidebar, or from a search.
+  takePick(justOpened, cx) {
     const pick = shared("bots.pick");
     if (!pick || pick.n === this.pickN) return;
     const fresh = Date.now() - pick.n < 15000;
@@ -1633,18 +1655,35 @@ export default class Bots extends View {
 
   // Every second and a half: what the shown bot's agents ask in their terminals, and its conversation.
   slow(cx) {
-    const again = this.greetAgain;
-    if (again && Date.now() >= again.at && this.sel === again.slug && this.bot) {
+    this.step("greet", () => {
+      const again = this.greetAgain;
+      if (!again || Date.now() < again.at || this.sel !== again.slug || !this.bot) return;
       this.greetAgain = null;
       const b = this.bot;
       cx.spawn(async (cx) => { await this.greet(b, cx); this.loadChat(cx); cx.notify(); });
-    }
+    });
     if (this.room) { this.slowRoom(cx); return; }
     const b = this.bot;
     if (!b) return;
-    this.readQueue(b, this.chat, cx); // another window may have sent or queued
-    this.readMeter(b, cx);
-    const st = S.statusOf(b, this.chat);
+    this.step("readQueue", () => this.readQueue(b, this.chat, cx)); // another window may have sent or queued
+    this.step("readMeter", () => this.readMeter(b, cx));
+    // (st: undefined when it can't be told; nothing is then judged by it. reading: until the screens
+    // were looked at, a mark of what they ask stays.)
+    let st, reading = true;
+    this.step("status", () => { st = S.statusOf(b, this.chat); });
+    this.step("terminals", () => {
+      reading = this.readScreens(b, cx);
+    });
+    this.step("readDock", () => this.readDock(cx, [[b, this.askers(b)]]));
+    this.step("askKinds", () => this.askKinds(cx)); // what the Home panel says each one waits for
+    this.step("askMark", () => this.markAsk(b, reading));
+    if (st !== undefined) this.step("settleSent", () => this.settleSent(b, st, cx));
+    this.step("lateRead", () => this.lateRead(b, cx));
+    if (st !== undefined) this.step("loadChat", () => this.readAgain(st, cx));
+  }
+
+  // What the bot's agents ask on their screens. True while one is being read.
+  readScreens(b, cx) {
     const live = new Set();
     let reading = false;
     for (const t of this.askers(b)) {
@@ -1673,8 +1712,11 @@ export default class Bots extends View {
       });
     }
     for (const a of Object.keys(this.asks)) if (!live.has(a)) delete this.asks[a];
-    this.readDock(cx, [[b, this.askers(b)]]);
-    this.askKinds(cx); // what the Home panel says each one waits for
+    return reading;
+  }
+
+  // The mark beside the shown bot: what it asks that its terminals' status doesn't count.
+  markAsk(b, reading) {
     // Blocked terminals are counted by their status already (needs()).
     const quiet = this.askers(b).filter((t) => S.statusAt(t) === "blocked").map((t) => t.address);
     const n = Object.keys(this.asks).filter((a) => !quiet.includes(a)).length, was = shared("bots.ask");
@@ -1682,13 +1724,18 @@ export default class Bots extends View {
     // Its own mark stays while a terminal is still being read, and a view out of sight leaves others' alone.
     if (n && (was?.slug !== b.slug || was?.n !== n)) setShared("bots.ask", { slug: b.slug, n });
     else if (!n && was && (was.slug === b.slug ? !reading : !this.inView || viewOpen())) setShared("bots.ask", null);
-    this.settleSent(b, st, cx);
+  }
+
+  lateRead(b, cx) {
     // A read that never comes back is said where the conversation would be. Its time counts from when
     // this conversation was first seen unread: a new session under the chat starts afresh.
     const key = this.chatKey(b);
     if (this.loadedKey === key) this.unreadFrom = null;
     else if (this.unreadFrom?.key !== key) this.unreadFrom = { key, since: Date.now() };
     else if (this.readError?.key !== key && Date.now() - this.unreadFrom.since > HANG.load) { this.readError = { key, text: "Reading the conversation is taking long. Herdr keeps trying." }; cx.notify(); }
+  }
+
+  readAgain(st, cx) {
     // (A read just made for a write does for this one: only the time it has worked is drawn, and not
     // right after the view was, which showed it.)
     if (this.followed && ["working", "starting", "blocked"].includes(st) && st === this.lastSt && !this.pending.length && Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) {
@@ -1989,10 +2036,18 @@ export default class Bots extends View {
   slowRoom(cx) {
     const g = this.group;
     if (!g) return;
-    this.showRoomBox(cx);
-    this.readDock(cx, this.roomAskers(g));
+    this.step("showRoomBox", () => this.showRoomBox(cx));
+    this.step("readDock", () => this.readDock(cx, this.roomAskers(g)));
+    this.step("lateRead", () => this.lateRoom(g, cx));
+    this.step("room", () => this.tickRoom(g, cx));
+  }
+
+  lateRoom(g, cx) {
     const key = `room:${g.id}`;
     if (this.roomAt.loadedKey !== key && this.roomError?.key !== key && this.roomSince && Date.now() - this.roomSince > HANG.load) { this.roomError = { key, text: "Reading the room is taking long. Herdr keeps trying." }; cx.notify(); }
+  }
+
+  tickRoom(g, cx) {
     const turn = this.take(`room-${g.id}`, HANG.room);
     if (!turn) return;
     cx.spawn(async (cx) => {
@@ -2177,7 +2232,7 @@ export default class Bots extends View {
     } else if (!b) return;
     else if (what === "chat") { if (more !== S.HOME) this.deleteChat(b, more, cx); }
     else if (what === "fresh") this.freshChat(b, cx, more);
-    else if (what === "agent") this.configure(b, { agent: more }, cx);
+    else if (what === "agent") this.configure(b, { agent: more, ...(this.switchTo === more && this.switchModel ? { model: this.switchModel } : {}) }, cx);
     else if (what === "lower") this.configure(b, { permission: more }, cx, true);
     else if (what !== "bot") return;
     else if (this.role === "panel") this.remove(b, cx);
@@ -2619,9 +2674,24 @@ export default class Bots extends View {
     if (verb === "closed") this.closedMenu(b, Number(arg) || 0);
     else if (verb === "reopen") this.act(cx, async () => { await S.reopenChat(b, arg); openPanel({ slug: b.slug, chat: arg }, b.name); });
   }
+  // The harness and model dialog; what it was answered with is taken here.
+  pickHarness(b, cx) {
+    this.shutModels?.();
+    const id = `a${Date.now()}`;
+    this.asked = { id, then: ({ agent, model }, cx) => {
+      const now = this.bots.find((x) => x.slug === b.slug);
+      if (!now) return;
+      delete this.models[agent]; // the dialog looked again: so does the chip
+      if (agent !== S.agentOf(now)) this.switchAgent(now, agent, cx, model);
+      else if (model !== (now.model ?? "")) this.configure(now, { model }, cx);
+    } };
+    harnessDialog({ id, slug: b.slug });
+    cx?.notify?.();
+  }
   // Another agent starts new conversations, so the owner is asked first.
-  switchAgent(b, key, cx) {
+  switchAgent(b, key, cx, model = "") {
     if (key === S.agentOf(b)) return;
+    this.switchTo = key; this.switchModel = model;
     this.confirm(b, `Switch ${b.name} to ${S.agentName(key)}?`, "Kept: its soul, memory, items, automations and tools. Not kept: the current conversations, which stay with the agent that had them.", "switchyes", key);
   }
   addAutomation(b) { automationsDialog(b.slug, { fresh: true }); }

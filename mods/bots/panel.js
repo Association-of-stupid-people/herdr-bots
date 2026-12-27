@@ -39,6 +39,19 @@ const isWork = (i) => i.kind === "step" || i.kind === "thinking" || isStep(i);
 // What is missing, above whatever the view shows.
 const setup = (v, t) => setupCard(v, t, "view").map((card) => div().w_full().min_w(0).px(24).pt(8).flex_none().child(card));
 
+// What the owner is to know about the bot's rights: a mode its agent can't be held to, and
+// terminals that still run with the rights they were started with.
+function rightsBars(v, b, t) {
+  const bar = (id, text, button) => h_flex().id(id).w_full().min_w(0).flex_none().px(K.SPACE.xl).pt(K.SPACE.sm).gap(K.SPACE.sm).items_center()
+    .child(div().flex_1().min_w(0).text_size(K.TEXT.sm).text_color(K.tones(t).warn).child(text)).when(Boolean(button), (el) => el.child(button));
+  const note = S.rightsNote(b), stale = S.staleTerms(b), one = stale.length === 1;
+  return [
+    ...(note ? [bar("rights-note", note)] : []),
+    ...(stale.length ? [bar("rights-stale", `${one ? "A terminal" : `${stale.length} terminals`} of ${b.name} still ${one ? "runs" : "run"} with other rights than it has now.`,
+      K.button("rights-restart", "Restart", t, (cx) => v.act(cx, () => S.restartStale(b)), { size: "sm", say: `Restart ${b.name}'s terminals` }))] : []),
+  ];
+}
+
 export function renderBot(v, t) {
   const b = v.bot;
   // Until the bots have been looked for, and the picked one found, "none yet" is not said.
@@ -61,7 +74,7 @@ export function renderBot(v, t) {
   const panel = !wide && v.narrowPanel;
   if (panel) { turnTo(v.drawn, null); v.drawn = null; } // the chat is out of sight: its place is kept
   return h_flex().flex_1().min_w(0).h_full()
-    .when(!panel, (el) => el.child(v_flex().flex_1().min_w(0).h_full().child(guard(() => strip(v, b, t, wide), t, "the chat tabs")).children(setup(v, t))
+    .when(!panel, (el) => el.child(v_flex().flex_1().min_w(0).h_full().child(guard(() => strip(v, b, t, wide), t, "the chat tabs")).children(setup(v, t)).children(rightsBars(v, b, t))
       // The paused banner slides in under the bar.
       .child(div().id("paused-slot").flex_none().overflow_hidden().h(b.paused ? 34 : 0).transition("height", FADE)
         .when(Boolean(b.paused), (x) => x.child(h_flex().h(34).px(16).gap(10).items_center().bg(t.surface).border_b(1).border_color(t.border).text_size(12.5).text_color(t.muted)
@@ -481,12 +494,15 @@ function chat(v, b, t) {
   // What the chip offers: the agent, its model and its effort, the present ones ticked.
   const picks = (field, title, options, value) => [{ header: title }, ...options.map(([key, label]) => ({ key: `${field}:${key}`, label, checked: key === value }))];
   const choices = [
-    ...(v.agents.length > 1 ? picks("agent", "Agent", v.agents.map((key) => [key, S.agentName(key)]), agent) : []),
-    ...(S.driverOf(b) !== "screen" ? picks("model", "Model", models, b.model ?? "") : []),
+    { key: "harness:", label: "Harness and model…" },
+    ...(models.length > 1 && models.length <= 12 ? picks("model", "Model", models, b.model ?? "") : []),
     ...(efforts ? picks("effort", "Effort", efforts, b.effort ?? "") : []),
   ];
   // (A model's own name may hold a ":".)
-  const choose = ({ key }, cx) => { const at = key.indexOf(":"); v.configure(b, { [key.slice(0, at)]: key.slice(at + 1) }, cx); };
+  const choose = ({ key }, cx) => {
+    if (key === "harness:") return v.pickHarness(b, cx);
+    const at = key.indexOf(":"); v.configure(b, { [key.slice(0, at)]: key.slice(at + 1) }, cx);
+  };
   return v_flex().id("chat-column").flex_1().min_h(0)
     // What the docked card may take of the chat.
     .on_size_change((size, cx) => {
@@ -516,7 +532,7 @@ function chat(v, b, t) {
           glow, label: `Message ${b.name}`, high: whole ? 1 : share.chips,
           left: [K.iconButton("attach", "folder", `Open ${b.name}'s folder`, t, () => openPath(b.home)), ...(at.usage?.used ? [meter(t, at.usage)] : [])],
           right: [
-            K.popMenu("chip-model", picked, t, { menu: v.modelMenu, items: choices, disabled: !choices.length, say: `Agent and model: ${picked}`, onOpen: (cx) => v.loadModels(b, cx), onPick: choose }),
+            K.popMenu("chip-model", picked, t, { menu: v.modelMenu, items: choices, say: `Harness and model: ${picked}`, onOpen: (cx) => v.loadModels(b, cx), onPick: choose }),
             // Stop is there all the while it works or starts, beside Send.
             ...(running ? [K.iconButton("stop", "square", `Stop ${b.name}`, t, (cx) => v.stopTurn(b, cx), { kind: "primary", round: true })] : []),
             K.iconButton("send", "arrow-up", "Send", t, (cx) => v.sendMsg(cx), { kind: ready ? "primary" : "secondary", round: true }),

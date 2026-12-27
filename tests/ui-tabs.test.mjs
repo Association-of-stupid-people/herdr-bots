@@ -32,10 +32,10 @@ test("Settings is grouped, the delete last, every choice a named control in a ro
   v.tools = [{ name: "search", what: "npx search" }]; v.skills = [{ name: "notes", about: "Writes notes." }];
   const el = settings();
   rows(el, "set-rows");
-  buttons(el, ["set-face", "set-pic", "set-agent", "set-model", "set-effort", "set-perm", "set-n-needs", "set-n-done", "set-n-failed",
+  buttons(el, ["set-face", "set-pic", "set-harness", "set-effort", "set-perm", "set-n-needs", "set-n-done", "set-n-failed",
     "set-active", "set-tidy", "set-tidy-now", "set-stale", "tool-del-search", "skill-notes", "set-asknew", "set-folder", "set-export", "set-delete"]);
   const said = texts(el);
-  const order = ["Agent and model", "Permissions", "Notifications", "Automations", "Tools and skills", "Chats", "Folder", "Danger zone"].map((x) => said.indexOf(x));
+  const order = ["Harness and model", "Permissions", "Notifications", "Automations", "Tools and skills", "Chats", "Folder", "Danger zone"].map((x) => said.indexOf(x));
   assert.ok(order.every((at, n) => at >= 0 && (!n || at > order[n - 1])), String(order));
 });
 

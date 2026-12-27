@@ -81,6 +81,8 @@ export function reset(options = {}) {
     after: null,           // run after each program and each file read, before the caller goes on
     tools: null,           // programs answered here, by name (inprocess.mjs)
     env: {},               // extra environment for programs
+    after: null,           // run after each program and each file read, before the caller goes on
+    tools: null,           // programs answered here, by name (inprocess.mjs)
     stubs: true,           // on Windows, where.exe names the fake hc and claude
     commands: {},          // name -> (args, options) => result, instead of spawning (also hc's)
     terminals: [], panes: [], spaces: [], agents: [], machines: [], knownAgents: [],
@@ -162,6 +164,13 @@ const start = (command, args, options) => (process.platform === "win32"
   ? spawn(command, args.map(rustQuoted), { ...options, windowsVerbatimArguments: true, argv0: `"${command}"` })
   : spawn(command, args, options));
 
+// probe.js starts a program through a wrapper: a fake program still answers for itself.
+function wrapped(command_, args) {
+  const script = args[args.indexOf("-File") + 1];
+  if (command_ === "powershell.exe" && /ps-probe\.ps1$/.test(script ?? "")) return args.slice(args.indexOf("-File") + 3);
+  if (command_ === "sh" && args[1]?.startsWith("# herdr-probe")) return args.slice(4);
+  return null;
+}
 const handlerOf = (command_) => fake.commands[command_] ?? fake.tools?.[command_.split(/[\\/]/).at(-1).replace(/\.exe$/i, "")] ?? (process.platform === "win32" && fake.stubs ? windowsStub(command_) : undefined);
 
 export function exec(command_, args = [], options = {}) {
@@ -169,8 +178,11 @@ export function exec(command_, args = [], options = {}) {
   fake.log.exec.push({ command: command_, args, options });
   return tracked(() => fake.after ? Promise.resolve(run()).then(async (r) => { await fake.after(); return r; }) : run());
   async function run() {
-    const handler = handlerOf(command_);
-    const answer = handler ? handler(args, options, command_) : PASS;
+    // (A fake program answers for itself also when probe.js starts it through its wrapper.)
+    const [program, ...rest] = wrapped(command_, args) ?? [];
+    const wrappedFor = program && handlerOf(program);
+    const handler = wrappedFor || handlerOf(command_);
+    const answer = !handler ? PASS : wrappedFor ? handler(rest, options, program) : handler(args, options, command_);
     if (answer !== PASS) return answer;
     return new Promise((resolve, reject) => {
       const env = programEnv();

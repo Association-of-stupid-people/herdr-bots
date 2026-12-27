@@ -2,7 +2,7 @@
 // window does the lowering, so it goes through a second bot object.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fake, reset, mod, makeBot, idle, command } from "./support/harness.mjs";
 import { view } from "./ui-helpers.mjs";
@@ -14,24 +14,29 @@ const put = (file, data) => { mkdirSync(join(file, ".."), { recursive: true }); 
 const state = () => join(fake.home, ".herdr", "bots-state", "scout");
 const after = (argv, flag) => argv[argv.indexOf(flag) + 1];
 
-// Agents that only run in a terminal, as Herdr knows them.
-const TYPED = ["omp", "codex"].map((key) => ({ key, name: key, installed: true, run: [key] }));
-
 /** A Full bot, and a machine whose hc and OpenCode record what they are asked. */
 async function world(meta = {}, { status = "idle" } = {}) {
   reset();
   fake.tools = inProcess(fake, { nowait: true });
   await makeBot("scout", { first: false, permission: "full", ...meta });
   const S = await mod("bots/store.js"), W = await mod("bots/work.js"), R = await mod("bots/runs.js");
-  fake.knownAgents = TYPED;
-  S.registerAgents(TYPED);
   const [b] = await S.listBots();
   const [other] = await S.listBots(); // another window's
-  const runs = [], killed = [], sent = [], stubborn = new Set();
-  let onRun = null;
-  programs("opencode", "omp", "codex");
+  const runs = [], killed = [], sent = [], rules = [], stubborn = new Set();
+  let onRun = null, rows = [];
+  programs("opencode", "omp");
   fake.commands.git = () => ({ code: 1, stdout: "", stderr: "not a repository" });
-  fake.commands.opencode = () => ok("2.0.16");
+  fake.commands.opencode = (args) => {
+    if (args[0] !== "api") return ok("2.0.16");
+    const [, method, path] = args, data = args.includes("--data") ? JSON.parse(args[args.indexOf("--data") + 1]) : undefined;
+    if (method === "patch") rules.push(data.permissions);
+    if (path.startsWith("/api/location")) return ok(JSON.stringify({ directory: b.home, project: { directory: b.home } }));
+    if (path.startsWith("/api/agent")) return ok('{"data":[{"id":"build","permissions":[]}]}');
+    if (path === "/api/session/active") return ok('{"data":{}}');
+    if (/\/(inbox|message)\b/.test(path)) return ok(JSON.stringify({ data: rows }));
+    if (path.startsWith("/api/shell?")) return ok('{"data":[]}');
+    return ok('{"data":{}}');
+  };
   fake.commands.hc = (args) => {
     if (args[0] === "run") {
       const labels = Object.fromEntries(args.flatMap((a, i) => (args[i - 1] === "--label" ? [a.split("=")] : [])));
@@ -49,12 +54,11 @@ async function world(meta = {}, { status = "idle" } = {}) {
     if (args[0] === "send") sent.push({ to: args.at(-2), text: args.at(-1) });
     return ok("{}");
   };
-  return { S, W, R, b, other, runs, killed, sent, stubborn, onRun: (f) => { onRun = f; } };
+  return { S, W, R, b, other, runs, killed, sent, rules, stubborn, onRun: (f) => { onRun = f; }, rows: (x) => { rows = x; } };
 }
 const lower = (w) => w.S.configure(w.other, { permission: "ask" });
 const live = (w) => w.runs.filter((r) => fake.terminals.some((t) => t.address === r.address));
-const meta = () => json(join(fake.home, ".herdr", "bots", "scout", "bot.json"));
-const rightsNow = () => meta().permission;
+const rightsNow = () => json(join(state(), "rights.json")).permission;
 /** Nothing that runs has more than "ask". */
 function holds(w, where) {
   for (const r of live(w)) {
@@ -82,7 +86,7 @@ async function everywhere(make) {
     const w = await make();
     let n = 0, lowering = null;
     fake.after = async () => {
-      if (++n !== k || lowering) return;
+      if (++n !== k || lowering || (w.from && !w.from())) return;
       fake.after = null;
       // (It may have to wait for a file the paused start is writing: then both go on.)
       lowering = lower(w).then(() => null, (e) => e);
@@ -153,10 +157,13 @@ test("a worker started again for a follow-up: the same, and the follow-up isn't 
   });
 });
 
-test("an OpenCode message: the same", async () => {
+test("an OpenCode message: the same, and its session is left asking", async () => {
   await everywhere(async () => {
     const w = await world({ agent: "opencode" });
-    return { ...w, go: () => w.S.send(w.b, "hello"), check: (x, e, where) => once(x, "hello", e, where) };
+    return { ...w, go: () => w.S.send(w.b, "hello"), check: (x, e, where) => {
+      once(x, "hello", e, where);
+      if (x.rules.length && live(x).length) assert.ok(x.rules.at(-1).some((r) => r.action === "shell" && r.effect === "deny"), `${where}: the session still has Full's rules`);
+    } };
   });
 });
 
@@ -218,6 +225,14 @@ test("one that can't be ended is said, not left unsaid", async () => {
 
 const chat = (w, address, labels) => { fake.terminals = [...fake.terminals, { address, state: "live", status: "idle", labels: { bot: "scout", ...labels } }]; };
 
+test("Stop ends the chat's own OpenCode turn before it looks for anything else", async () => {
+  const w = await world({ agent: "opencode", session: "ses_a1", permission: "ask" });
+  const asked = [], was = fake.commands.opencode;
+  fake.commands.opencode = (args) => { if (args[0] === "api") asked.push(`${args[1]} ${args[2]}`); return was(args); };
+  await w.S.stop(w.b);
+  assert.equal(asked[0], "post /api/session/ses_a1/interrupt", asked.join("\n"));
+});
+
 test("one terminal that can't be ended leaves none untried, and those left are named", async () => {
   const w = await world({ chats: [{ id: "c1", title: "Build", session: "x" }] });
   chat(w, "t-home", { chat: "home", rights: "claude:full" });
@@ -229,18 +244,22 @@ test("one terminal that can't be ended leaves none untried, and those left are n
   assert.deepEqual(w.killed.sort(), ["t-run", "t-side", "t-work"]);
   assert.match(e?.message ?? "", /Saved\..*Home Chat/s);
   assert.equal(rightsNow(), "ask");
+  chat(w, "t-side2", { chat: "c1", rights: "claude:full" });
+  w.killed.length = 0;
+  await assert.rejects(w.S.restartStale(w.other), /Home Chat/);
+  assert.deepEqual(w.killed, ["t-side2"]);
 });
 
-test("a new agent and a lower mode saved together: the lower mode holds", async () => {
+test("a new harness and a lower mode saved together: the lower mode holds", async () => {
   const w = await world();
   await w.S.configure(w.b, { agent: "omp", permission: "ask" });
-  assert.deepEqual([meta().agent, rightsNow()], ["omp", "ask"]);
+  assert.deepEqual([json(join(state(), "rights.json")).agent, rightsNow()], ["omp", "ask"]);
 
   const x = await world();
   chat(x, "t-home", { chat: "home", rights: "claude:full" });
   x.stubborn.add("t-home");
-  await assert.rejects(x.S.configure(x.other, { agent: "omp", permission: "ask" }), /stricter mode.*not the new agent/is);
-  assert.deepEqual([meta().agent ?? "claude", rightsNow()], ["claude", "ask"]);
+  await assert.rejects(x.S.configure(x.other, { agent: "omp", permission: "ask" }), /stricter mode.*not the new harness/is);
+  assert.deepEqual([json(join(state(), "rights.json")).agent, rightsNow()], ["claude", "ask"]);
 
   const y = await world();
   chat(y, "t-home", { chat: "home", rights: "claude:full" });
@@ -314,17 +333,24 @@ test("the owner is asked first when workers are at work, and says yes or nothing
   assert.deepEqual([rightsNow(), fake.terminals.length], ["ask", 0]);
 });
 
-test("an agent switched meanwhile gets no start made for the old one", async () => {
+test("a harness switched meanwhile gets no start made for the old one", async () => {
   const w = await world();
   await w.S.configure(w.other, { agent: "omp" }); // w.b still says Claude Code
   const k = await withWorker(w);
   await k.tick();
   assert.deepEqual(w.runs.filter((r) => r.labels.worker), []);
-  await assert.rejects(w.S.startAllowed({ ...w.b, agent: "claude" }, async () => ({ labels: ["bot=scout", "chat=home"], cwd: w.b.home, argv: ["claude"] })), /agent changed/);
+  await assert.rejects(w.S.startAllowed({ ...w.b, agent: "claude" }, async () => ({ labels: ["bot=scout", "chat=home"], cwd: w.b.home, argv: ["claude"] })), /harness changed/);
   assert.deepEqual(w.runs.filter((r) => r.labels.chat === "home" && r.argv[0] === "claude"), []);
 });
 
-test("a lowering leaves the workers that have no more than it", async () => {
+test("Restart says why a worker stopped too; a lowering leaves those that have no more than it", async () => {
+  const w = await world({ permission: "ask" });
+  const k = await withWorker(w, { status: "running", session: "s1" });
+  put(join(w.b.home, "workers", "1.json"), { ...k.file(), folder: k.project });
+  chat(w, "t-work", { worker: "1", rights: "claude:full" });
+  await w.S.restartStale(w.other);
+  assert.deepEqual([w.killed, k.file().status, k.file().error], [["t-work"], "stopped", "Stopped: rights were lowered"]);
+
   const x = await world();
   const j = await withWorker(x, { status: "running", session: "s1" });
   put(join(x.b.home, "workers", "1.json"), { ...j.file(), folder: j.project });
@@ -332,6 +358,11 @@ test("a lowering leaves the workers that have no more than it", async () => {
   assert.equal(x.S.workersToStop(x.b, "edits"), 0);
   await x.S.configure(x.other, { permission: "edits" });
   assert.deepEqual([x.killed, j.file().status], [[], "running"]);
+
+  const y = await world({ permission: "ask" });
+  chat(y, "t-old", { worker: "1" }); // started by a version that didn't say with what
+  assert.equal(y.S.workersToStop(y.b, "edits"), 0, "a raise ends nothing, so nothing is asked");
+  assert.equal(y.S.workersToStop(y.b, "ask"), 0, "and no change is none");
 });
 
 // ---- choices made one after another ----
@@ -346,6 +377,8 @@ function slowFirstKill(w) {
   return { go, held: () => held !== null };
 }
 const settle = async (what) => { for (let i = 0; i < 200 && !what(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(what()); };
+const meta = () => json(join(fake.home, ".herdr", "bots", "scout", "bot.json"));
+const kept = () => json(join(state(), "rights.json"));
 
 /** `first` is still ending things when `second` is chosen and finishes. */
 async function twice(first, second, { window = "other", meta: more = {} } = {}) {
@@ -363,26 +396,26 @@ test("the mode chosen last stays, also when the earlier change finishes last", a
   for (const window of ["other", "same"]) {
     for (const first of ["edits", "auto"]) {
       await twice({ permission: first }, { permission: "ask" }, { window });
-      assert.equal(meta().permission, "ask", `${first} then ask, ${window} window`);
+      assert.deepEqual([kept().permission, meta().permission], ["ask", "ask"], `${first} then ask, ${window} window`);
     }
     await twice({ permission: "ask" }, { permission: "edits" }, { window });
-    assert.equal(meta().permission, "edits", `ask then edits, ${window} window`);
+    assert.deepEqual([kept().permission, meta().permission], ["edits", "edits"], `ask then edits, ${window} window`);
   }
 });
 
-test("a model, an effort or an agent chosen last stays too", async () => {
+test("a model, an effort or a harness chosen last stays too", async () => {
   await twice({ model: "opus" }, { model: "haiku" });
-  assert.equal(meta().model, "haiku");
+  assert.deepEqual([kept().model, meta().model], ["haiku", "haiku"]);
   await twice({ effort: "max" }, { effort: "low" });
-  assert.equal(meta().effort, "low");
-  const { w } = await twice({ agent: "omp" }, { agent: "codex" }, { meta: { chats: [{ id: "c1", title: "Build", session: "x" }] } });
-  assert.equal(meta().agent, "codex", "codex was chosen last");
+  assert.equal(kept().effort, "low");
+  const { w } = await twice({ agent: "omp", model: "m1" }, { agent: "codex", model: "m2" }, { meta: { chats: [{ id: "c1", title: "Build", session: "x" }] } });
+  assert.deepEqual([kept().agent, kept().model, meta().agent], ["codex", "m2", "codex"], "codex was chosen last");
   assert.equal((await w.S.listBots())[0].chats.length, 1);
   await twice({ model: "opus" }, { permission: "ask" });
-  assert.deepEqual([meta().model, meta().permission], ["opus", "ask"], "another setting's choice takes nothing back");
+  assert.deepEqual([kept().model, kept().permission], ["opus", "ask"], "another setting's choice takes nothing back");
 });
 
-test("a chat added while the agent is switched is not lost", async () => {
+test("a chat added while the harness is switched is not lost", async () => {
   const w = await world({ chats: [{ id: "c1", title: "Build", session: "x" }] });
   chat(w, "t-home", { chat: "home", rights: "claude:full" });
   const slow = slowFirstKill(w);
@@ -430,11 +463,96 @@ test("a new worker that is ended says why, wherever the lowering fell", async ()
   });
 });
 
+test("a message that reaches OpenCode's server after the lowering is stopped there too", async () => {
+  const w = await world({ agent: "opencode", session: "ses_a1" });
+  let working = false;
+  const was = fake.commands.opencode;
+  fake.commands.opencode = (args) => { if (args[2] === "/api/session/ses_a1/interrupt") working = false; return was(args); };
+  w.onRun(async () => {
+    if (w.runs.length > 1) return;
+    const listed = fake.terminals;
+    fake.terminals = []; // not listed yet, else the change is refused ("is working")
+    await lower(w); // ends what runs then
+    fake.terminals = listed;
+    working = true; // and only now does the server take the message
+    w.rows([{ id: "msg_1", type: "user" }]);
+  });
+  await assert.rejects(w.S.send(w.b, "hello"), /may already have read your message/);
+  assert.equal(working, false, "the turn goes on at the server");
+  assert.ok(w.rules.at(-1).some((r) => r.action === "shell" && r.effect === "deny"));
+});
+
+// ---- a lowering waits for nothing ----
+
+/** Another window holds the settings lock, and does not let go. */
+const holdSettings = () => mkdirSync(join(fake.home, ".herdr", "bots-state", "settings-scout.lock", "by-other"), { recursive: true });
+
+test("a lowering is written while another window holds the settings lock", async () => {
+  const w = await world();
+  chat(w, "t-home", { chat: "home", rights: "claude:full" });
+  holdSettings();
+  await lower(w);
+  assert.deepEqual([kept().permission, meta().permission, w.killed], ["ask", "ask", ["t-home"]]);
+});
+
+test("an older change's late write of the mode never lands over a newer choice", async () => {
+  const older = [["edits", { permission: "full" }], ["full", { permission: "edits" }], ["edits", { agent: "omp", permission: "full" }]];
+  for (const [from, patch] of older) {
+    await everywhere(async () => {
+      const w = await world({ permission: from });
+      const counted = join(state(), "choices.json");
+      return { ...w, from: () => existsSync(counted), go: () => w.S.configure(w.b, patch) };
+    });
+  }
+});
+
+// ---- what a newer choice started is not ended by an older one ----
+
+test("a worker started under a mode chosen since is left to run", async () => {
+  const w = await world();
+  chat(w, "t-home", { chat: "home", rights: "claude:full" });
+  const slow = slowFirstKill(w);
+  const older = w.S.configure(w.b, { permission: "ask" });
+  await settle(slow.held);
+  await raise(w);
+  const k = await withWorker(w);
+  await w.W.tickWorkers(w.other, [{ name: "p", path: k.project }]);
+  chat(w, "t-new", { chat: "home", rights: "claude:full" });
+  slow.go();
+  await older;
+  const workers = live(w).filter((r) => r.labels.worker);
+  assert.deepEqual([workers.length, k.file().status, k.file().error ?? null], [1, "running", null], String(w.killed));
+  assert.ok(!w.killed.includes("t-new"), String(w.killed));
+  assert.equal(kept().permission, "full");
+});
+
+test("an OpenCode turn started under a mode chosen since is left to run", async () => {
+  const w = await world({ agent: "opencode", session: "ses_a1" });
+  let go, held = null, sent = false;
+  const gate = new Promise((r) => { go = r; }), after = [], was = fake.commands.opencode;
+  fake.commands.opencode = (args) => {
+    const [, method, path] = args;
+    if (sent && method !== "get" && args[0] === "api") after.push(`${method} ${path}`);
+    if (path === "/api/session/ses_a1/interrupt" && !held) return (held = gate.then(() => was(args)));
+    if (sent && path === "/api/session/active") return ok('{"data":{"ses_a1":{"type":"running"}}}');
+    return was(args);
+  };
+  const older = w.S.configure(w.b, { permission: "edits" });
+  await settle(() => held !== null);
+  await lower(w);
+  await w.S.send(w.b, "hello");
+  sent = true;
+  go();
+  await older;
+  assert.deepEqual([after, live(w).map((r) => r.labels.rights), kept().permission], [[], ["opencode:ask"], "ask"]);
+});
+
 // ---- a session saved over the mode ----
 
 test("a session saved over the mode just written does not bring the old one back", async () => {
-  // A chat that starts saves its session in bot.json too, without the settings' lock. Where the host
-  // compares and writes in two steps, one that compared before the lowering may land after it.
+  // A chat that starts saves its session in bot.json. Where the host compares and writes in two
+  // steps, one that compared before the lowering may land after it: bot.json then shows the old mode,
+  // and what the bot may do is not read from there.
   const file = () => join(fake.home, ".herdr", "bots", "scout", "bot.json");
   for (const when of ["at once", "while the chats are ended"]) {
     const w = await world();
@@ -447,6 +565,9 @@ test("a session saved over the mode just written does not bring the old one back
     await lower(w);
     fake.afterWrite = null;
     assert.ok(landed, when);
-    assert.deepEqual([meta().permission, meta().session], ["ask", "s-new"], when);
+    assert.deepEqual([rightsNow(), meta().session], ["ask", "s-new"], when);
+    holds(w, when);
+    await w.S.send(w.b, "hello");
+    holds(w, `${when}, and a message after`);
   }
 });

@@ -8,6 +8,7 @@ import { v_flex, h_flex, Textarea, TextView } from "gpui-base";
 import { home, readTextFile, shared, setShared, writeTextFile } from "herdr";
 import { exec } from "./win.js";
 import * as S from "./store.js";
+import * as H from "./harness.js";
 import * as W from "./work.js";
 import * as M from "./memory.js";
 import { MEMORY_CAP } from "./bot.js";
@@ -237,6 +238,7 @@ export function settingsTab(v, b, t) {
   const ink = tones(t), agent = S.agentOf(b);
   const models = v.models[agent] ?? S.AGENTS[agent]?.models ?? [["", "Default"]];
   const efforts = S.AGENTS[agent]?.efforts ?? null;
+  const mode = H.modeOf(b, agent), picked = [S.agentName(agent), models.find(([id]) => id === (b.model ?? ""))?.[1] ?? (b.model || "Default")].join(" · ");
   const meta = (patch) => (cx) => v.act(cx, () => S.saveMeta(b, patch));
   const perm = S.permissionOf(b), look = W.lookOf(b), tidy = b.tidy ?? "off";
   const running = v.running?.[b.slug];
@@ -282,15 +284,20 @@ export function settingsTab(v, b, t) {
     if ("outfit" in patch) await S.saveMeta(b, { outfit: patch.outfit || null });
   }), v.pic, b.slug).forEach((row, n) => out.add(`pick-${n}`, div().w_full().min_w(0).px(SPACE.sm).child(row), undefined, SPACE.sm));
 
-  part("agent", "Agent and model");
-  choose("set-agent", "Runs with", v.agents.map((key) => [key, S.agentName(key)]), agent, (key, cx) => v.switchAgent(b, key, cx));
-  if (S.driverOf(b) !== "screen") choose("set-model", "Model", models, b.model ?? "", (key, cx) => v.configure(b, { model: key }, cx));
+  part("agent", "Harness and model");
+  // The harness and its model are picked from what this computer has (harnessview.js).
+  labelled("set-harness", "Runs with", h_flex().max_w(230).min_w(0).flex_none().justify_end()
+    .child(button("set-harness", picked, t, (cx) => v.pickHarness(b, cx), { size: "sm", say: `Harness and model: ${picked}` })));
   if (efforts) choose("set-effort", "Effort", efforts, b.effort ?? "", (key, cx) => v.configure(b, { effort: key }, cx));
-  hint("agent-hint", "A new model or effort applies from the bot's next message; its conversations carry on.");
+  hint("agent-hint", S.driverOf(b) === "screen"
+    ? "A new model is used the next time it opens a terminal; one that is running keeps its model. A new harness or permission ends it, and the next message starts a new conversation."
+    : "A new model or effort applies from the bot's next message; its conversations carry on.");
 
   part("perm", "Permissions");
-  choose("set-perm", "Permission", S.PERMISSIONS.map(([key, text]) => [key, text]), perm[0], (key, cx) => v.configure(b, { permission: key }, cx));
-  hint("perm-hint", `${perm[2]} The starting permission for its conversations and workers; anything beyond it asks in the chat.`, perm[0] === "full" ? ink.warn : ink.sub);
+  // Only the modes its harness can be held to; none: it goes by its own settings, and that is said.
+  if (mode != null) choose("set-perm", "Permission", S.PERMISSIONS.filter(([key]) => H.modesOf(agent).includes(key)).map(([key, text]) => [key, text]), mode, (key, cx) => v.configure(b, { permission: key }, cx));
+  hint("perm-hint", agent === "claude" ? `${perm[2]} The starting permission for its conversations and workers; anything beyond it asks in the chat.` : H.modeWords(agent, mode, S.agentName(agent)),
+    mode === "full" ? ink.warn : ink.sub);
 
   part("notify", "Notifications");
   const notify = (key) => kept(key, (b) => b.notify?.[key] !== false, (on, meta) => ({ notify: { ...(meta.notify ?? {}), [key]: on } }));
@@ -334,7 +341,7 @@ export function settingsTab(v, b, t) {
 
   part("tools", "Tools and skills");
   sub("tools", "Tools");
-  hint("tools-hint", "MCP servers only this bot has, on top of your own. Their settings are kept in tools.json in its folder: put no password or key there.");
+  hint("tools-hint", "MCP servers only this bot has, on top of your own. Herdr keeps them outside its folder, so only you change them: put no password or key there.");
   for (const x of v.tools ?? []) out.add(`tool-${x.name}`, line().id(`tool-${x.name}`).h(HEIGHT.row)
     .child(ic("plug", 14, ink.sub)).child(cut(div()).max_w(150).text_size(TEXT.md).child(x.name))
     .child(cut(div()).flex_1().text_size(TEXT.sm).text_color(ink.sub).child(x.what))
