@@ -204,7 +204,7 @@ export async function listBots({ deleted = false, all = false } = {}) {
       const meta = JSON.parse((await readTextFile(`${dir}/${slug}/bot.json`)) ?? "{}");
       if (!meta || typeof meta !== "object" || Array.isArray(meta)) throw new Error("it is not a JSON object");
       found.push({ ...(await unmarked(slug, meta)), ...(await rightsOf(slug, meta)), slug, home: `${dir}/${slug}`, name: nameOf(meta, slug) });
-    } catch (e) { problems.push({ slug, error: `bot.json can't be read (${e?.message ?? e}). Fix or remove ${dir}/${slug}/bot.json.` }); }
+    } catch (e) { problems.push({ slug, home: `${dir}/${slug}`, why: String(e?.message ?? e), error: `bot.json can't be read (${e?.message ?? e}). Fix or remove ${dir}/${slug}/bot.json.` }); }
   }
   await markAdopted(problems.map((p) => p.slug));
   listBots.problems = problems;

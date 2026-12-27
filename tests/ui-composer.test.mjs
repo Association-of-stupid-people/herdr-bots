@@ -125,7 +125,7 @@ test("Stop holds what waits until the owner says to go on", async () => {
 
 const called = (el, name) => el.$calls.some(([n]) => n === name);
 const under = (draw, id) => { const el = byId(draw(), id); return el && walk(el).flatMap((x) => x.$calls.filter(([n]) => n === "id").map(([, a]) => a[0])).filter((x) => /^act-.*-(copy|reply)$/.test(x)); };
-const slot = (draw, id) => walk(byId(draw(), id)).find((x) => called(x, "h") && x.$calls.some(([n, a]) => n === "h" && a[0] === 24));
+const slot = (draw, id) => walk(byId(draw(), id)).find((x) => called(x, "h") && x.$calls.some(([n, a]) => n === "h" && (a[0] === 24 || a[0] === 10)));
 
 test("Copy and Reply are mounted for the newest reply, the message under the pointer and the one Tab reached", async () => {
   const { v, cx, draw } = await shown();

@@ -1620,3 +1620,12 @@ test("Escape inside a dialog and its menus is the kit's to close with", () => {
   fire(frame, "on_action:bots-kit::close", {}, cx);
   assert.equal(closed, 1);
 });
+
+test("a filled button that is off reads at 4.5:1 or better, not faded", () => {
+  for (const [name, th] of THEMES) {
+    const el = byId(K.button("off", "Send", th, () => {}, { kind: "primary", disabled: true }), "off");
+    assert.ok(!called(el, "opacity"), `${name}: not faded`);
+    const ink = calls(el, "text_color")[0][0], face = walk(el).flatMap((x) => calls(x, "bg")).map((a) => a[0]).at(-1);
+    assert.ok(K.contrast(ink, face) >= 4.5, `${name}: ${ink} on ${face}`);
+  }
+});

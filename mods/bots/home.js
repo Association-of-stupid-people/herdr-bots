@@ -10,7 +10,7 @@ import * as S from "./store.js";
 import * as W from "./work.js";
 import * as R from "./runs.js";
 import { next } from "./cron.js";
-import { summary, whenOf } from "./schedule.js";
+import { summary, short, whenOf } from "./schedule.js";
 import { ORANGE, CLEAR, QUICK, ago, ic, picture, lookOf, spinner, guard, openPath, awaited } from "./ui.js";
 import { TEXT, SPACE, tones, column, button, iconButton, listRow, sectionHeader, segmented, checkbox, textField, composer, card, emptyState } from "./kit.js";
 import { upcoming, past, time } from "./time.js";
@@ -220,8 +220,12 @@ function automationRows(v, b, t, out, more, cant, shut) {
   for (const a of autos) {
     const last = lastRun(a.name), at = a.at ?? (a.enabled && a.valid ? next(a.cron, Date.now()) : null);
     const state = !a.valid ? "invalid" : !a.enabled ? "paused" : last?.outcome === "failed" ? "failed" : "on";
-    rows.push({ key: a.file, a, name: a.name, rank: state === "failed" ? 0 : state === "paused" ? 9 : a.at != null ? 5 : 3, at: at ?? Infinity, state,
-      line: !a.valid ? "Its time can't be read" : a.at != null ? `Waiting · until ${upcoming(a.at)}` : `${a.enabled ? (at ? `Next: ${upcoming(at)} · ` : "") : "Paused · "}${summary(whenOf(a.cron)) || a.cron}${last ? ` · ${ran(last)}` : ""}`,
+    // The row says the schedule in its short form, whole at the panel's width; the rest is on hover.
+    const plain = !a.valid || a.at != null;
+    const line = !a.valid ? "Its time can't be read" : a.at != null ? `Waiting · until ${upcoming(a.at)}`
+      : `${a.enabled ? "" : "Paused · "}${short(whenOf(a.cron)) || a.cron}${last && last.outcome !== "finished" ? ` · ${ran(last)}` : ""}`;
+    const tip = plain ? line : [at && a.enabled ? `Next: ${upcoming(at)}` : a.enabled ? "" : "Paused", summary(whenOf(a.cron)) || a.cron, ran(last)].filter(Boolean).join(" · ");
+    rows.push({ key: a.file, a, name: a.name, rank: state === "failed" ? 0 : state === "paused" ? 9 : a.at != null ? 5 : 3, at: at ?? Infinity, state, line, tip,
       icon: a.at != null ? "alarm" : state === "paused" ? "pause" : "calendar-clock" });
   }
   rows.sort((x, y) => x.rank - y.rank || (x.at ?? 0) - (y.at ?? 0));
@@ -241,7 +245,7 @@ function automationRows(v, b, t, out, more, cant, shut) {
     }
     out.add(`auto-${r.key}`, listRow(`auto-${r.key}`, t, {
       leading: ic(r.icon, 14, bad ? ink.danger : ink.sub), title: r.name, sub: r.line, subColor: bad ? ink.danger : undefined,
-      muted: r.state === "paused", trailing: controls,
+      muted: r.state === "paused", trailing: controls, tip: r.tip,
       ...(a ? { onPress: () => automationsDialog(b.slug, { file: a.file }) } : {}),
     }), 44);
   }

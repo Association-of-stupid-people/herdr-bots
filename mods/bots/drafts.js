@@ -49,6 +49,34 @@ const clean = (d) => {
     attachments: (Array.isArray(d?.attachments) ? d.attachments : []).filter((a) => a && typeof a.path === "string").slice(0, 2 * LIMITS.attachments) };
 };
 
+// What was sent with files, beside the chat's draft: the message on screen shows them as the box did.
+const sentPath = (b, chat) => `${S.stateDir(b)}/sent-${safe(chat)}.json`;
+const SENT_KEPT = 200;
+const sentOnly = (list) => (Array.isArray(list) ? list : []).filter((x) => x && typeof x.text === "string" && Array.isArray(x.files) && x.files.every((f) => f && typeof f.path === "string"));
+export async function readSent(b, chat) {
+  try { return sentOnly(JSON.parse((await readTextFile(sentPath(b, chat))) ?? "[]")); } catch { return []; }
+}
+/** `change(list)`: what the record of a chat is to hold. */
+export async function changeSent(b, chat, change) {
+  await exec("mkdir", ["-p", S.stateDir(b)]);
+  return S.update(sentPath(b, chat), (now) => change(sentOnly(now)).slice(-SENT_KEPT));
+}
+
+/**
+ * Which of these messages of the owner's were sent with files: item id → its entry. Each entry is
+ * one message's, the first with those very words from the time it was sent: typed words that look
+ * the same later are words.
+ */
+export function matchSent(list, items) {
+  const found = new Map(), left = [...(list ?? [])];
+  for (const i of left.length ? items : []) {
+    if (i.kind !== "user") continue;
+    const n = left.findIndex((e) => e.text === i.text && !(i.at < e.at - 60000));
+    if (n >= 0) found.set(i.id, left.splice(n, 1)[0]);
+  }
+  return found;
+}
+
 /** One per copy of the mod. */
 export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
   const waiting = new Map(); // path -> { draft, at }: typed, not written yet
@@ -108,6 +136,8 @@ export function createDrafts({ now = Date.now, pause = PAUSE } = {}) {
     waiting.delete(path);
     await writing;
     await remove(path); // (its files go only once nothing names them)
+    for (const f of (await readSent(b, chat)).flatMap((e) => e.files)) await unthumb(b, f);
+    await remove(sentPath(b, chat));
     for (const a of had.attachments) await discard(b, a);
   }
   /** The chats of a bot that have a draft, by the file names' chat ids. */

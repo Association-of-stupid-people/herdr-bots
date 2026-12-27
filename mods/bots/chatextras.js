@@ -80,6 +80,22 @@ export function attachments(t, list, view, on) {
   ].filter(Boolean));
 }
 
+/**
+ * The files a message was sent with, as the box showed them: a small picture or a mark, the name,
+ * the full path on hover. `known`: path → { gone, thumb }; a file that is gone says so.
+ */
+export function sentFiles(t, id, files, known) {
+  const tone = K.tones(t);
+  return h_flex().id(`${id}-files`).w_full().min_w(0).flex_wrap().gap(K.SPACE.xs).children(files.map((a, n) => {
+    const { gone = false, thumb = null } = known.get(a.path) ?? {};
+    const face = thumb && !gone ? image(thumb).size(28).flex_none().rounded(K.RADIUS.sm) : div().flex().flex_none().items_center().justify_center().size(28).child(ic(ICONS[a.kind] ?? "file-text", K.ICON.md, tone.sub));
+    return h_flex().id(`${id}-file-${n}`).h(34).min_w(0).max_w(260).gap(K.SPACE.sm).pl(K.SPACE.hair).pr(K.SPACE.sm).items_center().rounded(K.RADIUS.md).border_1().border_color(t.border).bg(t.surface)
+      .tooltip(a.path).child(face)
+      .child(v_flex().min_w(0).child(K.cut(div()).text_size(K.TEXT.sm).child(middle(a.name ?? a.path, NAME)))
+        .when(gone, (x) => x.child(div().text_size(K.TEXT.xs).text_color(tone.sub).child("No longer there"))));
+  }));
+}
+
 // ---- the context meter ----
 
 const tokens = (n) => (n >= 1000000 ? `${(n / 1000000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
@@ -122,8 +138,15 @@ export function withActions(el, t, state, id) {
 
 export const actionsOut = (state, id) => state.over === id || state.at === id;
 
-/** The room a message's actions take, out or not, so that nothing moves when they come. */
-export const actionSlot = (actions) => div().h(K.HEIGHT.sm).w_full().flex_none().when(Boolean(actions), (x) => x.child(actions));
+/**
+ * The room a message's actions take, out or not, so that nothing moves when they come. `stays`: they
+ * are always out (the newest answer), with their whole height. Else only a small gap is kept, and the
+ * ones that come under the pointer or with Tab lie over it and the padding around it.
+ */
+export const actionSlot = (actions, stays = false) => (stays
+  ? div().h(K.HEIGHT.sm).w_full().flex_none().when(Boolean(actions), (x) => x.child(actions))
+  : div().h(SLOT).w_full().flex_none().relative().when(Boolean(actions), (x) => x.child(div().absolute().top((SLOT - K.HEIGHT.sm) / 2).left(0).right(0).child(actions))));
+const SLOT = 10;
 
 /**
  * The row under a message: Copy, Reply, Try again, as many as `on` has. `on`: { copy(cx) → promise,

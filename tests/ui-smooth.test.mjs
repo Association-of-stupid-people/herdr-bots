@@ -237,7 +237,8 @@ test("long names and words are cut or wrapped, so Stop and Send stay on screen",
   const column = (tree, id) => byId(tree, id).$kids.filter((r) => r.$tag === "h_flex" && r.$kids[0]?.$tag === "v_flex").map((r) => r.$kids[0]);
   let el = draw();
   const tab = byId(el, "chat-tab-home");
-  assert.ok(has(tab, "min_w", 0) && !has(tab, "flex_none") && has(holding(tab, long), "truncate"), "a tab gives way to the bar's buttons");
+  const least = tab.$calls.find(([n]) => n === "min_w")[1][0];
+  assert.ok(least <= 150 && !has(tab, "flex_none") && has(holding(tab, long), "truncate"), `a tab gives way to the bar's buttons, down to what can be read (${least})`);
   for (const c of column(el, "chat-rows-scout-home")) assert.ok(has(c, "min_w", 0), "a chat row can be narrower than its words");
   assert.ok(walk(el).filter((e) => has(e, "max_w", 600)).every((e) => has(e, "min_w", 0)), "and a bubble too");
 

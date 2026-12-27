@@ -15,7 +15,7 @@ import * as K from "./kit.js";
 import { ic } from "./ui.js";
 import { middle, small } from "./chatparts.js";
 import { attachments, chipScroll } from "./chatextras.js";
-import { createDrafts, attach, keepPaste, discard, unthumb, thumbName, compose, goneAt, draftPath, LIMITS, PAUSE } from "./drafts.js";
+import { createDrafts, attach, keepPaste, discard, unthumb, thumbName, compose, goneAt, draftPath, readSent, changeSent, LIMITS, PAUSE } from "./drafts.js";
 import * as S from "./store.js";
 import { createFileIndex } from "./fileindex.js";
 import { triggerOf, apply, slashEntries, slashMatches, mentions, latest } from "./menus.js";
@@ -59,7 +59,7 @@ export function composerState(cx, { area, sources, same, drafts = createDrafts()
   // Only while a menu is open does the box wear the context these are bound to: else its own keys work.
   if (!bound) { bound = true; cx.bind_keys(KEYS.map((k) => ({ keystroke: k, action: `${ACTION}${k}`, context: "BotsTypeahead > Input" }))); }
   const state = { area, sources, same, drafts, index, boxes: new Map(), box: null, key: null, value: "", focused: false, seq: 0, order: new WeakMap(),
-    menu: null, closed: null, asked: 0, preview: null, text: null, thumbs: new Map(), thumbing: Promise.resolve(), swept: false, scroll: chipScroll(), width: 0,
+    menu: null, closed: null, asked: 0, preview: null, text: null, thumbs: new Map(), thumbing: Promise.resolve(), swept: false, sent: new Map(), files: new Map(), scroll: chipScroll(), width: 0,
     // What is on screen: the attachments waiting in the box, what to say there, whether it is still read.
     get draft() { return this.box?.sheet ?? NONE; },
     get note() { return this.box?.note ?? ""; },
@@ -119,11 +119,13 @@ function boxOf(state, b, chat, cx) {
     thumbnails(state, cx);
     cx.notify();
   });
+  loadSent(state, box, cx);
   return box;
 }
 
 // A box seen before is read again, in case another window wrote in that chat since; not over anything newer.
 function refresh(state, box, cx) {
+  loadSent(state, box, cx);
   const { sheet, text } = box, count = sheet.attachments.length;
   cx.spawn(async (cx) => {
     let had;
@@ -287,6 +289,42 @@ export function thumbnails(state, cx) {
   }
 }
 
+// ---- what was sent with files ----
+
+/** What the messages of a chat were sent with, and what is known of those files (path → { gone, thumb }). */
+export const sentOf = (state, b, chat) => ({ list: state.sent.get(`${b.slug}/${chat}`) ?? [], files: state.files });
+
+// (A note that can't be written costs the message its chips, not its going.)
+async function keepSent(state, box, change) {
+  try { state.sent.set(box.id, await changeSent(box.b, box.chat, change)); } catch {}
+}
+
+const LOOKS = 'for f in "$@"; do if [ -e "$f" ]; then echo 1; else echo 0; fi; done';
+const LOOKED = 100, SHOWN = 30; // the pictures of the newest messages: no more are kept (PRUNE)
+function loadSent(state, box, cx) {
+  const { b, chat, id } = box;
+  if (chat === "room") return;
+  cx.spawn(async (cx) => {
+    const list = await readSent(b, chat);
+    if (!list.length) return;
+    state.sent.set(id, list);
+    // The newest ones: a command line has its limit.
+    const files = [...new Map(list.flatMap((e) => e.files).map((f) => [f.path, f])).values()].slice(-LOOKED);
+    const app = appHome().replace(/\\/g, "/");
+    const pictures = files.filter((f) => f.kind === "image").slice(-SHOWN);
+    const r = await exec("sh", ["-c", LOOKS, "sh", ...files.map((f) => f.path), ...pictures.map((f) => `${app}/${thumbName(b, f)}`)]);
+    const there = r.stdout.split("\n").map((x) => x.trim() === "1");
+    if (r.code !== 0) return;
+    files.forEach((f, n) => state.files.set(f.path, { gone: !there[n], thumb: null }));
+    cx.notify();
+    for (const [n, f] of pictures.entries()) {
+      const known = state.files.get(f.path), to = thumbName(b, f);
+      if (known.gone) continue;
+      try { if (there[files.length + n] || (await shrink(f.path, `${app}/${to}`))) { known.thumb = to; cx.notify(); } } catch {}
+    }
+  });
+}
+
 function remove(state, a, cx) {
   const box = state.box;
   box.sheet.attachments.splice(box.sheet.attachments.indexOf(a), 1);
@@ -359,12 +397,18 @@ export function submit(state, cx, deliver) {
       await stopped();
       mine.delivering = true;
       if (mine.held) cx.notify();
+      // Noted before it goes, so that it is known the moment it is read back.
+      const note = box.chat !== "room" && sheet.attachments.length ? { at: Date.now(), text, words: mine.text.trim(), files: sheet.attachments.map(({ id, kind, path, name, size }) => ({ id, kind, path, name, size })) } : null;
+      if (note) await keepSent(state, box, (list) => [...list, note]);
       // (With this task's context: the pressed one's ended with the press.)
-      if (text) await deliver(text, { b: box.b, chat: box.chat }, cx, stopped);
+      try { if (text) await deliver(text, { b: box.b, chat: box.chat }, cx, stopped); }
+      catch (e) { if (note) await keepSent(state, box, (list) => list.filter((x) => x.at !== note.at || x.text !== note.text)); throw e; }
       box.going.delete(mine);
       // Off the draft in the same step: a switch back to this chat reads the draft again.
       persist(state, box, cx);
-      for (const a of sheet.attachments) { state.thumbs.delete(a.id); await unthumb(box.b, a).catch(() => {}); }
+      // (The message on screen shows its pictures: their small copies stay, until the chat goes.)
+      for (const a of sheet.attachments) { state.thumbs.delete(a.id); if (!note) await unthumb(box.b, a).catch(() => {}); }
+      if (note) loadSent(state, box, cx);
     } catch (e) {
       box.going.delete(mine);
       comeBack(state, box, mine.seq, lines(mine.text, ...sheet.lost), sheet.attachments);

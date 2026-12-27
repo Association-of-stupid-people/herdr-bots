@@ -168,3 +168,10 @@ test("a run in another year says which", () => {
   const [first] = C.preview(f, at("2027-05-10T12:00:00"), 1);
   assert.match(first.text, /Jan 1, 2028/);
 });
+
+test("a time is typed as the app writes it, or on a 24-hour clock", () => {
+  for (const [typed, cron] of [["9:00 AM", "0 9 * * *"], ["9:30 pm", "30 21 * * *"], ["12:00 AM", "0 0 * * *"], ["12:15 PM", "15 12 * * *"], ["21:30", "30 21 * * *"]])
+    assert.equal(C.cronOf({ kind: "daily", time: typed }), cron, typed);
+  for (const typed of ["13:00 PM", "0:30 AM", "9 AM", "25:00"]) assert.equal(C.cronOf({ kind: "daily", time: typed }), null, typed);
+  assert.equal(C.typed("18:05"), "6:05 PM");
+});

@@ -17,8 +17,9 @@ import { merge, group as inRuns, isStep } from "./cards.js";
 import { stepState, stepRows, loadFull } from "./chatsteps.js";
 import { askDock, isWhole } from "./chatasks.js";
 import { queueStrip } from "./chatqueue.js";
-import { composerView } from "./chatcomposer.js";
-import { meter, messageActions, withActions, actionsOut, actionSlot } from "./chatextras.js";
+import { composerView, sentOf } from "./chatcomposer.js";
+import { matchSent } from "./drafts.js";
+import { meter, messageActions, withActions, actionsOut, actionSlot, sentFiles } from "./chatextras.js";
 import { fullOfAsk } from "./asks.js";
 import { isTrusting } from "./keeper.js";
 import { shares } from "./chatparts.js";
@@ -42,7 +43,9 @@ const setup = (v, t) => setupCard(v, t, "view").map((card) => div().w_full().min
 // What the owner is to know about the bot's rights: a mode its agent can't be held to, and
 // terminals that still run with the rights they were started with.
 function rightsBars(v, b, t) {
-  const bar = (id, text, button) => h_flex().id(id).w_full().min_w(0).flex_none().px(K.SPACE.xl).pt(K.SPACE.sm).gap(K.SPACE.sm).items_center()
+  // Its own ground and a line under it, as the paused bar has: nothing slides by under its button.
+  const bar = (id, text, button) => h_flex().id(id).w_full().min_w(0).flex_none().px(K.SPACE.lg).py(K.SPACE.sm).gap(K.SPACE.sm).items_center()
+    .bg(t.surface).border_b(1).border_color(t.border)
     .child(div().flex_1().min_w(0).text_size(K.TEXT.sm).text_color(K.tones(t).warn).child(text)).when(Boolean(button), (el) => el.child(button));
   const note = S.rightsNote(b), stale = S.staleTerms(b);
   // A terminal that doesn't say its rights was started by the version before: they may well be the same.
@@ -60,8 +63,24 @@ function rightsBars(v, b, t) {
   ];
 }
 
+// A bot whose bot.json can't be read: which one, where the file is, and the two things to do.
+function brokenBot(v, t, p) {
+  return v_flex().id("broken-bot").flex_1().min_w(0).h_full().items_center().justify_center().px(24)
+    .child(v_flex().w_full().max_w(520).min_w(0).gap(10)
+      .child(div().w_full().min_w(0).text_size(16).font_semibold().child(`Couldn’t read the bot “${p.slug}”`))
+      .child(div().w_full().min_w(0).text_size(13).text_color(t.muted).child("Its file can’t be read. Fix or remove it, then try again."))
+      .child(div().id("broken-path").w_full().min_w(0).text_size(12).child(`${p.home}/bot.json`))
+      .child(h_flex().gap(8).flex_wrap().pt(4)
+        .child(button("broken-open", "Open folder", t, () => openPath(p.home)))
+        .child(button("broken-retry", "Try again", t, (cx) => cx.spawn(async (cx) => { await v.reload(cx); if (v.bot) v.pick(v.sel, cx); cx.notify(); }), true))
+        .when(v.inView, (el) => el.child(button("first-close", "Close", t, (cx) => v.leave(cx)))))
+      .child(div().w_full().min_w(0).text_size(11).text_color(t.dim).child(p.why)));
+}
+
 export function renderBot(v, t) {
   const b = v.bot;
+  const broken = !b && v.sel ? v.problems?.find((p) => p.slug === v.sel) : null;
+  if (broken) return brokenBot(v, t, broken);
   // Until the bots have been looked for, and the picked one found, "none yet" is not said.
   const error = v.bots.length ? null : v.listError;
   // min_w(0): a long path in an error must not set the view's width.
@@ -78,11 +97,15 @@ export function renderBot(v, t) {
       .child(button("first-templates", "Templates", t, () => templatesDialog()))
       .when(v.inView, (el) => el.child(button("first-close", "Close", t, (cx) => v.leave(cx)))));
   if (v.room && v.group) return guard(() => renderRoom(v, t), t, "this room");
-  const wide = (v.size ?? 1200) >= 860 + (shared("bots.sidebar") !== shared("layout") ? 220 : 0);
+  // The view's own width, in the pixels a script writes (the app tells a size in window pixels, which
+  // are `zoom` of those each). Less the list of bots, where the view draws one.
+  const room = (v.size ?? 1200) / (settings().zoom || 1) - (shared("bots.sidebar") !== shared("layout") ? LIST : 0);
+  // Below this the chat would be squeezed beside the panel: the panel gives way, a button away.
+  const wide = room >= CHAT_ROOM + SIDE;
   const panel = !wide && v.narrowPanel;
   if (panel) { turnTo(v.drawn, null); v.drawn = null; } // the chat is out of sight: its place is kept
   return h_flex().flex_1().min_w(0).h_full()
-    .when(!panel, (el) => el.child(v_flex().flex_1().min_w(0).h_full().child(guard(() => strip(v, b, t, wide), t, "the chat tabs")).children(setup(v, t)).children(rightsBars(v, b, t))
+    .when(!panel, (el) => el.child(v_flex().flex_1().min_w(0).h_full().child(guard(() => strip(v, b, t, wide, room - (wide ? SIDE : 0)), t, "the chat tabs")).children(setup(v, t)).children(rightsBars(v, b, t))
       // The paused banner slides in under the bar.
       .child(div().id("paused-slot").flex_none().overflow_hidden().h(b.paused ? 34 : 0).transition("height", FADE)
         .when(Boolean(b.paused), (x) => x.child(h_flex().h(34).px(16).gap(10).items_center().bg(t.surface).border_b(1).border_color(t.border).text_size(12.5).text_color(t.muted)
@@ -113,12 +136,61 @@ export function lightsOf() {
     ? Math.max(10, (tree.traffic_lights[0] + 64) / (settings().zoom || 1) - (bar?.hidden ? 0 : bar?.size?.px ?? 0)) : 10;
 }
 
-function strip(v, b, t, wide) {
+// ---- what fits in the bar over the conversation ----
+
+// The list of bots inside the view, the panel on the right, and the least the chat beside it is given.
+const LIST = 220, SIDE = 340, CHAT_ROOM = 520;
+// Widths are worked out before anything is drawn: a letter of the bar is about 7 px wide, an East Asian
+// one or a picture nearly twice that.
+const BROAD = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\uff00-\uff60\u{1f300}-\u{1faff}]/u;
+const textWide = (s, px = 7) => [...String(s)].reduce((sum, c) => sum + (BROAD.test(c) ? 13 : px), 0);
+const READABLE = 8; // the letters of a name a tab keeps at the least
+const GAP = 3, ICON_BUTTON = 30, MORE = 92;
+const labelled = (text) => 8 * 2 + 14 + 5 + textWide(text, 6.6);
+
+/** A tab's width with its whole name, and the least it is still read at. */
+function tabWidths(b, c, on) {
+  const st = S.statusOf(b, c.id), name = c.id === S.HOME ? b.name : c.title;
+  const rest = 2 + 20 + (c.id === S.HOME ? 16 : 14) + 7 + (st === "working" || st === "starting" ? 19 : st === "blocked" ? 13 : 0) + (on && c.id !== S.HOME ? 20 : 0);
+  const whole = Math.min(170, textWide(name));
+  return { full: rest + whole, least: rest + Math.min(whole, textWide([...String(name)].slice(0, READABLE).join("")) + 9) };
+}
+
+/**
+ * The chats that get a tab, the ones left for the "more" menu, and whether the buttons keep their
+ * words. `avail`: what tabs and buttons share. The words go before any name is cut; a name is cut down
+ * to READABLE letters and no further; the open chat always has its tab.
+ */
+function fitTabs(b, chats, open, avail, words, icons) {
+  const list = chats.map((c) => ({ c, ...tabWidths(b, c, c.id === open) }));
+  const sum = (key) => list.reduce((n, x) => n + x[key] + GAP, 0);
+  if (sum("full") + words <= avail) return { labels: true, shown: list, hidden: [] };
+  if (sum("least") + icons <= avail) return { labels: false, shown: list, hidden: [] };
+  const own = list.find((x) => x.c.id === open) ?? list[0];
+  let left = avail - icons - MORE - own.least - GAP, full = false;
+  const shown = [], hidden = [];
+  for (const x of list) {
+    if (x !== own && !full && x.least + GAP <= left) left -= x.least + GAP; else if (x !== own) { full = true; hidden.push(x); continue; }
+    shown.push(x);
+  }
+  return { labels: false, shown, hidden };
+}
+
+function strip(v, b, t, wide, width) {
   const live = S.term(b, v.chat);
-  const tab = (c) => {
+  const needs = !wide ? v.needs(b) : 0, homeText = needs ? `Home · ${needs}` : "Home";
+  const newText = v.chat === S.HOME ? "New Home Chat" : "Start over";
+  const lights = v.inView ? lightsOf() : 10;
+  // The bar's edges, the way back, "+", and the space before the buttons.
+  const fixed = lights + 10 + (v.inView ? ICON_BUTTON + GAP : 0) + 26 + 2 * GAP;
+  const home = wide ? 0 : labelled(homeText) + GAP;
+  const words = labelled(newText) + GAP + (live ? labelled("Terminal") + GAP : 0) + home;
+  const icons = ICON_BUTTON + GAP + (live ? ICON_BUTTON + GAP : 0) + home;
+  const { labels, shown, hidden } = fitTabs(b, S.chatsOf(b), v.chat, width - fixed, words, icons);
+  const tab = ({ c, least }) => {
     const on = c.id === v.chat, st = S.statusOf(b, c.id);
-    // Tabs give way, names cut, before the bar's buttons are pushed off a narrow window.
-    return h_flex().id(`chat-tab-${c.id}`).h(29).px(10).gap(7).min_w(0).items_center().rounded(7).cursor_pointer().text_size(12.8)
+    // Tabs give way, names cut, down to what can still be read: what would not fit is in the menu.
+    return h_flex().id(`chat-tab-${c.id}`).h(29).px(10).gap(7).min_w(shown.length > 1 ? least : 0).items_center().rounded(7).cursor_pointer().text_size(12.8)
       .border(1).border_color(on ? t.border : t.chrome).bg(on ? t.raised : t.chrome).text_color(on ? t.foreground : t.muted)
       .hover((s) => s.bg(on ? t.raised : t.hover))
       .on_click((_e, cx) => v.selectChat(c.id, cx))
@@ -138,15 +210,29 @@ function strip(v, b, t, wide) {
       ? `${b.name} keeps its soul and memory. This conversation stays in the list as a chat of its own. (Its settings can turn this question off.)`
       : `${b.name} keeps its soul and memory, but not this conversation.`, "newchatyes")
     : v.freshChat(b, cx));
-  return topBar(t, v.inView ? lightsOf() : 10, [
+  const marked = (st) => hidden.some((x) => st.includes(S.statusOf(b, x.c.id)));
+  const more = () => h_flex().id("chat-more-slot").flex_none().items_center().gap(4)
+    .child(K.popMenu("chat-more", `${hidden.length} more`, t, {
+      menu: v.moreMenu, width: 320, say: `${hidden.length} more chats${marked(["blocked"]) ? ", one needs your answer" : marked(["working", "starting"]) ? ", one is working" : ""}`,
+      items: hidden.map(({ c }) => {
+        const st = S.statusOf(b, c.id);
+        return { key: c.id, label: c.id === S.HOME ? b.name : c.title, icon: c.past ? "history" : "message-square",
+          ...(st === "blocked" ? { hint: "Needs your answer" } : st === "working" || st === "starting" ? { hint: "Working" } : {}) };
+      }),
+      onPick: (x, cx) => v.selectChat(x.key, cx),
+    }))
+    .when(marked(["blocked"]), (el) => el.child(div().id("chat-more-needs").size(6).rounded(3).flex_none().bg(ORANGE)))
+    .when(!marked(["blocked"]) && marked(["working", "starting"]), (el) => el.child(spinner(12, t.working)));
+  return topBar(t, lights, [
     ...(v.inView ? [barButton("view-back", "", "arrow-left", t, (cx) => v.leave(cx)).tooltip("Back to your tabs")] : []),
-    ...S.chatsOf(b).map(tab),
+    ...shown.map(tab),
+    ...(hidden.length ? [more()] : []),
     h_flex().id("chat-add").size(26).flex_none().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip("New chat with this bot").on_click((_e, cx) => v.addChat(b, cx)).child("+"),
   ], [
-    barButton("new-chat", v.chat === S.HOME ? "New Home Chat" : "Start over", "square-pen", t, fresh),
-    ...(live ? [barButton("terminal", "Terminal", "square-terminal", t, () => v.peek(live.address))] : []),
-    ...(!wide ? [barButton("show-home", v.needs(b) ? `Home · ${v.needs(b)}` : "Home", "house", t, (cx) => { v.narrowPanel = true; cx.notify(); })] : []),
+    barButton("new-chat", labels ? newText : "", "square-pen", t, fresh).when(!labels, (el) => el.tooltip(newText)),
+    ...(live ? [barButton("terminal", labels ? "Terminal" : "", "square-terminal", t, () => v.peek(live.address)).when(!labels, (el) => el.tooltip("Terminal"))] : []),
+    ...(!wide ? [barButton("show-home", homeText, "house", t, (cx) => { v.narrowPanel = true; cx.notify(); })] : []),
   ]);
 }
 
@@ -165,14 +251,20 @@ function chat(v, b, t) {
   const boxed = (id, text, faint) => h_flex().w_full().justify_end()
     .child(div().id(id).max_w(600).min_w(0).px(14).py(10).rounded(12).border_1().border_color(t.border).bg(t.raised)
       .text_size(13.5).opacity(faint ? 0.55 : 1).child(text));
-  const bubble = (id, text, faint) => row(v_flex().w_full().pt(14).pb(2).gap(2).child(boxed(id, text, faint)));
+  const notes = sentOf(v.box, b, v.chat);
+  // What the composer sent with files shows the words, and the files as chips.
+  const withFiles = (id, e, words) => (e ? v_flex().min_w(0).gap(8).when(Boolean(words), (x) => x.child(words)).child(sentFiles(t, id, e.files, notes.files)) : null);
+  const bubble = (id, text, faint) => {
+    const e = notes.list.findLast((x) => x.text === text);
+    return row(v_flex().w_full().pt(14).pb(2).gap(2).child(boxed(id, withFiles(id, e, e?.words) ?? text, faint)));
+  };
   const actions = (x, on, end) => messageActions(t, `act-${x.id}`, v.acted, on, { end });
   const said = (x, text) => ({ copy: async (cx) => cx.write_to_clipboard(text), reply: (cx) => v.replyTo(b, text, cx) });
   // A message with what can be done with it, inside its own row so that the actions add none.
   let reached = null; // the row of the message Tab has just landed on
   const message = (x, el, end, always) => {
     const drawn = row(withActions(el.id(`msg-${x.id}`), t, v.acted, x.id)
-      .child(actionSlot(always || actionsOut(v.acted, x.id) ? actions(x, said(x, x.text), end) : null)));
+      .child(actionSlot(always || actionsOut(v.acted, x.id) ? actions(x, said(x, x.text), end) : null, always)));
     if (v.acted.reach === x.id) reached = drawn;
     return drawn;
   };
@@ -306,7 +398,7 @@ function chat(v, b, t) {
   const sought = v.seek?.slug === b.slug && v.seek.chat === v.chat && v.loadedKey === v.chatKey(b) ? v.seek.id : null;
   const isSought = (i) => sought != null && (i.id === sought || String(i.id).startsWith(`${sought}-`));
   const hit = sought == null ? -1 : all.findIndex(isSought);
-  if (hit >= 0) { at.following = false; at.jump = false; at.anchor = null; at.place = null; at.first = all[older(all, hit + 1, 3, lines)].id; }
+  if (hit >= 0) { at.following = false; at.jump = false; at.anchor = null; at.place = null; at.first = all[older(all, hit + 1, 3, lines)].id; at.last = null; }
   let soughtRow = null;
   const from = firstDrawn(at, all, limit, lines);
   const turnOf = (id, text, action) => row(h_flex().w_full().h(EARLIER).justify_center().items_center().child(small(id, text, t, action)));
@@ -324,6 +416,7 @@ function chat(v, b, t) {
   const last = writing.filter((m) => !m.before);
   const stop = stops(at, all, CHAT_PAGE), marks = []; // where a later draw may start: [row, id]
   let end = from;
+  const sentItems = matchSent(notes.list, all);
   for (; end < all.length; end++) {
     const i = all[end];
     try {
@@ -376,7 +469,8 @@ function chat(v, b, t) {
       turn = null; continue;
     }
     if (i.kind === "user") {
-      rows.push(message(i, v_flex().w_full().pt(14).pb(2).gap(2).child(boxed(`u-${i.id}`, i.tag ? `Re ${i.tag}: ${i.text}` : i.text, false)), true));
+      const e = sentItems.get(i.id);
+      rows.push(message(i, v_flex().w_full().pt(14).pb(2).gap(2).child(boxed(`u-${i.id}`, withFiles(`u-${i.id}`, e, e?.words) ?? (i.tag ? `Re ${i.tag}: ${i.text}` : i.text), false)), true));
       // What rode along with the message, said in a caption under it.
       const marks = i.marks ?? [], results = marks.find((m) => m.startsWith("results "));
       const caption = [results ? `Sent with ${results.slice(8) === "1" ? "1 automation result" : `${results.slice(8)} automation results`}` : "", marks.includes("soul") ? "Updated soul applied" : "", marks.includes("memory") ? "Memory edited outside this chat" : ""].filter(Boolean).join(" · ");

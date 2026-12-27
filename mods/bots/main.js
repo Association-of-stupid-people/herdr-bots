@@ -1313,6 +1313,7 @@ export default class Bots extends View {
     (this.typedParts ??= new Set()).add("msg");
     this.modelMenu = menuState(cx); // the agent and model chip's
     this.replyMenu = menuState(cx); // who answers in a room
+    this.moreMenu = menuState(cx); // the chats that have no room for a tab
     this.reply = TextareaState.new({ placeholder: "Reply, or add a comment…", value: "" });
     this.reply.on("focus", (_e, cx) => { this.replyFocused = true; cx.notify(); });
     this.reply.on("blur", (_e, cx) => { this.replyFocused = false; cx.notify(); });
@@ -2111,7 +2112,8 @@ export default class Bots extends View {
 
   async reloadPanel(cx, only = null, listed = null) {
     if (only && !only.has(this.sel)) return;
-    if (!this.bot) {
+    // (A bot whose file can't be read stays picked: its page says so.)
+    if (!this.bot && !this.problems.some((p) => p.slug === this.sel)) {
       this.stash();
       this.sel = (this.bots.find((b) => b.slug === shared("bots.shown")) ?? this.bots[0])?.slug ?? null;
       this.unstash(cx);
@@ -2174,6 +2176,8 @@ export default class Bots extends View {
     this.disk = draft ? draft.disk : text;
     this.editor.set_value(draft ? draft.text : text);
   }
+
+  showBroken(slug) { openPanel({ slug }, slug); }
 
   pick(slug, cx, chat, side, extra = {}) {
     const same = slug === this.sel && !this.room;
