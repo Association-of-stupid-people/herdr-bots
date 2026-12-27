@@ -48,8 +48,8 @@ const UNCHECKED = "Asks by its own settings; Bots has not checked this.";
 const WORDS = {
   codex: { ask: "Codex asks in its own terminal before it edits a file or runs a command it doesn’t trust." },
   opencode: {
-    ask: "OpenCode can’t ask you from this chat yet, so it only reads and searches: editing, commands and the web are refused. It has no sub-agents here.",
-    edits: "Edits files in its folder, but not the settings there that programs obey. Commands, the web and other folders are refused: OpenCode can’t ask you from this chat yet. It has no sub-agents here.",
+    ask: "Reads and searches without asking, and asks you here before it edits a file, fetches from the web or leaves its folder. It runs no commands and has no sub-agents here.",
+    edits: "Edits files in its folder, but not the settings there that programs obey, and asks you before the web or other folders. It runs no commands and has no sub-agents here.",
   },
   omp: { ask: "omp asks in its own terminal before it writes a file or runs a command. It reads without asking, web pages too, and does what your own omp settings allow. It has no sub-agents here." },
   "command-code": { ask: UNCHECKED },
@@ -84,11 +84,19 @@ const SCRATCH = /[\\/]opencode[\\/](shell|tool-output)[\\/]|[\\/](tmp|temp|t)[\\
  * OpenCode gives them for its build agent. The last rule that matches wins: what theirs ask about or
  * refuse comes after what is allowed here, and what is denied here comes after theirs, so that no
  * "ask" of theirs turns it back on. Of what they allow, only OpenCode's own scratch folders are kept.
+ * `allowed`: what their own settings allow again after refusing something, kept with Full.
  */
-export function opencodeRules(mode, theirs = []) {
-  if (mode === "full") return [];
+export function opencodeRules(mode, theirs = [], allowed = []) {
+  // The service takes no flag for "everything": it is allowed by rule, their refusals kept ("no
+  // shell but git" among them).
+  if (mode === "full") {
+    const from = theirs.findIndex((r) => r.effect === "deny");
+    const kept = (r) => r.effect === "deny" || (r.effect === "allow" && allowed.some((x) => x.action === r.action && x.resource === r.resource));
+    return [rule("*", "allow"), ...(from < 0 ? [] : theirs.slice(from).filter(kept))];
+  }
   return [
     rule("*", "ask"), rule("read", "allow"), rule("glob", "allow"), rule("grep", "allow"), rule("skill", "allow"),
+    rule("question", "allow"), // asking the owner is what a question is for
     ...(mode === "edits" ? [rule("edit", "allow")] : []),
     rule("external_directory", "ask"),
     ...theirs.filter((r) => r.effect !== "allow" || (r.action === "external_directory" && SCRATCH.test(r.resource))),

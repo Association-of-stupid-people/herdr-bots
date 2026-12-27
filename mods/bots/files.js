@@ -176,7 +176,7 @@ export function settingsTab(v, b, t) {
     .child(label("HARNESS AND MODEL", t))
     .child(h_flex().child(button("set-harness", `${picked}  ›`, t, (cx) => v.pickHarness(b, cx))))
     .when(Boolean(efforts), (el) => el.child(div().pt(6).child(pills("set-effort", efforts, b.effort ?? "", t, (key, cx) => v.configure(b, { effort: key }, cx)))))
-    .child(hint(S.driverOf(b) === "screen" ? "A new model is used the next time it opens a terminal; one that is running keeps its model. A new harness or permission ends it, and the next message starts a new conversation." : "A new model or effort applies from the bot's next message; its conversations carry on."))
+    .child(hint(S.driverOf(b) === "screen" ? "A new model is used the next time it opens a terminal; one that is running keeps its model. A new harness or permission ends it, and the next message starts a new conversation." : `A new model or effort applies from the bot's next message; its conversations carry on.${agent === "opencode" ? " Going back to Default takes effect in a new chat." : ""}`))
     .child(label("PERMISSIONS", t))
     .when(mode != null, (el) => el.child(pills("set-perm", S.PERMISSIONS.filter(([key]) => H.modesOf(agent).includes(key)).map(([key, text]) => [key, text]), mode, t, (key, cx) => v.configure(b, { permission: key }, cx))))
     .child(hint(agent === "claude" ? `${perm[2]} The starting permission for its conversations and workers; anything beyond it asks in the chat.` : H.modeWords(agent, mode, S.agentName(agent)), mode === "full" ? ORANGE : t.dim))

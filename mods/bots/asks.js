@@ -17,6 +17,7 @@ import { exec } from "./win.js";
 import { readTextFile } from "herdr";
 import * as S from "./store.js";
 import * as P from "./permits.js";
+import * as O from "./opencode.js";
 import { toolName } from "./cards.js";
 
 /** How many characters and lines of a command or file a card carries. */
@@ -305,7 +306,8 @@ export async function readAsks(b, items = [], before = []) {
   const claude = S.driverOf(b) === "claude";
   if (claude) await P.beat(); // whoever reads the asks shows them: hooks may wait for an answer
   const looked = Date.now(), terms = S.termsOf(b);
-  const asking = terms.filter((t) => (claude ? ["blocked", "starting"] : ["blocked"]).includes(S.statusAt(t)));
+  // (An OpenCode turn's asks come from its service, read by opencode.js, not from its terminal.)
+  const asking = terms.filter((t) => !t.labels?.turn && (claude ? ["blocked", "starting"] : ["blocked"]).includes(S.statusAt(t)));
   const requests = claude ? await P.requests(b) : [];
   // What no terminal is blocked on was answered there: its hook is let go. (As old as it was when they
   // were looked at: on a loaded machine the listing comes much later, and by then one may be blocked.)
@@ -318,7 +320,7 @@ export async function readAsks(b, items = [], before = []) {
     // Blocked on something hc has no words for: still said, with its terminal.
     return ask ?? (S.statusAt(t) === "blocked" ? terminalAsk(b, t, { kind: "permission", msg: "" }) : null);
   }));
-  return asked.filter(Boolean).concat(itemAsks(b, items));
+  return asked.filter(Boolean).concat(S.driverOf(b) === "opencode" ? O.cached(b) : [], itemAsks(b, items));
 }
 
 /** The asks not seen yet (for a toast each), and what to hand back next time. */
@@ -329,6 +331,7 @@ export function news(seen, asks) {
 
 /** All of what a hook ask is about: { blocks, read } (hand `read` back to allow a cut one), or null. */
 export async function fullOfAsk(ask) {
+  if (ask?.how === "opencode") return O.fullOf(ask);
   if (ask?.how !== "hook") return null;
   const input = await P.whole(ask.request.file);
   if (!input) return null;
@@ -438,6 +441,7 @@ export async function answer(b, ask, choice) {
   if (choice?.on !== undefined && choice.on !== requestKey(ask)) return { ok: false, stale: true };
   if (ask.how === "hook") return answerHook(b, ask, choice);
   if (ask.how === "trust") return answerTrust(ask, choice);
+  if (ask.how === "opencode") return O.answer(b, ask, choice);
   if (ask.how !== "item") return { ok: false, terminal: true };
   const picked = (choice?.options ?? (choice?.option ? [choice.option] : [])).map((key) => ask.options.find((o) => o.key === key));
   const text = picked.includes(undefined) ? "" : String(choice?.text ?? "").trim() || picked.map((o) => o.raw).join(", ");

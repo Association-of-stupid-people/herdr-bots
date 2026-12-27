@@ -40,6 +40,7 @@ import { readUsage } from "./usage.js";
 import { Deck, feedTail, isLive } from "./cards.js";
 import { readAsks, readState, answer as answerAsk, requestKey } from "./asks.js";
 import { askState, askLeft } from "./chatasks.js";
+import { watch as watchTurn } from "./opencode.js";
 import { composerState, openDraft, submit, holdWaiting, addFiles, addText, giveBack as intoBox } from "./chatcomposer.js";
 import { composerSays } from "./room.js";
 import { settingsSays } from "./files.js";
@@ -709,6 +710,8 @@ export default class Bots extends View {
   // Every two seconds: tells the owner when a bot starts needing them, and sees each chat's turn end.
   watchBots(cx) {
     const busy = (s) => s === "working" || s === "starting" || s === "blocked";
+    // An OpenCode turn says it asks, or is taken up again after the app was closed, only when looked at.
+    for (const b of this.bots) if (S.driverOf(b) === "opencode") for (const c of S.allChats(b)) watchTurn(b, c.id).catch(() => {});
     const snap = snapshot(this);
     for (const b of this.bots) {
       for (const c of S.allChats(b)) {
@@ -1539,18 +1542,20 @@ export default class Bots extends View {
   }
   // Read while the chat works, and after that until nothing is left of it to draw.
   stream(cx, b, chat, items, at, room) {
-    if (S.driverOf(b) !== "claude") return;
+    const opencode = S.driverOf(b) === "opencode";
+    if (!opencode && S.driverOf(b) !== "claude") return;
     // A room's turn is not over until the room has posted its reply.
     const busy = ["working", "starting", "blocked"].includes(S.statusOf(b, chat)) || room?.since != null;
     const key = `${b.slug}/${chat}`; // (`due`: what was let go is not yet off the screen)
-    if (!busy && !partial(b, chat).length && !this.streamed[key]?.due) return;
+    const left = this.streamed[key];
+    if (!busy && !partial(b, chat, opencode ? items : []).length && !left?.due && !left?.reload) return;
     const turn = this.take(`stream-${key}`, HANG.read);
     if (!turn) return;
     cx.spawn(async (cx) => {
       try {
-        const version = await poll(b, chat, items, { busy, room, closed: S.statusOf(b, chat) == null });
         const seen = (this.streamed[key] ??= {});
-        if (version !== seen.version) {
+        const version = opencode ? await this.lookAtTurn(cx, b, chat, seen, room) : await poll(b, chat, items, { busy, room, closed: S.statusOf(b, chat) == null });
+        if (opencode || version !== seen.version) {
           seen.version = version;
           // Only what is drawn: the number also changes when nothing on screen does.
           const list = partial(b, chat, items, room), shows = JSON.stringify(list.map((m) => [m.id, m.text, m.before]));
@@ -1566,6 +1571,15 @@ export default class Bots extends View {
       } catch {} // no preview: the reply arrives whole
       finally { turn.done(); }
     });
+  }
+  // An OpenCode chat's turn (opencode.js): its asks, and the conversation when there is more of it, at
+  // most as often as a Claude chat's is read while it is written.
+  async lookAtTurn(cx, b, chat, seen, room) {
+    const now = await watchTurn(b, chat);
+    seen.live = now.streaming;
+    if (!room && now.items !== seen.items) { seen.items = now.items; seen.reload = true; }
+    if (now.waits !== (seen.waits ?? "")) { seen.waits = now.waits; cx.notify(); }
+    if (seen.reload && !this.reads() && Date.now() - (this.readAt ?? 0) >= FOLLOW_GAP) { seen.reload = false; this.loadChat(cx, true); }
   }
   // For a preview in the room (stream.js): what this bot has posted there lately, and when the oldest of
   // its turns still open began.
@@ -1641,7 +1655,9 @@ export default class Bots extends View {
     // right after the view was, which showed it.)
     if (this.followed && ["working", "starting", "blocked"].includes(st) && st === this.lastSt && !this.pending.length && Date.now() - (this.readAt ?? 0) < FOLLOW_GAP) {
       if (Date.now() - (this.drewAt ?? 0) >= FOLLOW_GAP) cx.notify();
-    } else if (!this.reads() && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)) this.loadChat(cx);
+    } else if (!this.reads() && (st === "working" || st === "starting" || st === "blocked" || this.pending.length || st !== this.lastSt)
+      // (With OpenCode's stream open, it is read when there is more of it.)
+      && !(S.driverOf(b) === "opencode" && this.streamed[`${b.slug}/${this.chat}`]?.live && st === this.lastSt && !this.pending.length)) this.loadChat(cx);
   }
 
   // The room's members with their terminal of it.

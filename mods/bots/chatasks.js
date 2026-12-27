@@ -366,7 +366,7 @@ function partPager(t, state, count, what) {
     .child(K.iconButton("ask-part-next", "chevron-right", `Next ${what.toLowerCase()}`, t, go(draft.page + 1), { disabled: draft.page >= count - 1 }));
 }
 
-const terminalButton = (t, ask, on, kind = "ghost", label = "Open terminal") => (ask.terminal ? K.button("ask-terminal", label, t, () => on.terminal(ask.terminal), { kind, size: "sm" }) : null);
+const terminalButton = (t, ask, on, kind = "ghost", label = "Open terminal") => (ask.terminal && ask.how !== "opencode" ? K.button("ask-terminal", label, t, () => on.terminal(ask.terminal), { kind, size: "sm" }) : null);
 // A window so low that the card has to make itself small.
 const low = () => windowHigh() < 300;
 
@@ -696,8 +696,9 @@ export function askDock(t, asks, state, on, { high, scope } = {}) {
   const ask = list[state.at];
   turnTo(state, ask);
   const note = which(t, state, list);
-  if ((ask.kind === "permission" || ask.kind === "plan") && ask.how === "hook") return approval(t, ask, state, on, note, high);
+  const here = ask.how === "hook" || ask.how === "opencode"; // answered on the card
+  if ((ask.kind === "permission" || ask.kind === "plan") && here) return approval(t, ask, state, on, note, high);
   state.view = null;
-  if (ask.kind === "question" && ask.how === "hook") return questions(t, ask, state, on, note, high);
+  if (ask.kind === "question" && here) return questions(t, ask, state, on, note, high);
   return plain(t, ask, state, on, note, high);
 }

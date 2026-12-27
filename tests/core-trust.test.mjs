@@ -101,7 +101,8 @@ async function sidebar(slugs = ["scout"]) {
   const S = await mod("bots/store.js");
   return { ...m, v: m.view, S, bot: m.view.bots.find((b) => b.slug === slugs[0]) };
 }
-const round = async (v, cx) => { v.trustNext = {}; cx.tick(2000); await idle(); };
+// (A copy leads only if it was elected in the last 8 s, which a loaded machine lets pass between two rounds.)
+const round = async (v, cx) => { await v.keeper.elect(); v.trustNext = {}; cx.tick(2000); await idle(); };
 
 test("with its view closed, every bot's own chats, side chats, rooms and runs are answered", async () => {
   const { v, cx } = await sidebar(["scout", "clerk"]);

@@ -42,6 +42,7 @@ import { home, readTextFile, writeTextFile } from "herdr";
 import { exec, find, IS_WINDOWS } from "./win.js";
 import { quiet } from "./bot.js";
 import { withPermits } from "./permits.js";
+import { ended, forget, partial as ofOpenCode } from "./opencode.js";
 
 const SINCE = [2, 1, 152]; // the first Claude Code with MessageDisplay; an older one warns about it at every start
 const GONE_AFTER = 5000; // idle this long and still not in the conversation: a message cut short was never saved
@@ -216,6 +217,8 @@ export async function sweep() {
 
 /** Forgets a chat's reply and removes its files; with no chat, those of all the bot's chats. */
 export async function clear(b, chat) {
+  if (chat === undefined) await forget(b);
+  else await ended(b, chat);
   if (chat === undefined) {
     for (const key of [...chats.keys()]) if (key.startsWith(`${b.slug}/`)) chats.delete(key);
     await exec("sh", ["-c", REMOVE_ALL, "sh", arg(`${root()}/${safe(b.slug)}`)]);
@@ -424,6 +427,7 @@ function weigh(state, items, room) {
 
 /** What is written and not in `items`, oldest first: [{ id, text, done, at, asked, before }]. */
 export function partial(b, chat, items = [], room = null) {
+  if (b.agent === "opencode") return ofOpenCode(b, chat, items, room); // its turns are not hooks'
   const state = chats.get(keyOf(b, chat));
   if (!state || state.late || !state.messages.size) return []; // nothing until a late look has sorted them
   const open = weigh(state, items, room).filter((x) => !x.over);

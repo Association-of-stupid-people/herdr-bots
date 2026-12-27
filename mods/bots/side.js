@@ -80,9 +80,9 @@ function infoOf(s, v, b) {
   const byChat = new Map();
   for (const t of terms) if (own(t) && !byChat.has(t.labels.chat ?? S.HOME)) byChat.set(t.labels.chat ?? S.HOME, t);
   const statusOf = (chat) => {
+    if (driver === "opencode") return S.statusOf(b, chat); // its terminal doesn't say
     const t = byChat.get(chat);
     if (!t) return null;
-    if (driver === "opencode") return "working";
     return typeof t.status === "string" ? t.status : driver === "claude" ? "starting" : "idle";
   };
   const chats = S.chatsOf(b).filter(Boolean);

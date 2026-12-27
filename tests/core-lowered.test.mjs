@@ -22,7 +22,7 @@ async function world(meta = {}, { status = "idle" } = {}) {
   const S = await mod("bots/store.js"), W = await mod("bots/work.js"), R = await mod("bots/runs.js");
   const [b] = await S.listBots();
   const [other] = await S.listBots(); // another window's
-  const runs = [], killed = [], sent = [], rules = [], stubborn = new Set();
+  const runs = [], killed = [], sent = [], rules = [], prompts = [], stubborn = new Set();
   let onRun = null, rows = [];
   programs("opencode", "omp");
   fake.commands.git = () => ({ code: 1, stdout: "", stderr: "not a repository" });
@@ -30,6 +30,9 @@ async function world(meta = {}, { status = "idle" } = {}) {
     if (args[0] !== "api") return ok("2.0.16");
     const [, method, path] = args, data = args.includes("--data") ? JSON.parse(args[args.indexOf("--data") + 1]) : undefined;
     if (method === "patch") rules.push(data.permissions);
+    // A prompt is the service's from then on; an interrupt of its session stops what it has.
+    if (path.endsWith("/prompt")) { prompts.push({ path, text: data.text }); rows = [...rows, { id: `msg_p${prompts.length}`, type: "user" }]; }
+    if (path.endsWith("/interrupt")) for (const p of prompts) if (p.path.split("/")[3] === path.split("/")[3]) p.stopped = true;
     if (path.startsWith("/api/location")) return ok(JSON.stringify({ directory: b.home, project: { directory: b.home } }));
     if (path.startsWith("/api/agent")) return ok('{"data":[{"id":"build","permissions":[]}]}');
     if (path === "/api/session/active") return ok('{"data":{}}');
@@ -54,7 +57,7 @@ async function world(meta = {}, { status = "idle" } = {}) {
     if (args[0] === "send") sent.push({ to: args.at(-2), text: args.at(-1) });
     return ok("{}");
   };
-  return { S, W, R, b, other, runs, killed, sent, rules, stubborn, onRun: (f) => { onRun = f; }, rows: (x) => { rows = x; } };
+  return { S, W, R, b, other, runs, killed, sent, rules, prompts, stubborn, onRun: (f) => { onRun = f; }, rows: (x) => { rows = x; } };
 }
 const lower = (w) => w.S.configure(w.other, { permission: "ask" });
 const live = (w) => w.runs.filter((r) => fake.terminals.some((t) => t.address === r.address));
@@ -161,7 +164,9 @@ test("an OpenCode message: the same, and its session is left asking", async () =
   await everywhere(async () => {
     const w = await world({ agent: "opencode" });
     return { ...w, go: () => w.S.send(w.b, "hello"), check: (x, e, where) => {
-      once(x, "hello", e, where);
+      const told = x.prompts.filter((p) => p.text.includes("hello"));
+      assert.ok(told.filter((p) => !p.stopped).length <= 1, `${where}: handed over twice`);
+      if (!told.length) assert.ok(e, `${where}: not sent, and nothing said`);
       if (x.rules.length && live(x).length) assert.ok(x.rules.at(-1).some((r) => r.action === "shell" && r.effect === "deny"), `${where}: the session still has Full's rules`);
     } };
   });
@@ -540,4 +545,22 @@ test("an OpenCode turn started under a mode chosen since is left to run", async 
   go();
   await older;
   assert.deepEqual([after, live(w).map((r) => r.labels.rights), kept().permission], [[], ["opencode:ask"], "ask"]);
+});
+
+// An OpenCode turn runs at the server: no terminal of ours says so, and it is not "nothing to end".
+test("an OpenCode turn with no terminal is asked about and ended, though another choice follows at once", async () => {
+  const w = await world({ agent: "opencode", session: "ses_a1" });
+  let counted = false;
+  // The mode is written; then another window counts a choice of its own, and goes away.
+  fake.after = () => {
+    if (counted || !existsSync(join(state(), "rights.json")) || kept().permission !== "ask") return;
+    counted = true;
+    const file = join(state(), "choices.json"), all = json(file);
+    put(file, { ...all, model: (all.model ?? 0) + 1 });
+  };
+  await lower(w);
+  fake.after = null;
+  assert.ok(counted, "the other choice was counted");
+  assert.ok(w.rules.length, "its session is told to ask");
+  assert.ok(fake.log.exec.some((e) => e.args.includes("/api/session/ses_a1/interrupt")), "and its turn is ended");
 });

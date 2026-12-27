@@ -52,18 +52,25 @@ async function service({ status = 200, headers = {}, active = [ME], flap = false
 }
 
 /** A reader started on a service. `url`: what "service status" says. `wait`: how long "api …/wait" lasts. */
-async function start(sv, { url = `http://127.0.0.1:${sv.port}`, wait = 300, password = SECRET, ...config } = {}) {
+async function start(sv, { url = `http://127.0.0.1:${sv.port}`, wait = 300, code = 0, password = SECRET, env = {}, ...config } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "reader-")), log = join(dir, "..", `${dir.split(/[\\/]/).pop()}.calls`);
-  const fake = `${log}.cjs`;
-  writeFileSync(fake, `const fs = require("fs"); const a = process.argv.slice(2);
+  const fake = `${log}.cjs`, at = `${log}.url`, runs = `${log}.runs`;
+  writeFileSync(at, url);
+  writeFileSync(runs, JSON.stringify({ data: { [ME]: { type: "running" } } }));
+  writeFileSync(fake, `const fs = require("fs"); const a = process.argv.slice(2); const url = fs.readFileSync(${JSON.stringify(at)}, "utf8");
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: a, env: process.env, pid: process.pid }) + "\\n");
-if (a[0] === "service") console.log(${JSON.stringify(url)});
-else if (a[0] === "pair") console.log("\\n  URLs      " + ${JSON.stringify(url)} + "\\n  Username  opencode\\n  Password  " + ${JSON.stringify(password)} + "\\n  Link      http://127.0.0.1/connect#${LINK}\\n");
-else if (a[0] === "api") setTimeout(() => {}, ${wait});`);
+// (One whose reader was killed goes too: it would keep the folder, its working one, from being removed.)
+setInterval(() => { try { process.kill(process.ppid, 0); } catch { process.exit(); } }, 100).unref();
+if (a[0] === "service") console.log(url);
+else if (a[0] === "pair") console.log("\\n  URLs      " + url + "\\n  Username  opencode\\n  Password  " + ${JSON.stringify(password)} + "\\n  Link      http://127.0.0.1/connect#${LINK}\\n");
+else if (a[0] === "api" && a[1] === "get") process.stdout.write(fs.readFileSync(${JSON.stringify(runs)}, "utf8"));
+else if (a[0] === "api") setTimeout(() => process.exit(${code}), ${wait});`);
   writeFileSync(join(dir, "config.json"), JSON.stringify({ opencode: [process.execPath, fake], session: ME, cwd: dir, aliveMs: 60000, silenceMs: 5000, quietMs: 30000, graceMs: 200, rotate: 400 * 1024, ...config }));
   writeFileSync(join(dir, "alive"), "");
   const r = { dir, out: "", code: null };
-  const child = spawn(process.execPath, [READER, dir], { stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [READER, dir], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
+  r.moved = (to) => writeFileSync(at, to);
+  r.says = (running) => writeFileSync(runs, running); // what "api get …/active" prints
   for (const s of [child.stdout, child.stderr]) s.on("data", (d) => (r.out += d));
   r.ended = new Promise((d) => child.on("close", (code) => { r.code = code; d(code); }));
   r.child = child;
@@ -82,8 +89,14 @@ else if (a[0] === "api") setTimeout(() => {}, ${wait});`);
   r.events = () => { tail(); return [...got.keys()].sort((a, b) => Number(a.match(/\d+/)) - Number(b.match(/\d+/))).flatMap((f) => got.get(f).map((l) => JSON.parse(l))); };
   r.calls = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
   r.up = () => until(() => r.state().status === "up");
-  made.push(async () => { clearInterval(timer); child.kill("SIGKILL"); await r.ended; // (Windows holds a folder a moment longer than the program that was started in it.)
-    for (const x of [dir, log, fake]) rmSync(x, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }); });
+  // (Windows keeps a folder for a moment after a program that worked in it was ended, and rmSync does not
+  // try again by itself there.)
+  const remove = async (x) => { for (let i = 0; ; i++) try { return rmSync(x, { recursive: true, force: true }); } catch (e) { if (i >= 100) throw e; await nap(100); } };
+  made.push(async () => { clearInterval(timer);
+    // (One started again without the loud variables is a process of its own.)
+    if (r.code === null && r.state().pid) try { process.kill(r.state().pid, "SIGKILL"); } catch {}
+    child.kill("SIGKILL"); await r.ended;
+    for (const x of [dir, log, fake, at, runs]) await remove(x); });
   return r;
 }
 
@@ -127,7 +140,7 @@ test("the password stays in its memory, also when a bot prints it", async () => 
 });
 
 test("only a service on this machine is talked to; the password isn't even asked for otherwise", async () => {
-  for (const url of ["http://192.168.1.20:4096", "http://example.com:4096", "http://127.0.0.1.example.com:4096", "https://127.0.0.1:4096", "stopped"]) {
+  for (const url of ["http://192.168.1.20:4096", "http://example.com:4096", "http://127.0.0.1.example.com:4096", "https://127.0.0.1:4096"]) {
     const sv = await service(), r = await start(sv, { url });
     assert.equal(await r.ended, 0, url);
     assert.deepEqual([r.state().status, sv.seen.length], ["ended", 0], url);
@@ -179,21 +192,28 @@ test("a stream that goes silent is taken up again", async () => {
 test("it ends when the app is gone", async () => {
   const sv = await service(), r = await start(sv, { aliveMs: 5000 });
   assert.ok(await r.up());
+  sv.send("session.text.delta", { sessionID: ME, delta: "the chat's words" });
+  assert.ok(await until(() => r.files().length === 1));
   const old = new Date(Date.now() - 60000);
   utimesSync(join(r.dir, "alive"), old, old);
   assert.equal(await r.ended, 0);
   assert.equal(r.state().reason, "app");
+  assert.deepEqual(r.files(), [], "what was said is not left behind");
 });
 
-test("it ends after a long quiet, but not while the owner is asked something", async () => {
-  const sv = await service(), r = await start(sv, { quietMs: 1500 });
+test("after a long quiet it asks what runs: it ends only when the turn no longer does", async () => {
+  const running = [ME], sv = await service({ active: running }), r = await start(sv, { quietMs: 1500 });
   assert.ok(await r.up());
   sv.send("permission.asked", { id: "per_1", sessionID: ME, action: "edit" });
   await nap(2500);
   assert.equal(r.code, null, "it waits with the question");
   sv.send("permission.replied", { sessionID: ME, requestID: "per_1", reply: "once" });
+  const asks = () => sv.seen.filter((q) => q.url === "/api/session/active").length, before = asks();
+  assert.ok(await until(() => asks() >= before + 2), "asked what runs, again and again");
+  assert.equal(r.code, null, "a command may take that long");
+  running.length = 0;
   assert.equal(await r.ended, 0);
-  assert.equal(r.state().reason, "quiet");
+  assert.equal(r.state().reason, "turn");
 });
 
 test("one reader a chat", async () => {
@@ -246,7 +266,7 @@ test("events of an earlier turn are gone when the next starts", async () => {
 
 test("a server that takes the stream and drops it at once is given up on, not asked forever", async () => {
   const sv = await service({ flap: true }), r = await start(sv, { wait: 4000 });
-  assert.ok(await until(() => r.state().status === "polling", 12000), `${JSON.stringify(r.state())} ${sv.seen.length}`);
+  assert.ok(await until(() => r.state().status === "polling", 20000), `${JSON.stringify(r.state())} ${sv.seen.length}`);
   const streams = sv.seen.filter((q) => q.url === "/api/event").length;
   assert.ok(streams <= 6, String(streams));
   assert.ok(r.events().filter((e) => e.type === "reader.gap").length <= 5);
@@ -306,11 +326,65 @@ test("an error says nothing: not the password, not anything", async () => {
 
 test("the app gone while it only waits for the turn: it ends, and its waiting command with it", async () => {
   const sv = await service({ status: 403 }), r = await start(sv, { wait: 60000, aliveMs: 5000 });
-  assert.ok(await until(() => r.state().status === "polling", 15000), JSON.stringify(r.state()));
+  const waiting = () => r.calls().find((c) => c.argv[0] === "api");
+  assert.ok(await until(() => r.state().status === "polling" && waiting(), 15000), JSON.stringify(r.state()));
   const old = new Date(Date.now() - 60000);
   utimesSync(join(r.dir, "alive"), old, old);
   assert.equal(await r.ended, 0);
   assert.equal(r.state().reason, "app");
-  const command = r.calls().find((c) => c.argv[0] === "api").pid;
+  const command = waiting().pid;
   assert.ok(await until(() => { try { process.kill(command, 0); return false; } catch { return true; } }), "its waiting command is still running");
+});
+
+// ---- what review11 found ----
+
+test("a wait that fails says nothing of the turn: it stays while the turn runs", async () => {
+  const sv = await service({ status: 403 }), r = await start(sv, { wait: 100, code: 1, askMs: 200 });
+  const asked = () => r.calls().filter((c) => c.argv[1] === "get").length;
+  assert.ok(await until(() => asked() >= 2), `${r.out} ${JSON.stringify(r.state())}`);
+  assert.deepEqual([r.code, r.state().status], [null, "polling"]);
+  r.says(JSON.stringify({ data: {} }));
+  assert.equal(await r.ended, 0);
+  assert.equal(r.state().reason, "turn");
+});
+
+test("when nothing says whether the turn runs, it is not said to be over", async () => {
+  const sv = await service({ status: 403 }), r = await start(sv, { wait: 100, code: 1, askMs: 200 });
+  r.says("Error: not found");
+  assert.equal(await r.ended, 0, r.out);
+  assert.deepEqual([r.state().status, r.state().reason], ["ended", "error"]);
+});
+
+test("after a drop the service is asked anew, and the old port is not sent the password again", async () => {
+  const sv = await service(), two = await service(), r = await start(sv);
+  assert.ok(await r.up(), r.out);
+  r.moved(`http://127.0.0.1:${two.port}`);
+  sv.drop();
+  assert.ok(await until(() => two.open.size === 1), `${sv.seen.length} ${two.seen.length}`);
+  assert.equal(sv.seen.filter((q) => q.url === "/api/event").length, 1);
+  two.send("session.execution.succeeded", { sessionID: ME });
+  assert.equal(await r.ended, 0);
+  secretFree(r);
+});
+
+test("a service the owner stopped is left stopped: nothing is asked of it that would start it", async () => {
+  const off = await service(), s = await start(off, { url: "stopped" });
+  assert.equal(await s.ended, 0, s.out);
+  assert.deepEqual([s.state().reason, s.calls().map((c) => c.argv[0])], ["service", ["service"]]);
+  const sv = await service(), r = await start(sv);
+  assert.ok(await r.up(), r.out);
+  r.moved("stopped");
+  sv.drop();
+  assert.equal(await r.ended, 0);
+  assert.equal(r.state().reason, "service");
+  assert.ok(!r.calls().some((c) => c.argv[0] === "api"), JSON.stringify(r.calls().map((c) => c.argv)));
+});
+
+test("variables that make Node print what it sends don't reach the reader or its programs", async () => {
+  const sv = await service(), r = await start(sv, { env: { NODE_DEBUG: "http,net", NODE_DEBUG_NATIVE: "http2", NODE_OPTIONS: "--no-warnings" } });
+  assert.ok(await r.up(), r.out);
+  sv.send("session.execution.succeeded", { sessionID: ME });
+  assert.equal(await r.ended, 0);
+  secretFree(r);
+  assert.ok(r.calls().length && !r.calls().some((c) => c.env.NODE_DEBUG || c.env.NODE_DEBUG_NATIVE || c.env.NODE_OPTIONS));
 });
