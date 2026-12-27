@@ -40,7 +40,7 @@ import { readUsage } from "./usage.js";
 import { Deck, feedTail, isLive } from "./cards.js";
 import { readAsks, readState, answer as answerAsk, requestKey } from "./asks.js";
 import { askState, askLeft } from "./chatasks.js";
-import { watch as watchTurn, asksQuestion } from "./opencode.js";
+import { watch as watchTurn, asksQuestion, askIds } from "./opencode.js";
 import { composerState, openDraft, submit, holdWaiting, addFiles, addText, giveBack as intoBox } from "./chatcomposer.js";
 import { composerSays } from "./room.js";
 import { settingsSays, keepFile, keptFile, flushFiles } from "./files.js";
@@ -746,21 +746,34 @@ export default class Bots extends View {
     const busy = (s) => s === "working" || s === "starting" || s === "blocked";
     // An OpenCode turn says it asks, or is taken up again after the app was closed, only when looked at.
     for (const b of this.bots) if (S.driverOf(b) === "opencode") for (const c of S.allChats(b)) watchTurn(b, c.id).catch(() => {});
-    const snap = snapshot(this);
+    const snap = snapshot(this), atOpen = [];
     for (const b of this.bots) {
       for (const c of S.allChats(b)) {
         const key = `${b.slug}/${c.id}`, now = snap.of(b).statusOf(c.id), before = this.wasChat[key];
         this.wasChat[key] = now;
         if (busy(before) && !busy(now)) this.turnEnded(b, c, cx);
       }
-      const n = this.needs(b, snap), prev = this.was[b.slug];
-      this.was[b.slug] = { n };
-      if (!prev || n <= prev.n || b.paused || b.notify?.needs === false) continue;
+      const n = this.needs(b, snap), prev = this.was[b.slug], items = snap.of(b).asks.length;
+      // What waits apart from OpenCode's turns: a rise there is new whatever those show.
+      const rest = n - snap.of(b).terms.filter((t) => t.labels?.turn && S.statusAt(t) === "blocked").length;
+      this.was[b.slug] = { n, rest };
+      // The first look since the app started (not since this copy did) says what already waits in an agent.
+      const looked = shared("bots.looked") ?? {}, first = !prev && !looked[b.slug];
+      if (first) setShared("bots.looked", { ...looked, [b.slug]: true });
+      // A follower started anew shows the same asks again: they are not said again.
+      const ids = S.driverOf(b) === "opencode" ? S.allChats(b).flatMap((c) => askIds(b.slug, c.id)) : [];
+      const told = ((this.toldAsks ??= {})[b.slug] ??= new Set()), again = ids.length > 0 && ids.every((id) => told.has(id)) && rest <= prev?.rest;
+      for (const id of ids) told.add(id);
+      if (n <= (prev ? prev.n : first ? items : n) || again || b.paused || b.notify?.needs === false) continue;
       if (viewOpen() && shared("bots.shown") === b.slug) continue;
       const asked = (this.itemsBy[b.slug] ?? []).filter((i) => i.status === "needs_you" && !i.snoozed).sort((x, y) => y.mtime - x.mtime)[0];
-      notify(asked?.ask ? { title: `${b.name} asked you`, body: `#${asked.n} ${asked.title} · ${asked.ask.question}`, level: "warning", action: { name: `bots.open-${b.slug}` } }
+      const say = () => notify(asked?.ask ? { title: `${b.name} asked you`, body: `#${asked.n} ${asked.title} · ${asked.ask.question}`, level: "warning", action: { name: `bots.open-${b.slug}` } }
         : { title: `${b.name} needs you`, level: "warning", action: { name: `bots.open-${b.slug}` } });
+      if (first) atOpen.push(say); else say();
     }
+    // (Found waiting as the app opened: one notification for all of them.)
+    if (atOpen.length > 1) notify({ title: `${atOpen.length} bots need you`, level: "warning" });
+    else atOpen[0]?.();
   }
 
   // A chat's turn is over: its own edits are its own news, memory is guarded, a usage limit is
@@ -2846,6 +2859,7 @@ export default class Bots extends View {
 
   // Ends what still runs with other rights (panel.js). What is at work would be cut off, so that is
   // asked about first; `named`: the ones at work the owner has already agreed to end.
+  stopUnread(slug, cx) { return this.act(cx, () => S.stopUnread(slug)); }
   restartStale(b, cx, named = []) {
     const ends = S.staleTerms(b), atWork = (t) => ["working", "starting", "blocked"].includes(S.statusAt(t));
     const busy = ends.filter(atWork).map((t) => t.address);

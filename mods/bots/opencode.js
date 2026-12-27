@@ -21,6 +21,8 @@ const waiting = new Map(), tended = new Map(), seen = new Map(), looking = new M
 /** Whether a chat's turn waits for an answer. */
 export const asking = (slug, chat) => (waiting.get(chatId(slug, chat))?.length ?? 0) > 0;
 /** Whether one of them is a question, not an approval. */
+/** The ids of what a chat waits for. */
+export const askIds = (slug, chat) => (waiting.get(chatId(slug, chat)) ?? []).map((c) => c.id);
 export const asksQuestion = (slug, chat) => Boolean(waiting.get(chatId(slug, chat))?.some((c) => c.kind === "question"));
 /** The cards of what the bot's turns wait on. */
 export const cached = (b) => [...waiting].filter(([key]) => key.startsWith(`${b.slug}/`) && term(b, key.slice(b.slug.length + 1))).flatMap(([, cards]) => cards);

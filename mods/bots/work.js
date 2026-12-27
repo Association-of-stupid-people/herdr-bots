@@ -236,7 +236,7 @@ export async function prOf(folder, branch) {
 const LOWERED = "Stopped: rights were lowered";
 const markEnded = (b, n, lowered) => update(madePath(b), (all) => (all[n] && Boolean(all[n].lowered) !== lowered ? { ...all, [n]: { ...all[n], lowered: lowered || undefined } } : undefined), {});
 // The mode was lowered under a worker at work (store.js ends it): its card says why, and so does the bot.
-onWorkerStopped(async (b, n) => {
+onWorkerStopped(async (b, n, words = LOWERED) => {
   const w = (await listWorkers(b)).find((x) => String(x.n) === String(n));
   // One whose card still says it is starting: whoever starts it starts it again, or its card never
   // learns why it went. It is noted where the bot does not write, and said when the card is looked at.
@@ -246,10 +246,10 @@ onWorkerStopped(async (b, n) => {
   }
   if (!w || !["running", "asked"].includes(w.status)) return null;
   const path = `${b.home}/workers/${w.file}`;
-  await patchNow(path, (d) => Object.assign(d, { status: "stopped", error: LOWERED }));
+  await patchNow(path, (d) => Object.assign(d, { status: "stopped", error: words }));
   return async (failed) => {
     if (failed) return patchNow(path, (d) => Object.assign(d, { status: w.status, error: `${failed.message}. It still runs with more rights than you allow now.` }));
-    await mail(b, `[Herdr worker #${w.n} stopped] ${LOWERED}. Its work so far is in ${w.folder}.${await hintFor(b, w, "stopped")}`);
+    await mail(b, `[Herdr worker #${w.n} stopped] ${words}. Its work so far is in ${w.folder}.${await hintFor(b, w, "stopped")}`);
   };
 });
 

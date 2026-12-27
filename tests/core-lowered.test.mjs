@@ -595,3 +595,12 @@ test("an OpenCode turn with no terminal is asked about and ended, though another
   assert.ok(w.rules.length, "its session is told to ask");
   assert.ok(fake.log.exec.some((e) => e.args.includes("/api/session/ses_a1/interrupt")), "and its turn is ended");
 });
+
+test("Restart of a worker with no label, started before the update, says it was restarted, not that rights were lowered", async () => {
+  const w = await world({ permission: "ask" });
+  const k = await withWorker(w, { status: "running", session: "s1" });
+  put(join(w.b.home, "workers", "1.json"), { ...k.file(), folder: k.project });
+  chat(w, "t-work", { worker: "1" });
+  await w.S.restartStale(w.other);
+  assert.deepEqual([w.killed, k.file().status, k.file().error], [["t-work"], "stopped", "Stopped: restarted by you"]);
+});

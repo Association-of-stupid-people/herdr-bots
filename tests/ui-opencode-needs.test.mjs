@@ -12,7 +12,7 @@ const SESSION = "ses_bot1";
 const PERMIT = { id: "per_1", action: "shell", resources: ["ls"] };
 const FORM = { id: "frm_1", title: "Pick", fields: [{ key: "a", type: "string", title: "Which one?", options: [{ label: "A", value: "a" }] }] };
 
-async function sidebar() {
+async function sidebar({ also = [] } = {}) {
   reset({ layout: LAYOUT });
   await makeBot("scout", { first: false, agent: "opencode", session: SESSION, permission: "ask" });
   await makeBot("clerk", { first: false });
@@ -27,7 +27,7 @@ async function sidebar() {
     return ok(JSON.stringify({ data: path.endsWith("/permission") ? now.permissions : path.endsWith("/form") ? now.forms : { [SESSION]: {} } }));
   };
   fake.commands.hc = (args) => { if (args[0] === "get") asked.push(args.join(" ")); return ok("{}"); };
-  fake.terminals = [term("scout", null, { chat: "home", turn: "1", rights: "opencode:ask" }, "t-turn")];
+  fake.terminals = [term("scout", null, { chat: "home", turn: "1", rights: "opencode:ask" }, "t-turn"), ...also];
   const dir = O.turnDir(scout, "home");
   let written = "";
   const wrote = (type) => {
@@ -114,4 +114,64 @@ test("a turn that ended while nobody followed: the row lets go", async (t) => {
   Date.now = () => real() + 20000;
   t.after(() => { Date.now = real; });
   assert.deepEqual((await looked(w)).slice(0, 4), [null, null, null, null]);
+});
+
+// ---- told at the right times ----
+
+test("a bot already waiting when the app opens is said, once, also when another copy looks after", async () => {
+  const w = await sidebar({ also: [term("clerk", "blocked", { chat: "home" })] });
+  assert.deepEqual(w.told(), ["Clerk needs you"]);
+  w.view.was = {}; // the copy that leads now has looked at nothing yet
+  await w.ticks();
+  assert.deepEqual(w.told(), ["Clerk needs you"]);
+});
+
+test("an ask already told is not told again when the chat's follower is started anew", async () => {
+  const w = await sidebar(), turn = fake.terminals[0];
+  w.now.permissions = [PERMIT];
+  w.wrote("permission.asked");
+  await w.ticks(6);
+  assert.deepEqual(w.told(), ["Scout needs you"]);
+  fake.terminals = [];
+  await w.ticks();
+  fake.terminals = [{ ...turn, address: "t-turn2" }];
+  w.wrote("permission.asked");
+  await w.ticks(6);
+  assert.match(w.said(), /Wants your approval/);
+  assert.deepEqual(w.told(), ["Scout needs you"]);
+  w.now.permissions = [];
+  w.wrote("permission.replied");
+  await w.ticks();
+  w.now.permissions = [{ ...PERMIT, id: "per_2" }];
+  w.wrote("permission.asked");
+  await w.ticks(6);
+  assert.deepEqual(w.told(), ["Scout needs you", "Scout needs you"], "a new one is");
+});
+
+test("a bot whose bot.json can't be read has a Stop on its notice while something of it runs", async () => {
+  const w = await sidebar();
+  writeFileSync(`${fake.home}/.herdr/bots/clerk/bot.json`, "{ not json");
+  fake.terminals = [...fake.terminals, term("clerk", "working", { chat: "home" })];
+  await w.view.reload(w.cx);
+  await idle();
+  assert.match(w.said(), /Couldn't read the bot “clerk”/);
+  assert.match(w.said(), /(^|\n)Stop(\n|$)/);
+});
+
+const titles = () => fake.log.notify.map((x) => x.title).filter((t) => /needs? you/.test(t));
+
+test("several bots waiting when the app opens are said in one notification", async () => {
+  await sidebar({ also: [term("clerk", "blocked", { chat: "home" }), term("scout", "blocked", { worker: "1" })] });
+  assert.deepEqual(titles(), ["2 bots need you"]);
+});
+
+test("a worker that starts to wait is told while an ask already told still waits", async () => {
+  const w = await sidebar();
+  w.now.permissions = [PERMIT];
+  w.wrote("permission.asked");
+  await w.ticks(6);
+  assert.deepEqual(titles(), ["Scout needs you"]);
+  fake.terminals = [...fake.terminals, term("scout", "blocked", { worker: "1" })];
+  await w.ticks();
+  assert.deepEqual(titles(), ["Scout needs you", "Scout needs you"]);
 });

@@ -20,7 +20,7 @@ import { exec, find, argvOf, within, CMD_REFUSED, IS_WINDOWS } from "./win.js";
 import { need, noteAgents } from "./env.js";
 import { launchArgs, clear, sweep } from "./stream.js";
 import { dropWords } from "./unsaved.js";
-import { send as sendTurn, asking, unfinished, settle, ended, free, waitsStopped } from "./opencode.js";
+import { send as sendTurn, asking, unfinished, settle, ended, free, waitsStopped, turnDir } from "./opencode.js";
 import { entryOf, opencodeRules, opencodeModels, modeOf, modesOf, screenArgs, cached, remember } from "./harness.js";
 import { rightsOf, writeRights, choiceOf, markAdopted, claudeRules, checkFolder, toolsPath, safeId } from "./rights.js";
 import { home, readTextFile, writeTextFile, terminals } from "herdr";
@@ -437,10 +437,10 @@ let workerStopping = async () => null;
 /** work.js: called before a lowering ends a worker; gives what to call after, with the error if it lives on. */
 export const onWorkerStopped = (fn) => { workerStopping = fn; };
 // Ends a terminal; a worker that has more than the bot may do now says why, and `tell` gets what tells its bot.
-const endFor = (b, tell, spare) => async (t) => {
+const endFor = (b, tell, spare, words) => async (t) => {
   if (await spare?.([t])) return;
   if (!t.labels?.worker || !exceeds(t, permissionOf(b)[0])) return signal(t);
-  const after = await workerStopping(b, t.labels.worker).catch(() => null);
+  const after = await workerStopping(b, t.labels.worker, words?.(t)).catch(() => null);
   try { await signal(t); } catch (e) { await after?.(e); throw e; }
   tell.push(after);
 };
@@ -607,7 +607,9 @@ async function openSession(b, oc, session, title, mode) {
   // The list above is of the folder the service started in: the bot's own folder may switch "build" off too.
   // (Only whether it is there is taken from that one, no rules.)
   const has = (list) => !list.length || list.some((a) => a.id === "build");
-  if (!has(agents) || !has(await folderAgents(b, api))) throw new Error(`OpenCode's agent "build" is switched off or missing in OpenCode's settings (yours, or those in ${b.name}'s folder), and ${b.name} runs on it, so your message was not sent. Switch it on again, then send.`);
+  const folder = await folderAgents(b, api);
+  if (!has(agents) || !has(folder ?? [])) throw new Error(`OpenCode's agent "build" is switched off or missing in OpenCode's settings (yours, or those in ${b.name}'s folder), and ${b.name} runs on it, so your message was not sent. Switch it on again, then send.`);
+  if (folder && !folder.length) throw new Error(`OpenCode hasn't loaded ${b.name}'s folder yet, so your message was not sent. Try again.`);
   if (!theirs && mode !== "full") throw new Error("Couldn't read OpenCode's permission rules, so your message was not sent. Try again.");
   // The turn runs as "build", whatever their default agent is: the built-in Plan refuses every edit.
   await must(await api("post", `${at}/agent`, { agent: "build" }));
@@ -615,20 +617,33 @@ async function openSession(b, oc, session, title, mode) {
   // An agent of their own that they made the default keeps what it refuses.
   const its = own.agent && !["build", "plan"].includes(own.agent) ? agents.find((a) => a.id === own.agent)?.permissions ?? [] : [];
   const refused = its.filter((r) => r.effect !== "allow" && !theirs?.some((x) => x.action === r.action && x.resource === r.resource && x.effect === r.effect));
+  // With Full, what the files in the bot's own folder refuse holds too. (With less, a send from a folder
+  // with such a file is refused already.)
+  const there = (mode === "full" ? await folderDenies(b, api) : []).filter((r) => !theirs?.some((x) => x.action === r.action && x.resource === r.resource && x.effect === r.effect));
   // (Full with their rules unread: none of ours, so theirs decide and what they ask is a card.)
-  await must(await api("patch", at, { permissions: theirs ? opencodeRules(mode, [...theirs, ...refused], own.allows) : [] }));
+  await must(await api("patch", at, { permissions: theirs ? opencodeRules(mode, [...theirs, ...refused, ...there], own.allows) : [] }));
 }
 
-// The agents listed for the bot's folder; empty when that can't be told.
+// The agents listed for the bot's folder: empty while it isn't loaded, null when that can't be told.
 async function folderAgents(b, api) {
   for (let i = 0; i < 5; i++) {
     if (i) await exec("sleep", ["0.3"]);
     let data = null;
     try { data = JSON.parse((await api("get", `/api/agent?location%5Bdirectory%5D=${encodeURIComponent(b.home)}`)).stdout).data; } catch {}
-    if (!Array.isArray(data)) break;
+    if (!Array.isArray(data)) return null;
     if (data.length) return data; // (empty until OpenCode has loaded the folder's settings)
   }
   return [];
+}
+
+// What the settings files inside the bot's own folder refuse. Never what they allow (the bot can write
+// them), nor anything of a folder above, which would hold for other bots too.
+async function folderDenies(b, api) {
+  let docs = [];
+  try { docs = JSON.parse((await api("get", `/api/config?location%5Bdirectory%5D=${encodeURIComponent(b.home)}`)).stdout); } catch {}
+  const flat = (p) => `${String(p ?? "").replace(/\\/g, "/").toLowerCase()}/`;
+  return (Array.isArray(docs) ? docs : []).filter((d) => d?.type === "document" && flat(d.path).startsWith(flat(b.home)))
+    .flatMap((d) => [...(d.info?.permissions ?? []), ...(d.info?.agents?.build?.permissions ?? [])]).filter((r) => r?.effect === "deny");
 }
 
 // What the person's own settings files say, without those under ~/.herdr, which bots can write:
@@ -672,8 +687,14 @@ async function postOpencode(b, chat, text) {
   const oc = await resolve("opencode");
   let session = sessionOf(b, chat);
   // One of another bot's folder (or of this one's under an older name) is not this chat's: nothing here could end its turn.
-  if (elsewhere(b, await folderOf(b, oc, session))) {
+  const folder = await folderOf(b, oc, session);
+  if (elsewhere(b, folder)) {
     await endTurn(b, session, { over: true }); // what it still does there: nothing would name it after this (another bot's is left alone)
+    // Its conversation stays in the history, as New chat keeps one. Never another bot's, nor a room's.
+    if (!String(chat).startsWith("g-") && !(await anothers(b, folder))) {
+      const kept = { id: `c${hex(6)}`, title: `${chatOf(b, chat).title} · ${isoNow().slice(5, 16).replace("T", " ")}`, session, created: isoNow(), past: true };
+      await saveMeta(b, (now) => ({ chats: [...entries(now.chats), kept] }));
+    }
     session = newSession(b);
   }
   await saveSession(b, chat, session);
@@ -1080,9 +1101,25 @@ export async function answerAt(address, yes) {
 // The OpenCode session to end for a chat id, of a deleted or closed chat too. Never the Home Chat's
 // for an id that names no chat, as chatOf would give.
 const sessionToEnd = (b, chat) => safeId([...allChats(b), ...entries(b.deleted), ...entries(b.closed)].find((c) => c.id === chat)?.session);
+// `b`, or the bot read again when it was read before the chat was made: else nothing of it would end.
+const knowing = async (b, chat) => ([...allChats(b), ...entries(b.deleted), ...entries(b.closed)].some((c) => c.id === chat) ? b : (await readBot(b.slug)) ?? b);
+
+// A bot whose bot.json can't be read is off the list, and what it runs goes on: its terminals are
+// ended, and an OpenCode turn by the session kept for its follower, where the bot does not write.
+export async function stopUnread(slug) {
+  const b = { slug, name: slug, home: `${root(home())}/${slug}` };
+  await endEach(b, termsOf(b), null, async (t) => {
+    if (t.labels?.turn) {
+      const kept = await readTextFile(`${turnDir(b, t.labels.chat ?? HOME)}/config.json`);
+      await endTurn(b, JSON.parse(kept ?? "{}").session, { over: true });
+    }
+    await signal(t);
+  });
+}
 
 /** Stops what a chat is doing now, as its stop key would; the chat stays. */
 export async function interrupt(b, chat = HOME) {
+  b = await knowing(b, chat);
   const t = term(b, chat);
   const done = driverOf(b) === "opencode" && (await endTurn(b, sessionToEnd(b, chat)));
   if (t) await signal(t, driverOf(b) === "opencode" ? "kill" : "interrupt");
@@ -1116,7 +1153,8 @@ async function endTurn(b, session, { lock = false, over = lock, spare = async ()
   const oc = await find("opencode");
   if (!oc) return;
   // The id is the bot's word. A session of another bot's folder is not its to end.
-  if (await anothers(b, await folderOf(b, oc, session))) return;
+  const folder = await folderOf(b, oc, session);
+  if (await anothers(b, folder)) return;
   let failed = null;
   const api = async (method, path, data) => {
     const r = await exec(oc, ["api", method, path, ...(data ? ["--data", JSON.stringify(data)] : [])], { cwd: b.home, timeout: 30000 });
@@ -1148,9 +1186,12 @@ async function endTurn(b, session, { lock = false, over = lock, spare = async ()
     if (!under.length) break;
   }
   if (over && !(await spare())) {
-    const where = `location%5Bdirectory%5D=${encodeURIComponent(b.home)}`;
-    for (const x of (await list(`/api/shell?${where}`)) ?? []) {
-      if (x.status === "running" && /^sh_\w+$/.test(x.id) && await kin(x.metadata?.sessionID)) await api("delete", `/api/shell/${x.id}?${where}`);
+    // (A folder renamed by hand: what was started before is listed under its old name.)
+    for (const dir of [b.home, ...(elsewhere(b, folder) ? [folder] : [])]) {
+      const where = `location%5Bdirectory%5D=${encodeURIComponent(dir)}`;
+      for (const x of (await list(`/api/shell?${where}`)) ?? []) {
+        if (x.status === "running" && /^sh_\w+$/.test(x.id) && await kin(x.metadata?.sessionID)) await api("delete", `/api/shell/${x.id}?${where}`);
+      }
     }
   }
   if (failed) throw new Error(`Couldn't stop OpenCode's turn: ${failed}. It may still be working.`);
@@ -1178,6 +1219,7 @@ function kinOf(api, session, unknown) {
 
 /** Ends what one chat is running. */
 export async function stop(b, chat = HOME) {
+  b = await knowing(b, chat);
   const t = term(b, chat);
   // With nothing shown, an OpenCode that can't be asked (it won't start) holds nothing back.
   let done = false;
@@ -1246,7 +1288,8 @@ export async function restartStale(b) {
     if (!t.labels?.worker && (driverOf(b) === "opencode" || t.labels?.rights?.startsWith("opencode:"))) await endTurn(b, sessionToEnd(b, t.labels?.chat ?? HOME), { over: true }).catch((e) => { unended ??= e; });
   }
   const tell = [];
-  try { await endEach(b, terms, unended, endFor(b, tell)); }
+  // (One with no label was started before the update: its rights are not known to have been lowered.)
+  try { await endEach(b, terms, unended, endFor(b, tell, undefined, (t) => (t.labels?.rights ? undefined : "Stopped: restarted by you"))); }
   finally { await tellAll(tell); }
 }
 
@@ -1295,8 +1338,12 @@ export async function configure(b, patch) {
     await writeRights(b.slug, keep, b, keep.permission === undefined ? undefined : mine.permission);
     const { permission, ...shown } = keep;
     // (The chats are read as they are now: one added meanwhile stays.)
-    await saveMeta(b, harness ? (meta) => ({ ...shown, session: newSession(b), chats: entries(meta.chats).map((c) => ({ ...c, session: newSession(b) })),
-      rooms: entries(meta.rooms).map((c) => ({ ...c, session: newSession(b) })) }) : shown);
+    // (A session this app made for OpenCode, found on the way back to it, is from before a rename by
+    // hand, which left the bot on another harness: kept, so that the next message puts it in the
+    // history. Never another id, which may name a chat of the owner's own.)
+    const next = (id) => (patch.agent === "opencode" && /^ses_bot[0-9a-f]{20}$/.test(id) ? id : newSession(b));
+    await saveMeta(b, harness ? (meta) => ({ ...shown, session: next(meta.session), chats: entries(meta.chats).map((c) => ({ ...c, session: next(c.session) })),
+      rooms: entries(meta.rooms).map((c) => ({ ...c, session: next(c.session) })) }) : shown);
     if (permission !== undefined) await showMode(b);
     if (keep.model) await remember(agentOf(b), keep.model, put).catch(() => {});
     await rightsNow(b);

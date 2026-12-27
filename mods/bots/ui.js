@@ -2,7 +2,7 @@
 
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { notify } from "herdr";
+import { notify, terminals } from "herdr";
 import * as Win from "./win.js";
 import * as Env from "./env.js";
 import { button as kitButton } from "./kit.js";
@@ -246,7 +246,10 @@ export function setupCard(v, t, where, agent = "claude") {
     .child(div().text_size(side ? 12 : 13).font_semibold().truncate().child(title(x)))
     .when(!side, (el) => el.child(div().text_size(12).text_color(state.errors?.[x.key] ? t.ansi1 : t.muted).child(why(x))))
     .child(h_flex().gap(6).when(!side, (el) => el.flex_wrap()).children(buttons(x))));
-  if (unread.length) cards.push(div().id("setup-unread").flex_none().mx(side ? 8 : 0).mb(6).px(10).h(PROBLEMS_ROW - 6).flex().items_center().rounded(10).border_1().border_color(t.ansi1)
-    .text_size(11.5).text_color(t.ansi1).tooltip(unread.map((p) => `${p.slug}: ${p.error}`).join("\n")).child(div().min_w(0).truncate().child(unreadText)));
+  // Such a bot has no row, so what it runs is stopped from here.
+  const running = unread.filter((p) => p.slug && terminals().some((x) => x.state === "live" && x.labels?.bot === p.slug));
+  if (unread.length) cards.push(h_flex().id("setup-unread").flex_none().mx(side ? 8 : 0).mb(6).px(10).gap(6).h(PROBLEMS_ROW - 6).items_center().rounded(10).border_1().border_color(t.ansi1)
+    .text_size(11.5).text_color(t.ansi1).tooltip(unread.map((p) => `${p.slug}: ${p.error}`).join("\n")).child(div().flex_1().min_w(0).truncate().child(unreadText))
+    .children(running.map((p) => kitButton(`setup-stop-${p.slug}`, running.length > 1 ? `Stop ${p.slug}` : "Stop", t, (cx) => v.stopUnread(p.slug, cx), { size: "sm" }))));
   return cards;
 }
