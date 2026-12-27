@@ -74,6 +74,15 @@ for (const broken of ["readQueue", "readMeter", "readDock", "askKinds", "settleS
   assert.equal((await logged(() => ticks(m, 1))).length, 1, "broken again after it worked: said again");
 });
 
+test("the mark beside a bot stays while its screens can't be told", async () => {
+  const w = await world(), m = await opened(); await ticks(m); m.draw();
+  w.add("t1", { msg: "" }); fake.terminals = fake.terminals.map((x) => ({ ...x, status: "starting" }));
+  fake.shared.set("bots.ask", { slug: "scout", n: 1 }); m.v.asks = {};
+  m.v.readScreens = () => { throw new TypeError("no terminals today"); };
+  await logged(() => ticks(m, 1));
+  assert.deepEqual(fake.shared.get("bots.ask"), { slug: "scout", n: 1 });
+});
+
 test("a room's look whose card throws still moves the room's turns, and logs it", async () => {
   const w = await world();
   await makeBot("clerk", { name: "Clerk", first: false });

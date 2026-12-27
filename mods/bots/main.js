@@ -1667,7 +1667,9 @@ export default class Bots extends View {
     if (!b) return;
     this.step("readQueue", () => this.readQueue(b, this.chat, cx)); // another window may have sent or queued
     this.step("readMeter", () => this.readMeter(b, cx));
-    let st, reading = false; // (st: undefined when it can't be told; nothing is then judged by it)
+    // (st: undefined when it can't be told; nothing is then judged by it. reading: until the screens
+    // were looked at, a mark of what they ask stays.)
+    let st, reading = true;
     this.step("status", () => { st = S.statusOf(b, this.chat); });
     this.step("terminals", () => {
       reading = this.readScreens(b, cx);
