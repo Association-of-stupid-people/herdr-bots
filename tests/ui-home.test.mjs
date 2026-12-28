@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, mod, texts, walk, byId, fire, makeBot } from "./support/harness.mjs";
+import { command } from "./support/herdr.mjs";
 import { view, bot, idle } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const item = (n, more = {}) => ({ n, title: `Item ${n}`, status: "planned", asks: [], links: [], activity: [], description: "", chat: "home", mtime: Date.now(), ...more });
 async function shown(items) {
@@ -12,7 +16,7 @@ async function shown(items) {
   s.v.bots = [b]; s.v.sel = "ann"; s.v.side = "home"; s.v.itemsBy.ann = items;
   const H = await mod("bots/home.js");
   const t = (await import("./support/harness.mjs")).theme();
-  return { ...s, b, home: () => H.side(s.v, b, t, true) };
+  return { ...s, b, home: () => H.side(s.v, b, t, true), draw: () => H.side(s.v, b, t, true) };
 }
 
 test("Home's search finds items in folded sections; arrows and Enter open one", async () => {
@@ -185,4 +189,89 @@ test("an option with a comma in it stays one pick", async () => {
   press("opt-1-1");
   assert.ok(byId(home(), "opt-1-1"));
   assert.deepEqual(v.held["ann#1"]["Two?"], ["Red, blue"]);
+});
+
+test("what takes its own control away leaves the keyboard in the panel", async () => {
+  const { v, cx, home } = await shown([item(1, { status: "working" }), item(2, { stale: true })]);
+  const kept = (id, ...event) => {
+    v.bodyFocus.focused = false;
+    fire(byId(home(), id), "on_click", event[0] ?? {}, cx);
+    assert.ok(v.bodyFocus.focused, id);
+  };
+  kept("item-1");
+  assert.equal(v.item, 1);
+  kept("item-back");
+  v.setFold(bot("ann"), "stale", false);
+  kept("stale-cancel");
+  kept("stale-keep");
+  v.toggleItemSearch(cx);
+  v.bodyFocus.focused = false;
+  v.toggleItemSearch(cx);
+  assert.ok(v.bodyFocus.focused, "closing the search");
+});
+
+test("Home's and an item's controls are named buttons, and x picks a marked row", async () => {
+  const { v, cx, home } = await shown([item(1, { status: "needs_you", asks: asks.slice(0, 1), ask: asks[0], links: ["notes.md"] }), item(2, { status: "working" })]);
+  const buttons = (el, ids) => {
+    for (const id of ids) {
+      const found = byId(el, id);
+      assert.equal(found?.$tag, "button", id);
+    }
+  };
+  buttons(home(), ["sec-needs_you", "item-2", "items-search", "flt", "side-settings", "head-face", "head-more"]);
+  const row = byId(home(), "item-2");
+  fire(row, "on_key_up", { key: "tab" }, cx);
+  fire(byId(home(), "item-2"), "on_key_down", { key: "x" }, cx);
+  assert.deepEqual([...v.picked], [2]);
+  buttons(home(), ["picks-move", "picks-clear"]);
+  v.clearPicks();
+  v.item = 1;
+  buttons(home(), ["item-back", "item-status", "item-snooze", "item-chat", "link-0", "opt-0", "ask-type-0", "ask-reply", "item-send"]);
+});
+
+// The kit adds the rows' heights up to know what is in view: anything else in the area, and no key runs in it.
+test("everything in Home's and an item's scrolling part is one of inView's rows", async () => {
+  const { v, home } = await shown([item(1, { status: "needs_you", asks, ask: asks[0] })]);
+  const rows = (area) => {
+    const kids = byId(home(), area).$kids;
+    assert.ok(kids.length > 1, area);
+    for (const kid of kids) assert.ok(kid.$calls.some(([n, a]) => n === "id" && String(a[0]).includes("-at-")), `${area}: a child that is not a row`);
+  };
+  rows("home-rows");
+  v.item = 1;
+  rows("item-body");
+});
+
+test("\"Select\" in an item's menu picks that item", async () => {
+  const { v, b } = await shown([item(1), item(2)]);
+  v.itemMenu(b, [v.itemsBy.ann[1]], "row");
+  const [label, verb] = fake.log.openOverlay.at(-1).props.items[0];
+  assert.equal(label, "Select");
+  command(verb);
+  await idle();
+  assert.deepEqual([...v.picked], [2]);
+});
+
+// Every copy of the mod hears a command: the next menu opens in the one whose menu asked for it.
+test("a menu that opens the next one keeps both in the view, on the button that asked", async () => {
+  const { v, cx, b } = await shown([item(1)]);
+  b.closed = [{ id: "c2", title: "Old one", session: "s2", agent: "claude" }];
+  b.chats ??= [];
+  const draw = () => v.render();
+  fire(byId(draw(), "head-more"), "on_click", {}, cx);
+  const row = (label) => walk(byId(draw(), "bots-menu")).find((e) => e.$calls.some(([n, a]) => n === "accessibility_label" && a[0] === label));
+  fire(row("Reopen a closed chat…"), "on_click", { stop_propagation() {} }, cx);
+  assert.equal(byId(draw(), "bots-menu"), undefined, "the first menu shut");
+  command("closed-ann");
+  await idle();
+  assert.ok(row("Old one"), "the closed chats hang from the same button");
+  assert.equal(byId(draw(), "head-more-menu").$tag, "popup");
+  assert.deepEqual(fake.log.openOverlay, []);
+});
+
+test("a suggestion offers Start first, then Dismiss, as before", async () => {
+  const { v, b, draw } = await shown([]);
+  v.sugg = { looked: null, list: [{ id: "s", state: "open", title: "Idea", at: Date.now() }] };
+  const ids = walk(draw()).flatMap((e) => e.$calls.filter(([n, a]) => n === "id" && /^sg-(start|no)-s$/.test(a[0])).map(([, a]) => a[0]));
+  assert.deepEqual(ids, ["sg-start-s", "sg-no-s"]);
 });

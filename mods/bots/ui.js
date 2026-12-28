@@ -2,9 +2,11 @@
 
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { notify } from "herdr";
+import { notify, shared, terminals } from "herdr";
 import * as Win from "./win.js";
 import * as Env from "./env.js";
+import { button as kitButton } from "./kit.js";
+import { press, release } from "./reading.js";
 
 export const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 export const CLEAR = "#00000000";
@@ -20,14 +22,8 @@ export const OUTFITS = [["", "No outfit"], ["tie", "Tie"], ["detective", "Detect
 export const clip = (s, n) => { s = String(s ?? "").replace(/[#*`>_]/g, "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1).replace(/[\ud800-\udbff]$/, "") + "…" : s; }; // not through an emoji
 export const labelOf = (list, key) => (list.find(([k]) => k === (key ?? "")) ?? [key, key || list[0][1]])[1];
 export const hash = (text) => { let h = 0; for (const c of text) h = (h * 31 + c.charCodeAt(0)) % 9973; return h; };
-export const span = (ms) => { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; };
-export const ago = (ms) => { const s = (Date.now() - ms) / 1000; return s < 60 ? "now" : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`; };
-export const two = (n) => String(n).padStart(2, "0");
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-/** A time as people write it: "5:46 PM", and with its day, "Nov 24, 5:46 PM". */
-export const hhmm = (ms) => { const d = new Date(ms), h = d.getHours(); return `${h % 12 || 12}:${two(d.getMinutes())} ${h < 12 ? "AM" : "PM"}`; };
-export const dayTime = (ms) => { const d = new Date(ms); return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${hhmm(ms)}`; };
-export const clock = (ms) => { const d = new Date(ms); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
+// Times are written in time.js; these are the names the views already use.
+export { two, ago, span, clock, dayTime, time as hhmm } from "./time.js";
 
 export const mascotOf = (b) => { const id = b.avatar === "image" ? String(b.mascotWas ?? "") : String(b.avatar ?? "").replace("mascot:", ""); return MASCOTS.includes(id) ? id : MASCOTS[hash(b.slug) % MASCOTS.length]; };
 export const tileOf = (b) => (/^#[0-9a-f]{6}$/i.test(b.color ?? "") ? b.color : TILES[0][1]);
@@ -126,6 +122,62 @@ export function guard(draw, t, what) {
   catch (e) { return div().px(12).py(6).flex_none().text_size(12).text_color(t.ansi1).child(`Couldn’t draw ${what}: ${e?.message ?? e}`); }
 }
 
+/** Where something is not read yet: a quiet spinner, or why it couldn't be read. */
+export function awaited(t, error, retry) {
+  const box = v_flex().flex_1().w_full().min_h(0).py(24).px(24).gap(8).items_center().justify_center();
+  if (!error) return box.child(div().id("reading").child(spinner(16, t.dim)));
+  return box.child(div().id("read-error").max_w(460).text_size(12.5).text_color(t.ansi1).child(error))
+    .when(Boolean(retry), (el) => el.child(button("read-retry", "Try again", t, retry)));
+}
+
+// A conversation starts with a spacer of LEAD and ends with one of FOOT; where it stops short, of
+// FOOT_SHORT, so that "Show newer" clears the pill over the foot. The row over or under the drawn ones
+// ("Show earlier", "Show newer") is EARLIER tall.
+export const LEAD = 8, EARLIER = 40, FOOT = 12, FOOT_SHORT = 36;
+/**
+ * After "Show earlier" or "Show newer" the rows above the reader changed, and what they were looking
+ * at is put back. A scroll handle can only reveal a direct child by the smallest scroll, so a marker
+ * one view tall is laid where the view should be, taking no room, and revealed. The app draws one
+ * frame of the new rows before it scrolls.
+ * `at.anchor`: { id, down, index }: the row of item `id`, at `index` in this draw, was `down` pixels
+ * under the view's top.
+ */
+export function holdPlace(rows, at) {
+  const anchor = at.anchor;
+  if (anchor?.index == null) return;
+  const { index, down } = anchor, view = at.handle.viewport_size().height;
+  rows.splice(index, 0, div().id("held-place").h(view).flex_none().mt(-down).mb(down - view));
+  if (!anchor.asked) { anchor.asked = true; at.handle.scroll_to_item(index); }
+}
+
+/**
+ * A conversation come back to (`at.place`, reading.js `turnTo`): a marker one view tall, laid where
+ * the reader was and taking no room, keeps the first frames from pulling them up, and is revealed
+ * should one have.
+ */
+export function holdOffset(rows, at) {
+  const p = at.place;
+  if (!p) return;
+  rows.unshift(div().id("held-offset").h(p.view).flex_none().mt(p.y).mb(-(p.y + p.view)));
+  if (Math.abs(at.handle.offset().y - p.y) > 1) at.handle.scroll_to_item(0);
+}
+
+/**
+ * Tells `at` (reading.js) when the button is held over a conversation: its scrollbar, a selection
+ * dragged. The scrollbar keeps a press on it to itself, but every press is told to an element it is
+ * outside of, as one of no height always is: that one lies along the conversation's top edge.
+ */
+export const hand = (el, at) => el.on_window_mouse_up("left", (_e, cx) => { if (release(at)) cx.notify(); })
+  .child(div().id("press").absolute().top(0).left(0).right(0).h(0).on_mouse_down_out((e) => {
+    const box = e.bounds, p = e.position, tall = at.handle.viewport_size?.().height ?? 0;
+    if (e.button === "left" && box && p.x >= box.x && p.x <= box.x + box.width && p.y >= box.y && p.y <= box.y + tall) press(at);
+  }));
+
+/** Over the foot of a conversation the reader is up in: the way to its end. `asking`: something there waits for an answer. */
+export const latest = (id, asking, t, action) => h_flex().absolute().left(0).right(0).bottom(6).justify_center()
+  .child(h_flex().id(id).h(26).px(12).flex_none().items_center().rounded(26).border_1().border_color(asking ? ORANGE : t.border).bg(t.popover)
+    .text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => action(cx)).child(asking ? "Needs your answer ↓" : "Latest ↓"));
+
 /** Puts a text on the clipboard. True only when it got there. */
 export async function copyWorked(text) {
   try {
@@ -170,12 +222,15 @@ export const setupHeight = (v) => setupProblems(v).length * SETUP_ROW + (v.probl
  * card of a fixed height each), "rail" (a mark), else the full card of the bot view and New bot.
  * `v` (main.js) does what the buttons say.
  */
-export function setupCard(v, t, where) {
-  const problems = setupProblems(v), state = v.setup ?? {};
-  const unread = v.problems ?? [];
+export function setupCard(v, t, where, agent = "claude") {
+  // A bot on another harness needs neither Claude Code nor its sign-in.
+  const problems = setupProblems(v).filter((x) => agent === "claude" || (x.key !== "claude" && !x.signIn)), state = v.setup ?? {};
+  // Over a bot's chat there is no word of other bots that can't be read: the sidebar keeps it.
+  const unread = where === "view" && shared("bots.sidebar") === shared("layout") && v.bot ? [] : v.problems ?? [];
   if (!problems.length && !unread.length) return [];
   const title = (x) => (x.signIn ? "Claude Code isn't signed in" : x.path ? `${x.name} needs an update` : `${x.name} is missing`);
   const why = (x) => state.errors?.[x.key] ?? (x.signIn ? "Bots can't answer until you sign in." : x.why ?? "Bots can't run without it.");
+  const small = (id, label, t, action) => kitButton(id, label, t, action, { size: "sm" });
   const buttons = (x) => (x.signIn
     ? [small("setup-signin", state.busy === "signin" ? "Opening…" : "Sign in to Claude Code", t, (cx) => v.signIn(cx))]
     : [small(`setup-install-${x.key}`, state.busy === x.key ? "Opening…" : x.fix?.label ?? "Install", t, (cx) => v.installSetup(x.key, cx)),
@@ -183,6 +238,8 @@ export function setupCard(v, t, where) {
     .concat(small(`setup-check-${x.key}`, state.busy === "check" ? "Checking…" : "Check again", t, (cx) => v.recheck(cx)));
   const unreadText = !unread.length ? "" : unread[0].slug === "" ? unread[0].error
     : `Couldn't read ${unread.length === 1 ? `the bot “${unread[0].slug}”` : `${unread.length} bots`}: ${unread[0].error}`;
+  // The sidebar's row holds a few words: the rest is on the bot's page and on hover.
+  const unreadShort = !unread.length ? "" : unread[0].slug === "" ? unreadText : `Can't read ${unread.length === 1 ? `“${unread[0].slug}”` : `${unread.length} bots`}`;
   if (where === "rail") return [h_flex().id("setup-rail").h(24).flex_none().items_center().justify_center().cursor_pointer().text_color(ORANGE).font_bold()
     .tooltip([...problems.map(title), unreadText].filter(Boolean).join("\n")).on_click((_e, cx) => v.recheck(cx)).child("!")];
   const side = where === "side";
@@ -192,7 +249,11 @@ export function setupCard(v, t, where) {
     .child(div().text_size(side ? 12 : 13).font_semibold().truncate().child(title(x)))
     .when(!side, (el) => el.child(div().text_size(12).text_color(state.errors?.[x.key] ? t.ansi1 : t.muted).child(why(x))))
     .child(h_flex().gap(6).when(!side, (el) => el.flex_wrap()).children(buttons(x))));
-  if (unread.length) cards.push(div().id("setup-unread").flex_none().mx(side ? 8 : 0).mb(6).px(10).h(PROBLEMS_ROW - 6).flex().items_center().rounded(10).border_1().border_color(t.ansi1)
-    .text_size(11.5).text_color(t.ansi1).tooltip(unread.map((p) => `${p.slug}: ${p.error}`).join("\n")).child(div().min_w(0).truncate().child(unreadText)));
+  // Pressed in the sidebar, it opens the page that says it all.
+  // Such a bot has no row, so what it runs is stopped from here.
+  const running = unread.filter((p) => p.slug && terminals().some((x) => x.state === "live" && x.labels?.bot === p.slug));
+  if (unread.length) cards.push(h_flex().id("setup-unread").when(side && Boolean(unread[0].slug), (el) => el.cursor_pointer().on_click((_e, cx) => v.showBroken(unread[0].slug, cx))).flex_none().mx(side ? 8 : 0).mb(6).px(10).gap(6).h(PROBLEMS_ROW - 6).items_center().rounded(10).border_1().border_color(t.ansi1)
+    .text_size(11.5).text_color(t.ansi1).tooltip(unread.map((p) => `${p.slug}: ${p.error}`).join("\n")).child(div().flex_1().min_w(0).truncate().child(side ? unreadShort : unreadText))
+    .children(running.map((p) => kitButton(`setup-stop-${p.slug}`, running.length > 1 ? `Stop ${p.slug}` : "Stop", t, (cx) => v.stopUnread(p.slug, cx), { size: "sm" }))));
   return cards;
 }

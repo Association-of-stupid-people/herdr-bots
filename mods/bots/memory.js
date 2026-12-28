@@ -13,9 +13,9 @@ import { readTextFile, writeTextFile } from "herdr";
 import { put, stateDir } from "./store.js";
 import { uuid, MEMORY_CAP } from "./bot.js";
 
-const BULLET = /^(\s*[-*]\s+)(.*)$/;
+const BULLET = /^(\s*[-*]\s+)(.*)$/s; // "s": a fact may hold U+2028, which a plain "." stops at
 const DATE = /^(\d{4}-\d{2}-\d{2})\s+/;
-const FROM = /\s+·\s+from:\s+(.*)$/;
+const FROM = /\s+·\s+from:\s+(.*)$/s;
 /** How long a change stays in the history, and how many rows it keeps (Orca's limits). */
 const KEEP_DAYS = 90, KEEP_ROWS = 1000;
 
@@ -140,6 +140,17 @@ async function removedByOwner(b, added) {
   });
 }
 
+// What isn't a fact line: headings and prose.
+const prose = (text) => String(text ?? "").split(/\r?\n/).filter((l) => l.trim() && !keyOf(l)).join("\n");
+/**
+ * Unsaved words and what the file holds now, in one: `base` is what the words started from. A memory whose
+ * other change is in its facts only takes those in; anything else is put under, for the person to sort out.
+ */
+export function keepBoth(file, base, mine, theirs) {
+  if (file === "MEMORY.md" && prose(theirs) === prose(base)) return apply(mine, change(base, theirs));
+  return `${mine.replace(/\n*$/, "")}\n\n<!-- The version on disk: -->\n\n${theirs}`;
+}
+
 /** The owner's own change to MEMORY.md (the editor, a fact added, edited or forgotten in the list): written, recorded, and it stands. */
 export async function ownerWrite(b, text, how = "You, in Settings") {
   const path = `${b.home}/MEMORY.md`;
@@ -199,7 +210,8 @@ export async function undo(b, id) {
 
 /** The bot's topic files: memory/*.md, without the archive and the journal: [{ name, lines }]. */
 export async function topicFiles(b) {
-  const r = await exec("sh", ["-c", 'cd "$1/memory" 2>/dev/null || exit 0; for f in *.md; do [ -f "$f" ] && printf "%s\\t%s\\n" "$f" "$(wc -l < "$f" | tr -d " ")"; done', "sh", b.home]);
+  const r = await exec("sh", ["-c", '[ -e "$1/memory" ] && { ls "$1/memory" >/dev/null || exit 2; }; cd "$1/memory" 2>/dev/null || exit 0; for f in *.md; do [ -f "$f" ] && printf "%s\\t%s\\n" "$f" "$(wc -l < "$f" | tr -d " ")"; done; true', "sh", b.home]);
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "the memory folder can't be listed");
   return r.stdout.split("\n").filter(Boolean).map((l) => { const [name, lines] = l.split("\t"); return { name, lines: Number(lines) || 0 }; });
 }
 

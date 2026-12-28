@@ -30,7 +30,8 @@ const QUIET_ENDING = new RegExp(`(?:^|\\s)[\`*_]*${QUIET}(?:[\`*_.!]*|[^\\s_]\\S
 /** What a message says without its quiet marker, and whether it had one. */
 export function quiet(message) {
   const text = String(message ?? "");
-  return QUIET_ENDING.test(text) ? { quiet: true, text: text.replace(QUIET_ENDING, "").trimEnd() } : { quiet: false, text };
+  // (The word looked for first: the pattern is tried at every place in the message.)
+  return text.includes(QUIET) && QUIET_ENDING.test(text) ? { quiet: true, text: text.replace(QUIET_ENDING, "").trimEnd() } : { quiet: false, text };
 }
 
 /** A folder name from a bot's name: ascii letters, digits and dashes. */

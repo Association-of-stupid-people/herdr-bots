@@ -10,6 +10,8 @@ import { ALLOWED, REFUSED } from "./support/look-lists.mjs";
 import { png } from "./support/png.mjs";
 
 const it = (name, fn) => test(name, { skip: process.platform !== "darwin" && "needs macOS", timeout: 60000 }, fn);
+// The clipboard is the person's: what writes it runs only where asked for, as on CI's own machines.
+const clipboard = (name, fn) => (process.env.HERDR_TEST_CLIPBOARD === "1" ? it(name, fn) : test.skip(name, fn));
 const show = (value) => JSON.stringify(value);
 
 /** A new machine whose home has a space and Vietnamese letters, seeing the real tools. */
@@ -41,7 +43,7 @@ it("readJsonDir reads real files with their times, through BSD stat", async () =
   assert.deepEqual(found.map((f) => [f.file, f.data.title, f.mtime]), [["1.json", "Việc đầu tiên", then * 1000], ["2 b.json", "Second", then * 1000]], show(found));
 });
 
-it("copyText puts Vietnamese text with new lines on the clipboard, with no locale set", async () => {
+clipboard("copyText puts Vietnamese text with new lines on the clipboard, with no locale set", async () => {
   const { copyText } = await fresh();
   fake.env = { LANG: "" }; // as an app started from the Dock
   const text = 'Tiếng Việt: "đã xong" & 100% $HOME\ndòng hai với \'nháy đơn\'\ndòng ba';

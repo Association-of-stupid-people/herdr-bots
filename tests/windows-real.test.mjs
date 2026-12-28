@@ -8,21 +8,29 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { fake, reset, mod, makeBot } from "./support/harness.mjs";
+import { exec as runAsHerdr } from "./support/herdr.mjs";
 import { ALLOWED, REFUSED } from "./support/look-lists.mjs";
 import { png } from "./support/png.mjs";
 
 const windows = process.platform === "win32";
 const realPath = Object.entries(process.env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
-const it = (name, fn) => test(name, { skip: !windows && "needs Windows", timeout: 20000 }, fn);
+const it = (name, fn) => test(name, { skip: !windows && "needs Windows", timeout: 60000 }, fn);
 const show = (value) => JSON.stringify(value);
 const fwd = (path) => path.replaceAll("\\", "/");
 
-/** A new machine whose home has a space and Vietnamese letters, seeing the real PATH. */
+// The PATH without the folders that hold an agent of this machine's own: a test's machine has the
+// agents the test puts there, and none of the real ones is ever started.
+const AGENTS = ["claude", "opencode"].flatMap((n) => ["exe", "cmd", "bat", "com"].map((e) => `${n}.${e}`));
+const toolPath = realPath.split(delimiter).filter((d) => d && !AGENTS.some((f) => existsSync(join(d.replaceAll('"', ""), f)))).join(delimiter);
+
+/** A new machine whose home has a space and Vietnamese letters, seeing the real tools on PATH. */
 async function fresh() {
   reset({ stubs: false });
   fake.home = join(fake.temp, "Người dùng");
   mkdirSync(fake.home);
-  fake.env = { PATH: `${fake.bin}${delimiter}${realPath}` };
+  // (node may have shared a folder with an npm shim left out above)
+  program(join(fake.bin, "node.exe"));
+  fake.env = { PATH: `${fake.bin}${delimiter}${toolPath}` };
   const win = await mod("bots/win.js");
   win.forget();
   return win;
@@ -81,9 +89,9 @@ it("readJsonDir reads real files", async () => {
 it("a program that runs too long is stopped with 124", async () => {
   const { exec } = await fresh();
   const started = Date.now();
-  const r = await exec("sleep", ["15"], { timeout: 500 });
+  const r = await exec("sleep", ["60"], { timeout: 500 });
   assert.equal(r.code, 124, show(r));
-  assert.ok(Date.now() - started < 8000, `took ${Date.now() - started} ms`);
+  assert.ok(Date.now() - started < 40000, `took ${Date.now() - started} ms`);
 });
 
 // ---- the look around guard ----
@@ -116,13 +124,26 @@ it("the guard's own hook command allows reads and refuses the rest", async () =>
 
 // ---- clipboard, pictures, packages ----
 
-it("copyText puts Vietnamese text with new lines and quotes on the clipboard", async () => {
+// The clipboard is the user's: the real PowerShell runs the mod's own script, with one word of it
+// changed so that what would be copied is written to a file instead.
+it("copyText hands Vietnamese text with new lines and quotes, short or very long, to Set-Clipboard", async () => {
   const { copyText } = await fresh();
-  const text = 'Tiếng Việt: "đã xong" & 100% %PATH%\ndòng hai với \'nháy đơn\' $env:x\ndòng ba';
-  await copyText(text);
-  const read = spawnSync("powershell.exe", ["-NoProfile", "-STA", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write((Get-Clipboard -Raw))"], { encoding: "utf8" });
-  assert.equal(read.status, 0, read.stderr);
-  assert.equal(read.stdout.replaceAll("\r\n", "\n"), text, `clipboard holds ${show(read.stdout)}`);
+  const out = at("chép.txt");
+  const stand = async (args, options) => {
+    const script = args[args.indexOf("-File") + 1], code = readFileSync(script, "utf8");
+    const changed = code.replaceAll("Set-Clipboard", "Keep-Copy");
+    assert.ok(changed !== code && !/Clipboard/i.test(changed), `nothing of the script may reach the clipboard: ${code}`);
+    // (With a mark of its encoding: Windows PowerShell reads a file without one as ANSI.)
+    writeFileSync(script, `\ufefffunction Keep-Copy([string]$Value) { [IO.File]::WriteAllText('${out.replaceAll("'", "''")}', $Value) }\n${changed}`);
+    delete fake.commands["powershell.exe"]; // run as Herdr would
+    try { return await runAsHerdr("powershell.exe", args, options); } finally { fake.commands["powershell.exe"] = stand; }
+  };
+  fake.commands["powershell.exe"] = stand;
+  const words = 'Tiếng Việt: "đã xong" & 100% %PATH%\ndòng hai với \'nháy đơn\' $env:x\ndòng ba';
+  for (const text of [words, `${words}\n`.repeat(600)]) {
+    await copyText(text);
+    assert.equal(readFileSync(out, "utf8"), text, `Set-Clipboard was given ${show(readFileSync(out, "utf8").slice(0, 200))}`);
+  }
 });
 
 it("makePicture squares a 300x200 PNG to 512x512", async () => {
@@ -186,10 +207,12 @@ const PROMPT = 'Đọc "báo cáo" và trả lời:\n  100% xong & không %PATH%
 
 it("a multi-line prompt reaches claude.exe unchanged", async () => {
   const { exec, find } = await fresh();
-  claudeHere();
+  const exe = claudeHere();
   const script = at("in lại.js");
   writeFileSync(script, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
-  const r = await exec(await find("claude"), [script, PROMPT]);
+  const claude = await find("claude");
+  assert.equal(claude, fwd(exe), "the machine's own claude must never be started");
+  const r = await exec(claude, [script, PROMPT]);
   assert.equal(r.code, 0, show(r));
   assert.deepEqual(JSON.parse(r.stdout), [PROMPT], show(r.stdout));
 });

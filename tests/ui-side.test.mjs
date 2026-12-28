@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fake, mod, texts, walk, byId, fire, renderOps, resetOps } from "./support/harness.mjs";
+import { command } from "./support/herdr.mjs";
 import { view, bot, term, env, idle } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 // `count` bots with 5 chats and 10 workers each, all running something.
 function crowd(v, count, unfolded) {
@@ -98,7 +102,7 @@ test("a drag survives leaving the list at its edge", async () => {
   crowd(v, 3, false);
   const first = v.entries()[0].key;
   v.dragDown(first, { position: { y: 0 } });
-  v.dragMove({ position: { y: 100 } }, cx);
+  v.dragMove(held(100), cx);
   fire(byId(draw(), "bots-list"), "on_hover", false, cx);
   assert.ok(v.drag?.active);
   fire(byId(draw(), "bots-side"), "on_mouse_up", {}, cx);
@@ -164,5 +168,211 @@ test("setup is looked at again while something is missing", async () => {
 test("bot folders that can't be read are said", async () => {
   const { v, draw } = await view("sidebar");
   v.problems = [{ slug: "odd", error: "bot.json is not JSON" }];
-  assert.match(texts(draw()).join("\n"), /odd.*not JSON/);
+  const card = byId(draw(), "setup-unread");
+  assert.equal(texts(card)[0], "Can't read “odd”");
+  assert.match(card.$calls.find(([n]) => n === "tooltip")[1][0], /odd.*not JSON/);
+});
+
+// Every action is a control with a name, so the keyboard and a screen reader reach it.
+const control = (el, id) => {
+  const found = byId(el, id);
+  assert.ok(found, `no ${id}`);
+  assert.equal(found.$tag, "button", id);
+  assert.ok(found.$calls.find(([n]) => n === "accessibility_label")?.[1][0], `${id} has no name`);
+  return found;
+};
+
+test("the sidebar's actions are all named buttons", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 3, false);
+  fake.shared.set("bots.unfolded", { bot0: true });
+  v.groups = [{ id: "g1", name: "Team", members: ["bot0", "bot1"] }];
+  v.suggBy = { bot1: 2 };
+  v.folders = [{ id: "f1", name: "Work", keys: [], folded: false }];
+  fake.shared.set("bots.folderlist", v.folders);
+  const el = draw();
+  for (const id of ["side-fold", "side-search", "side-sort", "side-collapse", "side-new",
+    "side-bot0", "side-chat-bot0-c1", "side-worker-bot0-0", "side-more-bot0", "side-tips-bot1",
+    "side-group-g1", "side-folder-f1", "side-fadd-f1"]) control(el, id);
+  fire(byId(el, "side-fold"), "on_click", { stop_propagation() {} }, cx);
+  assert.equal(fake.shared.get("bots.folded"), true);
+  const shut = draw();
+  for (const id of ["side-fold", "side-new", "side-face-bot0"]) control(shut, id);
+  fake.shared.set("bots.folded", false);
+  v.width = 100;
+  const rail = draw();
+  for (const id of ["side-bot0", "side-bot1", "side-bot2"]) control(rail, id);
+});
+
+test("a row keeps its id when rows come above it", async () => {
+  const { v, draw } = await view("sidebar");
+  crowd(v, 3, false);
+  const wrapper = (el, id) => walk(el).flatMap((e) => e.$calls.filter(([n]) => n === "id").map(([, a]) => String(a[0]))).find((x) => x.startsWith(`side-at-${id}~`));
+  const before = wrapper(draw(), "side-bot2");
+  assert.ok(before);
+  fake.shared.set("bots.unfolded", { bot0: true });
+  assert.equal(wrapper(draw(), "side-bot2"), before);
+});
+
+test("a press opens a bot, a second renames it, and none lands right after a drag", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  const press = (e = {}) => fire(byId(draw(), "side-bot0"), "on_click", { stop_propagation() {}, ...e }, cx);
+  v.dragged = Date.now();
+  press({ click_count: 2 });
+  assert.equal(v.renaming ?? null, null);
+  v.dragged = 0;
+  press({ click_count: 2 });
+  assert.equal(v.renaming, "bot0");
+  assert.ok(byId(draw(), "side-rename-bot0"));
+  assert.equal(byId(draw(), "side-bot0").$tag, "h_flex", "no press on a row that holds a field");
+});
+
+test("search lists the field, a clear button and a way out of no match", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 3, false);
+  v.toggleSearch(cx);
+  v.query.set_value("zzz");
+  const el = draw();
+  assert.ok(byId(el, "side-searchbox"));
+  control(el, "side-search-clear");
+  fire(control(el, "side-nomatch-clear"), "on_click", { stop_propagation() {} }, cx);
+  assert.equal(v.query.value(), "");
+});
+
+test("a bot folds from its strip, from its row's arrow keys and from its menu", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  const open = () => Boolean(fake.shared.get("bots.unfolded")?.bot0);
+  fire(byId(draw(), "side-fold-bot0"), "on_click", { stop_propagation() {} }, cx);
+  assert.equal(open(), true);
+  const key = (name) => fire(byId(draw(), "side-bot0"), "on_key_down", { key: name, modifiers: {}, stop_propagation() {} }, { ...cx, stop_propagation() {} });
+  key("left");
+  assert.equal(open(), false);
+  key("right");
+  assert.equal(open(), true);
+  assert.match(byId(draw(), "side-bot0").$calls.find(([n]) => n === "accessibility_label")[1][0], /unfolded$/);
+});
+
+const held = (y) => ({ position: { y }, pressed_button: "left" });
+const nothing = { stop_propagation() {} };
+
+test("a drag starts only when the pointer moves with the button down", async () => {
+  const { v, cx } = await view("sidebar");
+  crowd(v, 3, false);
+  v.dragDown("bot0", { position: { y: 0 } });
+  v.dragMove({ position: { y: 100 } }, cx); // the release was never heard
+  assert.equal(v.drag, null);
+  v.dragDown("bot0", { position: { y: 0 } });
+  v.dragMove(held(2), cx);
+  assert.equal(v.drag.active, false);
+  v.dragMove(held(100), cx);
+  assert.equal(v.drag.active, true);
+});
+
+test("a release no row hears ends the drag, wherever it is", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 3, false);
+  v.dragDown("bot0", { position: { y: 0 } });
+  v.dragMove(held(100), cx);
+  fire(byId(draw(), "bots-side"), "on_window_mouse_up:left", {}, cx);
+  cx.tick(0);
+  assert.equal(v.drag, null);
+  assert.ok(!fake.shared.get("bots.order"), "let go outside the section, nothing moves");
+});
+
+test("a drag ends when the pointer leaves the window", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 3, false);
+  const before = window.mouse_position;
+  try {
+    for (const leave of [() => fire(byId(draw(), "bots-list"), "on_hover", false, cx), () => fire(byId(draw(), "bots-side"), "on_window_mouse_move", held(10), cx)]) {
+      window.mouse_position = () => ({ x: 100, y: 100 });
+      v.dragDown("bot0", { position: { y: 0 } });
+      v.dragMove(held(100), cx);
+      window.mouse_position = () => ({ x: -4, y: 100 });
+      leave();
+      assert.equal(v.drag, null);
+    }
+  } finally { window.mouse_position = before; }
+});
+
+test("a press on the fold arrow arms no drag", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 3, false);
+  const stopped = cx.stopped;
+  fire(byId(draw(), "side-fold-bot0"), "on_mouse_down:left", nothing, cx);
+  assert.equal(cx.stopped, stopped + 1);
+});
+
+test("renaming from a row's menu keeps the keyboard in the name field", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  fire(byId(draw(), "side-bot0"), "on_mouse_down:right", {}, cx);
+  cx.tick(30);
+  const item = walk(byId(draw(), "bots-menu")).find((e) => e.$calls.some(([n, a]) => n === "accessibility_label" && a[0] === "Rename"));
+  fire(item, "on_click", nothing, cx);
+  v.startRename("bot0", "Bot0"); // what the pick's command does
+  v.sideFocus.focused = false;
+  draw();
+  cx.tick(200);
+  cx.tick(200);
+  assert.ok(!v.sideFocus.focused, "nothing takes the keyboard from the field");
+  assert.equal(v.renaming, "bot0");
+});
+
+test("a menu a command opens hangs in the view that hears it, whichever drew last", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  draw();
+  const K = await mod("bots/kit.js");
+  const other = K.hangState(cx, cx.focus_handle());
+  v.hung.chain = "side-bot0";
+  K.hangIn(other);
+  command("tofolder-bot0");
+  await idle();
+  assert.deepEqual([v.hung.open, other.open], [true, false]);
+});
+
+test("the suggestions mark takes no height from the row's line, and keeps its size to press", async () => {
+  const { v, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  v.suggBy = { bot1: 2 };
+  const tips = byId(draw(), "side-tips-bot1");
+  assert.ok(tips.$calls.some(([n, a]) => n === "my" && a[0] < 0));
+});
+
+test("a double press draws the name field and gives it the keyboard once it is drawn", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  let focused = 0;
+  v.renameInput.focus = () => focused++;
+  const drawn = cx.notified;
+  fire(byId(draw(), "side-bot1"), "on_click", { stop_propagation() {}, click_count: 2 }, cx);
+  assert.ok(cx.notified > drawn, "the row is drawn again");
+  const at = focused;
+  cx.tick(60);
+  assert.equal(focused, at + 1, "asked again when the field is there");
+  v.cancelRename(cx);
+  cx.tick(60);
+  assert.equal(focused, at + 1);
+});
+
+test("Enter or Escape in the name field gives the keyboard back to the row; a press elsewhere does not", async () => {
+  const { v, cx, draw } = await view("sidebar");
+  crowd(v, 2, false);
+  v.act = () => {};
+  const tracked = (el) => byId(el, "side-bot1").$calls.some(([n, a]) => n === "track_focus" && a[0] === v.hung.back);
+  for (const end of ["blur", "submit", "escape"]) {
+    v.hung.owner = null; v.hung.back.focused = false;
+    draw();
+    v.startRename("bot1", "Bot1", cx);
+    const field = byId(draw(), "side-rename-bot1");
+    if (end === "escape") fire(field, "on_key_down", { key: "escape" }, cx);
+    else v.renameInput.fire(end, {}, cx);
+    const after = draw();
+    cx.tick(30); cx.tick(60);
+    assert.equal(tracked(after), end !== "blur", end);
+    assert.equal(v.hung.back.is_focused(), end !== "blur", end);
+  }
 });

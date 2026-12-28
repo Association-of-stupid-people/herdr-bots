@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { readFile, writeFile, mkdir, readdir } from "node:fs/promises";
 import { fake, mod, texts, walk, byId, fire, renderOps, resetOps, command, makeBot } from "./support/harness.mjs";
 import { view, bot, term, idle } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const F = await mod("bots/folders.js");
 const keys = (rows) => rows.map((r) => (r.kind === "folder" ? r.folder.id : r.in ? `${r.in}/${r.key}` : r.key));
@@ -78,7 +81,7 @@ test("a folder is made from a bot's menu, named in place, folded, and deleted wi
   v.searching = false; v.query.set_value("");
   await send(`fdelete-${f.id}`);
   assert.match(fake.log.openOverlay.at(-1).props.title, /Delete Work\?/);
-  await send("deleteyes");
+  await send(fake.log.openOverlay.at(-1).props.command.name.replace(/^bots\./, ""));
   assert.deepEqual(await saved(), []);
   assert.ok(texts(draw()).includes("Bot1"));
 });
@@ -95,7 +98,7 @@ test("a bot is moved in and out by menu and by drag", async () => {
   const at = v.rows().findIndex((r) => r.key === "bot2");
   const y = v.rows().slice(0, at).reduce((n, r) => n + v.rowHeight(r), 0);
   v.dragDown("bot2", { position: { y: y + 23 } });
-  v.dragMove({ position: { y: 30 } }, cx); // the middle of the folder, on top
+  v.dragMove({ position: { y: 30 }, pressed_button: "left" }, cx); // the middle of the folder, on top
   assert.equal(v.drag.drop.into, f.id);
   v.dragUp(cx);
   await idle();

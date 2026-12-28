@@ -6,9 +6,9 @@
 //             that has no pane (labels bot=<slug>, chat=<id>). Messages are typed
 //             into it with `hc send`; the conversation is read back from Claude's
 //             own session file, so it can also be opened as a raw terminal.
-//   opencode  OpenCode, one `opencode run` per message in the same kind of
-//             terminal, all in one OpenCode session; the conversation is read
-//             with `opencode session export`. Its models are whatever
+//   opencode  OpenCode: each message is posted to its service, all in one session;
+//             a program in such a terminal follows the turn (opencode.js). The
+//             conversation is read with `opencode session export`. Its models are whatever
 //             `opencode models` lists (the providers the person connected).
 //   others    any other installed agent Herdr can start: it runs in such a
 //             terminal with AGENTS.md as its brief, and its chat is its screen.
@@ -18,6 +18,11 @@
 
 import { exec, find, argvOf, within, CMD_REFUSED, IS_WINDOWS } from "./win.js";
 import { need, noteAgents } from "./env.js";
+import { launchArgs, clear, sweep } from "./stream.js";
+import { dropWords } from "./unsaved.js";
+import { send as sendTurn, asking, unfinished, settle, ended, free, waitsStopped, turnDir } from "./opencode.js";
+import { entryOf, opencodeRules, opencodeModels, modeOf, modesOf, screenArgs, cached, remember } from "./harness.js";
+import { rightsOf, writeRights, choiceOf, markAdopted, claudeRules, checkFolder, toolsPath, safeId } from "./rights.js";
 import { home, readTextFile, writeTextFile, terminals } from "herdr";
 import { root, uuid, identity, instructions, KICKOFF, quiet } from "./bot.js";
 
@@ -60,8 +65,9 @@ export const AGENTS = {
   },
   opencode: { name: "OpenCode", models: null, efforts: null },
 };
-// Other installed agents, as knownAgents() gave them: key -> { name, run }.
-const others = new Map();
+// Other installed agents, as knownAgents() gave them: key -> { name, run }. The harnesses known by
+// name are there from the start, so a bot on one is never taken for a Claude bot.
+const others = new Map(["codex", "omp", "command-code"].map((key) => [key, { name: entryOf(key).name, run: [entryOf(key).bins[0]] }]));
 /** Tells the store which agents are installed here (from knownAgents()). */
 export function registerAgents(list) {
   for (const a of list ?? []) if (a.installed && !AGENTS[a.key] && Array.isArray(a.run)) others.set(a.key, { name: a.name ?? a.key, run: a.run });
@@ -79,22 +85,60 @@ export const PERMISSIONS = [
   ["auto", "Approve for me", "Decides by itself what is safe to run; asks about the rest.", "auto"],
   ["full", "Full access", "Edits and runs anything without asking. Only for bots you trust with your computer.", "bypassPermissions"],
 ];
-export const permissionOf = (b) => (PERMISSIONS.find(([key]) => key === b.permission) ?? PERMISSIONS[1]);
+export const permissionOf = (b) => (PERMISSIONS.find(([key]) => key === b.permission) ?? PERMISSIONS[0]);
+
+/** The mode a chat of the bot is started with: what its agent is told, or "own" where nothing tells it. */
+const modeNow = (b) => (agentOf(b) === "claude" ? permissionOf(b)[0] : modeOf(b, agentOf(b)) ?? "own");
+/** A terminal's label that says which rights it was started with. */
+export const rightsLabel = (b) => `rights=${agentOf(b)}:${modeNow(b)}`;
+/** The bot's running terminals (chats and workers) that were started with other rights than it has now. */
+export const staleTerms = (b) => termsOf(b).filter((t) => `rights=${t.labels?.rights}` !== rightsLabel(b));
+/**
+ * A word to the owner when the mode kept for the bot is one its agent can't be held to, or looser
+ * than the one its bot.json shows (an older Herdr writes only there), else null.
+ */
+export function rightsNote(b) {
+  const modes = modesOf(agentOf(b));
+  if (agentOf(b) !== "claude" && modes.length && !modes.includes(b.permission)) return `${agentName(agentOf(b))} can’t be held to “${permissionOf(b)[1]}”, so ${b.name} asks first.`;
+  const rank = (mode) => PERMISSIONS.findIndex(([key]) => key === mode);
+  if (b.said && rank(b.said) < rank(b.permission)) {
+    const theirs = PERMISSIONS[rank(b.said)][1];
+    return `${b.name}'s bot.json says “${theirs}”, but it has “${permissionOf(b)[1]}” here. If you meant “${theirs}”, choose it in the bot's settings.`;
+  }
+  return null;
+}
 
 /** A program's full path (win.js `find`), or its bare name when it can't be found. */
 export const resolve = async (cmd) => (await find(cmd)) ?? cmd;
 
-let opencodeModels = null;
+let opencodeList = null;
+
+/** Takes what detection found (harness.js): a harness it can start, wherever it is, a bot can run on. */
+export function registerHarnesses(rows) {
+  for (const r of rows ?? []) if (r.state === "ready" && r.path && !AGENTS[r.key]) others.set(r.key, { name: r.name, run: [r.path] });
+}
 
 /** The models an agent offers: [[key, label]], "" being the agent's own default. */
 export async function modelsOf(agent) {
-  if (agent !== "opencode") return AGENTS[agent]?.models ?? [["", "Default"]];
-  if (opencodeModels) return opencodeModels;
-  const r = await exec(await resolve("opencode"), ["models"], { timeout: 60000 });
-  const ids = r.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l));
+  if (agent !== "opencode") return AGENTS[agent]?.models ?? [["", "Default"], ...((await cached()).find((r) => r.key === agent)?.models ?? [])];
+  if (opencodeList) return opencodeList;
+  const { r, list: ids } = await opencodeModels(await resolve("opencode"));
   const list = [["", "Default"], ...ids.map((id) => [id, id.split("/").slice(1).join("/")])];
-  if (r.code === 0 && ids.length) opencodeModels = list; // a failed or empty answer is asked again
+  if (r.code === 0 && ids.length) opencodeList = list; // a failed or empty answer is asked again
   return list;
+}
+
+// A model that is gone would end OpenCode's run with a word only its closed terminal shows.
+async function modelThere(model) {
+  if ((await cached()).find((r) => r.key === "opencode")?.models?.some(([id]) => id === model)) return;
+  const oc = await resolve("opencode");
+  // A list asked for while its server starts can lack a provider: it is asked again.
+  for (let look = 1; ; look++) {
+    const { r, list } = await opencodeModels(oc);
+    if (r.code !== 0 || !list.length || list.includes(model)) return;
+    if (look === 3) throw new Error(`Not sent: OpenCode no longer offers the model ${model}. Pick another one, then send again.`);
+    await exec("sleep", ["1"]);
+  }
 }
 
 // ---- bots ----
@@ -114,28 +158,79 @@ let lastBots = [];
  * Every folder under the bots root that has a bot.json. Newest first, as Orca lists them.
  * `listBots.problems`: [{ slug, error }] for the ones that can't be read ("" for the whole folder).
  */
-export async function listBots() {
+// ---- a deleted bot (trash.js) ----
+
+// The mark in bot.json counts only with its record in the run state, made for that very deletion.
+// The final move turns the record to `removed`, so a folder brought back by hand is a living bot.
+export const deletionPath = (slug) => `${home()}/.herdr/bots-state/${slug}/deleted.json`;
+/** The record of a bot's deletion, { at, final?, undoing?, removed? }, or null. */
+export async function deletion(slug) {
+  try { return JSON.parse((await readTextFile(deletionPath(slug))) ?? "null"); } catch { return null; }
+}
+async function marked(slug, at) {
+  const record = at ? await deletion(slug) : null;
+  return Boolean(record) && record.at === at && !record.removed;
+}
+async function unmarked(slug, meta) {
+  if (meta.deletedAt && !(await marked(slug, meta.deletedAt))) delete meta.deletedAt;
+  return meta;
+}
+/**
+ * True when the bot is not there to be sent anything: marked deleted, or moved away, as the disk says
+ * now (`b` may be from a list read before). Asked right before anything goes out.
+ */
+export async function isDeleted(b) {
+  const raw = await readTextFile(`${b.home}/bot.json`);
+  if (raw == null) return Boolean((await deletion(b.slug))?.removed);
+  let meta = null;
+  try { meta = JSON.parse(raw); } catch {}
+  return marked(b.slug, meta?.deletedAt);
+}
+export async function present(b) {
+  if (await isDeleted(b)) throw Object.assign(new Error(`${b.name ?? b.slug} has been deleted.`), { gone: true });
+}
+
+// `deleted`: the ones waiting to be put away (trash.js), which are otherwise left out; `all`: both.
+export async function listBots({ deleted = false, all = false } = {}) {
+  sweep(); // what a chat left of a reply being written goes (stream.js); not waited for
   const dir = root(home());
-  const r = await exec("sh", ["-c", 'for d in "$1"/*/; do [ -f "${d}bot.json" ] && basename "$d"; done; true', "sh", dir]);
-  // A listing that failed is not an empty one: the bots seen last stay.
+  const r = await exec("sh", ["-c", 'if [ -e "$1" ]; then ls "$1" >/dev/null || exit 2; fi; for d in "$1"/*/; do [ -f "${d}bot.json" ] && basename "$d"; done; true', "sh", dir]);
+  // A listing that failed is not an empty one: the bots seen last stay. (A glob over a folder that
+  // can't be listed matches nothing and fails nothing, so it is listed first.)
   if (r.code !== 0) { listBots.problems = [{ slug: "", error: `Couldn't read the bots folder: ${why(r, "sh failed")}` }]; return lastBots; }
   const found = [], problems = [];
   for (const slug of r.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
     try {
       const meta = JSON.parse((await readTextFile(`${dir}/${slug}/bot.json`)) ?? "{}");
       if (!meta || typeof meta !== "object" || Array.isArray(meta)) throw new Error("it is not a JSON object");
-      found.push({ ...meta, slug, home: `${dir}/${slug}`, name: String(meta.name || slug) });
-    } catch (e) { problems.push({ slug, error: `bot.json can't be read (${e?.message ?? e}). Fix or remove ${dir}/${slug}/bot.json.` }); }
+      found.push({ ...(await unmarked(slug, meta)), ...(await rightsOf(slug, meta)), slug, home: `${dir}/${slug}`, name: nameOf(meta, slug) });
+    } catch (e) { problems.push({ slug, home: `${dir}/${slug}`, why: String(e?.message ?? e), error: `bot.json can't be read (${e?.message ?? e}). Fix or remove ${dir}/${slug}/bot.json.` }); }
   }
+  await markAdopted(problems.map((p) => p.slug));
   listBots.problems = problems;
-  lastBots = found.sort((a, b) => String(b.created ?? "").localeCompare(String(a.created ?? "")) || a.name.localeCompare(b.name));
-  return lastBots;
+  const made = (b) => (typeof b.created === "string" ? b.created : "");
+  found.sort((a, b) => made(b).localeCompare(made(a)) || a.name.localeCompare(b.name));
+  lastBots = found.filter((b) => !b.deletedAt);
+  listBots.deleted = found.filter((b) => b.deletedAt);
+  return all ? found : deleted ? found.filter((b) => b.deletedAt) : lastBots;
 }
 listBots.problems = [];
+listBots.deleted = [];
+/** One bot as listBots gives it, or null when its bot.json isn't there or can't be read. No program is started. */
+export async function readBot(slug) {
+  const dir = root(home());
+  try {
+    const meta = JSON.parse(await readTextFile(`${dir}/${slug}/bot.json`));
+    if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+    return { ...(await unmarked(slug, meta)), ...(await rightsOf(slug, meta)), slug, home: `${dir}/${slug}`, name: nameOf(meta, slug) };
+  } catch { return null; }
+}
+// (A name that isn't one must not take the bot off the list, where it is stopped from.)
+const nameOf = (meta, slug) => (["string", "number"].includes(typeof meta.name) && String(meta.name)) || slug;
 
 /** Changes bot.json as it is on disk now. `patch`: the keys to set, or a function of the current ones that returns them. */
 export async function saveMeta(b, patch) {
-  const { slug: _s, home: _h, ...mine } = b;
+  const { slug: _s, home: _h, said: _d, ...mine } = b;
   let applied = {};
   await update(`${b.home}/bot.json`, (now) => {
     const meta = now && typeof now === "object" ? now : mine;
@@ -147,26 +242,41 @@ export async function saveMeta(b, patch) {
 }
 
 /** The bot's chats: its Home Chat first, then its side chats. */
-export const chatsOf = (b) => [{ id: HOME, title: "Home Chat", session: b.session ?? null }, ...(Array.isArray(b.chats) ? b.chats : [])];
+/**
+ * The bot a bot's words name: by its folder as written, else by name. A name two carry (one was put
+ * back by hand) names neither: `shared` then lists their folders.
+ */
+export function namedBot(bots, said) {
+  const written = String(said ?? "").trim(), want = written.toLowerCase(), named = bots.filter((x) => x.name.toLowerCase() === want);
+  const found = bots.find((x) => x.slug === written) ?? (named.length === 1 ? named[0] : named.length ? null : bots.find((x) => x.slug === want));
+  return { found: found ?? null, shared: !found && named.length > 1 ? named.map((x) => x.slug).join(", ") : "" };
+}
+// The lists of chats in bot.json are the bot's to write: only entries that are objects with an id
+// count, and a title that isn't words is none. Whatever reads one takes it through this.
+export const entries = (list) => (Array.isArray(list) ? list : []).filter((c) => c && typeof c === "object" && typeof c.id === "string" && c.id)
+  .map((c) => (typeof c.title === "string" ? c : { ...c, title: "" }));
+// (A session id is the bot's to write, and goes on a command line: an odd one is none.)
+export const chatsOf = (b) => [{ id: HOME, title: "Home Chat", session: safeId(b.session) }, ...entries(b.chats).map((c) => ({ ...c, session: safeId(c.session) }))];
 /** The bot's conversations in group rooms (groups.js): [{ id: "g-<group>", title, session, room: true }]. They are not listed among its chats. */
-export const roomsOf = (b) => (Array.isArray(b.rooms) ? b.rooms : []).map((r) => ({ ...r, room: true }));
+export const roomsOf = (b) => entries(b.rooms).map((r) => ({ ...r, session: safeId(r.session), room: true }));
 /** Every conversation of the bot: its chats, then its group rooms. */
 export const allChats = (b) => [...chatsOf(b), ...roomsOf(b)];
-const chatOf = (b, chat) => allChats(b).find((c) => c.id === chat) ?? chatsOf(b)[0];
+export const chatOf = (b, chat) => allChats(b).find((c) => c.id === chat) ?? chatsOf(b)[0];
 async function saveSession(b, chat, session, more = {}) {
-  const set = (list) => (list ?? []).map((c) => (c.id === chat ? { ...c, session } : c));
+  const set = (list) => entries(list).map((c) => (c.id === chat ? { ...c, session } : c));
   if (chat === HOME) await saveMeta(b, { session, ...more });
   else if (String(chat).startsWith("g-")) await saveMeta(b, (now) => ({ rooms: set(now.rooms), ...more }));
   else await saveMeta(b, (now) => ({ chats: set(now.chats), ...more }));
 }
 /** Gives the bot a conversation for a group room (a new one, when it has none), and takes it away again. */
 export async function joinRoom(b, id, title) {
-  await saveMeta(b, (now) => ({ rooms: [...(now.rooms ?? []).filter((r) => r.id !== id), { id, title, session: (now.rooms ?? []).find((r) => r.id === id)?.session ?? newSession(b) }] }));
+  await saveMeta(b, (now) => ({ rooms: [...entries(now.rooms).filter((r) => r.id !== id), { id, title, session: entries(now.rooms).find((r) => r.id === id)?.session ?? newSession(b) }] }));
 }
 export async function leaveRoom(b, id) {
-  if (!(b.rooms ?? []).some((r) => r.id === id)) return;
+  if (!entries(b.rooms).some((r) => r.id === id)) return;
   await stop(b, id);
-  await saveMeta(b, (now) => ({ rooms: (now.rooms ?? []).filter((r) => r.id !== id) }));
+  await clear(b, id);
+  await saveMeta(b, (now) => ({ rooms: entries(now.rooms).filter((r) => r.id !== id) }));
 }
 
 /** A chat's running terminal, or null: Claude's chat, or an OpenCode message being answered. */
@@ -183,13 +293,18 @@ export const termsOf = (b) => terminals().filter((t) => t.labels?.bot === b.slug
  */
 export function statusOf(b, chat = HOME) {
   const t = term(b, chat);
+  // An OpenCode turn runs at the service: its follower, there or not, doesn't say whether it does.
+  // (A terminal that follows nothing is an `opencode run` of an earlier version.)
+  if (driverOf(b) === "opencode") {
+    if (t && !t.labels?.turn) return "working";
+    return unfinished(b, chat) ? (asking(b.slug, chat) ? "blocked" : "working") : null;
+  }
   if (!t) return null;
-  if (driverOf(b) === "opencode") return "working"; // its terminal lives only while it answers
   if (typeof t.status === "string") return t.status;
   return driverOf(b) === "claude" ? "starting" : "idle";
 }
 /** A terminal's status, "starting" until its agent reports one. */
-export const statusAt = (t) => (typeof t.status === "string" ? t.status : "starting");
+export const statusAt = (t) => (t.labels?.turn ? (asking(t.labels.bot, t.labels.chat) ? "blocked" : "working") : typeof t.status === "string" ? t.status : "starting");
 
 /** The most urgent status over the bot's chats and workers (blocked > starting > working > done > idle), or null. */
 export function overall(b) {
@@ -207,6 +322,8 @@ function sessionOf(b, chat) {
 
 /** Starts a program in a core terminal that has no pane, with these labels. */
 export async function start(labels, cwd, argv) {
+  const slug = labels.find((l) => l.startsWith("bot="))?.slice(4);
+  if (slug) await present({ slug, home: `${root(home())}/${slug}` });
   argv = [...argvOf(argv[0]), ...argv.slice(1)];
   // A bare agent name would be found as its .cmd on Windows, and cmd.exe would read the message.
   if (IS_WINDOWS && /(^(claude|opencode)$)|\.(cmd|bat)$/i.test(argv[0]) && argv.some((a) => /[\r\n]/.test(a))) throw new Error(CMD_REFUSED);
@@ -214,6 +331,120 @@ export async function start(labels, cwd, argv) {
   if (r.code !== 0) throw failed(r, "hc run failed");
   try { return JSON.parse(r.stdout).address; } catch { return null; }
 }
+
+// ---- the choices made for a bot's settings ----
+
+// Counted by name, where the bot does not write: what is written after a slow step is written only if
+// nothing newer was chosen, and a start looks whether the mode was chosen again meanwhile.
+const choicesPath = (b) => `${stateDir(b)}/choices.json`;
+async function choicesOf(b) { try { return JSON.parse((await readTextFile(choicesPath(b))) ?? "{}") ?? {}; } catch { return {}; } }
+// One write of a bot's settings at a time, in this window and across windows.
+function oneByOne(b, fn) {
+  const key = `settings-${b.slug}`;
+  return inLane(key, async () => {
+    for (let i = 0; i < 100; i++) {
+      const done = await locked(key, async () => ({ value: await fn() }));
+      if (done) return done.value;
+      await exec("sleep", ["0.1"]);
+    }
+    throw new Error(`${b.name}'s settings are being changed in another window. Try again.`);
+  });
+}
+
+// ---- starting with the rights the owner gives now ----
+
+// bot.json only shows the mode: what is kept is copied there, and again if it changed meanwhile.
+async function showMode(b) {
+  for (let i = 0; i < 3; i++) {
+    await rightsNow(b);
+    const mode = b.permission;
+    b.said = mode;
+    await saveMeta(b, { permission: mode });
+    if ((await rightsOf(b.slug, b)).permission === mode) return;
+  }
+}
+const rankOf = (mode) => PERMISSIONS.findIndex(([key]) => key === mode);
+/** What the owner gives the bot now, read from its file and put on `b`: never what an object remembers. */
+export async function rightsNow(b) {
+  const { said: _, ...now } = await rightsOf(b.slug, b);
+  return Object.assign(b, now);
+}
+/** Whether a terminal was started with more than the bot may do now. */
+export const looser = (t, b) => rankOf(String(t.labels?.rights ?? "").split(":")[1]) > rankOf(permissionOf(b)[0]);
+// Whether a worker has to end for a bot held to `mode`: it has more, or doesn't say what it has.
+const exceeds = (t, mode) => !t.labels?.rights || rankOf(t.labels.rights.split(":")[1]) > rankOf(mode);
+/** How many of the bot's workers at work a change to `mode` ends: none unless it lowers. */
+export const workersToStop = (b, mode) => (rankOf(mode || "edits") < rankOf(permissionOf(b)[0])
+  ? termsOf(b).filter((t) => t.labels?.worker && exceeds(t, mode || "edits")).length : 0);
+
+/** Looks now; what it gives says later whether Claude has written any of this conversation since: then it may have read what it was given. */
+export async function claudeHad(session) {
+  const size = async () => {
+    const path = await sessionFile(session);
+    if (!path) return 0;
+    const r = await exec("sh", ["-c", 'wc -c < "$1"', "sh", path]);
+    return r.code === 0 ? Number(r.stdout) : NaN; // not known: it may have
+  };
+  const before = await size();
+  return async () => (await size()) !== before;
+}
+
+/**
+ * The one way an agent of a bot is started. What it may do is read from the owner's file right before
+ * (never taken from the bot object) and again once its terminal is there: lowered meanwhile, it is
+ * ended and started again with what holds now.
+ *   make(bot): { labels, cwd, argv } for the rights it has; asked again after a lowering. Or
+ *          { labels, run(labels) }, which starts it itself and gives its terminal's address.
+ *   had(): looks before a start; what it gives says whether the ended one may have got what it was
+ *          given. Then nothing is given twice, and that is said (`what`).
+ *   undo(): what ending the terminal does not end.
+ *   ready(): waited for between the start and the second look.
+ */
+export async function startAllowed(b, make, { had, undo, ready, what = "your message, so it was not sent again" } = {}) {
+  const agent = agentOf(b), rank = () => rankOf(permissionOf(b)[0]); // the harness the caller's command is for
+  await rightsNow(b);
+  for (let i = 0; i < 3; i++) {
+    const given = rank(), label = rightsLabel(b), chosen = (await choicesOf(b)).permission;
+    const stale = async () => { await rightsNow(b); return agentOf(b) !== agent || rank() < given; };
+    const { labels, cwd, argv, run } = await make({ ...b });
+    const took = await had?.();
+    if (await stale()) { await undo?.(); if (agentOf(b) !== agent) break; continue; }
+    const mine = () => termsOf(b).filter((t) => labels.every((l) => { const [k, v] = l.split("="); return t.labels?.[k] === v; }));
+    let address = null;
+    try { address = await (run ? run([...labels, label]) : start([...labels, label], cwd, argv)); }
+    catch (e) { // given up on, it may still run
+      if (e?.unsure && (await stale())) for (const t of mine()) await signal(t).catch(() => {});
+      throw e;
+    }
+    for (let n = 0; address && n < 25 && !terminals().some((t) => t.address === address); n++) await exec("sleep", ["0.2"]);
+    await ready?.();
+    // Lowered and raised again meanwhile, the first change ended it though the rights are as they were.
+    const gone = Boolean(address) && !terminals().some((t) => t.address === address && t.state === "live") && (await choicesOf(b)).permission !== chosen;
+    const low = await stale();
+    if (!low && !gone) return address;
+    let unended = null;
+    try { await undo?.(); } catch (e) { unended = e; }
+    for (const t of address ? [{ address }] : mine()) try { await signal(t); } catch (e) { unended = e; }
+    const why = `${b.name}'s rights were ${low ? "lowered" : "changed"} while this was starting`;
+    if (unended) throw Object.assign(new Error(`${why}, and it couldn't be stopped. Close its terminal. ${unended.message}`), { unsure: true, stuck: true });
+    if (await took?.()) throw Object.assign(new Error(`${why}, so it was stopped. It may already have read ${what}.`), { unsure: true, lowered: true });
+    if (agentOf(b) !== agent) break;
+  }
+  throw new Error(`Not sent: ${b.name}'s rights or harness changed while this was starting. Send it again.`);
+}
+
+let workerStopping = async () => null;
+/** work.js: called before a lowering ends a worker; gives what to call after, with the error if it lives on. */
+export const onWorkerStopped = (fn) => { workerStopping = fn; };
+// Ends a terminal; a worker that has more than the bot may do now says why, and `tell` gets what tells its bot.
+const endFor = (b, tell, spare, words) => async (t) => {
+  if (await spare?.([t])) return;
+  if (!t.labels?.worker || !exceeds(t, permissionOf(b)[0])) return signal(t);
+  const after = await workerStopping(b, t.labels.worker, words?.(t)).catch(() => null);
+  try { await signal(t); } catch (e) { await after?.(e); throw e; }
+  tell.push(after);
+};
+const tellAll = async (tell) => { for (const after of tell) await after?.().catch(() => {}); };
 
 const files = new Map(); // Claude session id -> its file, once it exists
 
@@ -228,18 +459,19 @@ export async function sessionFile(session) {
 }
 
 /** What starts Claude Code for this bot: its flags for permission, model and effort. */
-export const claudeFlags = (b) => ["--permission-mode", permissionOf(b)[3],
-  ...(b.model ? ["--model", b.model] : []), ...(b.effort ? ["--effort", b.effort] : []), ...(b.tools ? ["--mcp-config", `${b.home}/tools.json`] : [])];
+export const claudeFlags = (b, folder) => ["--permission-mode", permissionOf(b)[3], "--settings", JSON.stringify(claudeRules(b, folder)),
+  ...(b.model ? ["--model", b.model] : []), ...(b.effort ? ["--effort", b.effort] : []), ...(b.tools ? ["--mcp-config", toolsPath(b.slug)] : [])];
 
 // ---- the bot's own tools and skills ----
 
-async function toolsOf(b) { try { return JSON.parse((await readTextFile(`${b.home}/tools.json`)) ?? "{}").mcpServers ?? {}; } catch { return {}; } }
-/** The MCP servers only this bot has (tools.json in its home, given to its agent on top of the owner's own): [{ name, what }]. */
+async function toolsOf(b) { try { return JSON.parse((await readTextFile(toolsPath(b.slug))) ?? "{}").mcpServers ?? {}; } catch { return {}; } }
+/** The MCP servers only this bot has (kept with its rights, given to its agent on top of the owner's own): [{ name, what }]. */
 export async function listTools(b) {
   return Object.entries(await toolsOf(b)).map(([name, x]) => ({ name, what: x.url ?? [x.command, ...(x.args ?? [])].join(" ") }));
 }
 async function saveTools(b, servers) {
-  await put(`${b.home}/tools.json`, JSON.stringify({ mcpServers: servers }, null, 2) + "\n");
+  await exec("mkdir", ["-p", stateDir(b)]);
+  await put(toolsPath(b.slug), JSON.stringify({ mcpServers: servers }, null, 2) + "\n");
   await stopChats(b); // its next message starts its agent with them
   await saveMeta(b, { tools: Object.keys(servers).length > 0 });
 }
@@ -271,7 +503,8 @@ export async function setTool(b, name, server) {
 }
 /** The bot's own skills (.claude/skills/<name>/SKILL.md): [{ name, about }]. */
 export async function listSkills(b) {
-  const r = await exec("sh", ["-c", 'cd "$1/.claude/skills" 2>/dev/null || exit 0; for d in */; do [ -f "${d}SKILL.md" ] && printf "%s\\t%s\\n" "${d%/}" "$(grep -m1 "^description:" "${d}SKILL.md" | sed "s/^description:[[:space:]]*//")"; done; true', "sh", b.home]);
+  const r = await exec("sh", ["-c", '[ -e "$1/.claude/skills" ] && { ls "$1/.claude/skills" >/dev/null || exit 2; }; cd "$1/.claude/skills" 2>/dev/null || exit 0; for d in */; do [ -f "${d}SKILL.md" ] && printf "%s\\t%s\\n" "${d%/}" "$(grep -m1 "^description:" "${d}SKILL.md" | sed "s/^description:[[:space:]]*//")"; done; true', "sh", b.home]);
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "the skills folder can't be listed");
   return r.stdout.split("\n").filter(Boolean).map((l) => { const [name, about] = l.split("\t"); return { name, about: about ?? "" }; });
 }
 
@@ -310,22 +543,172 @@ export async function writeRoster(bots) {
 async function launchClaude(b, chat, prompt) {
   await brief(b);
   const session = sessionOf(b, chat);
-  const resume = Boolean(await sessionFile(session));
   // Kept before the start: one given up on may still run, and its conversation must not be lost.
   await saveSession(b, chat, session);
-  const address = await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("claude"), ...claudeFlags(b), "--append-system-prompt", identity(b.name),
-    ...(resume ? ["--resume", session] : ["--session-id", session]), ...(prompt ? ["--", prompt] : [])]);
+  const claude = await resolve("claude");
+  const address = await startAllowed(b, async (x) => {
+    await checkFolder(x, "claude");
+    const resume = Boolean(await sessionFile(session));
+    // The reply is written to files as it comes, for the view to show (stream.js).
+    const argv = await launchArgs(x, chat, [claude, ...claudeFlags(x), "--append-system-prompt", identity(x.name),
+      ...(resume ? ["--resume", session] : ["--session-id", session]), ...(prompt ? ["--", prompt] : [])]);
+    return { labels: [`bot=${b.slug}`, `chat=${chat}`], cwd: b.home, argv };
+  }, { had: prompt ? () => claudeHad(session) : undefined });
   await saveSession(b, chat, session, { first: false });
   return address;
 }
 
-// OpenCode: one run per message. It reads AGENTS.md, which is written before each run.
-async function runOpencode(b, chat, text) {
+// OpenCode takes a repository above the bot's folder (.git, .hg) as its project, and everything in
+// it as the bot's folder. It is asked, being what decides; what it remembers may be old, so it is
+// told to look again once. (Seen with 2.0.16.)
+async function ownFolder(b, api, must) {
+  const where = `location%5Bdirectory%5D=${encodeURIComponent(b.home)}`;
+  let found = null;
+  for (let look = 0; look < 2; look++) {
+    if (look) await api("delete", `/api/debug/location?${where}`);
+    found = null;
+    try { found = JSON.parse((await must(await api("get", `/api/location?${where}`))).stdout); } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+    if (found?.project?.directory && samePath(found.project.directory, found.directory)) return;
+  }
+  const top = found?.project?.directory;
+  throw new Error(top ? `Not sent: ${b.name}'s folder lies inside the repository ${top}, and OpenCode would count all of that as the bot's folder. Run git init in ${b.home} and send again, or give ${b.name} Full access.`
+    : `Couldn't tell which folder OpenCode works in for ${b.name}, so your message was not sent. Try again.`);
+}
+
+/**
+ * The chat's session in the OpenCode service: made here when it isn't there, its permission rules
+ * set to the bot's mode before every message.
+ */
+async function openSession(b, oc, session, title, mode) {
+  const api = (method, path, data, more = []) => exec(oc, ["api", method, path, ...more, ...(data ? ["--data", JSON.stringify(data)] : [])], { cwd: b.home, timeout: 60000 });
+  const must = async (r) => {
+    if (r.code === 0) return r;
+    const version = /\d+(?=\.\d+)/.exec((await exec(oc, ["--version"], { timeout: 15000 })).stdout)?.[0];
+    if (version && Number(version) < 2) throw new Error("Bots needs OpenCode 2 or newer. Update it (npm i -g @opencode/cli), then send again.");
+    throw failed(r, "OpenCode couldn't open the chat's session");
+  };
+  // Before anything is made there: its "folder" is its project, which must be the bot's own.
+  if (mode !== "full") await ownFolder(b, api, must);
+  const at = `/api/session/${session}`;
+  const had = await api("get", at);
+  if (had.code !== 0) {
+    if (!/SessionNotFound/.test(had.stdout + had.stderr)) await must(had);
+    // Made asking about everything, so it is never looser than meant, whatever happens next.
+    await must(await api("post", "/api/session", { id: session, title, location: { directory: b.home }, permissions: [{ action: "*", resource: "*", effect: "ask" }] }));
+  }
+  let theirs = null, agents = [];
+  // The list is empty until OpenCode has loaded the folder's settings.
+  for (let i = 0; !theirs && i < 5; i++) {
+    if (i) await exec("sleep", ["0.3"]);
+    const r = await must(await api("get", "/api/agent", null, ["--param", `location[directory]=${b.home}`]));
+    try { const { data } = JSON.parse(r.stdout); agents = Array.isArray(data) ? data : []; theirs = agents.find((a) => a.id === "build").permissions; } catch {}
+  }
+  // With the list loaded and no "build" in it, the service takes the message and never runs it.
+  // The list above is of the folder the service started in: the bot's own folder may switch "build" off too.
+  // (Only whether it is there is taken from that one, no rules.)
+  const has = (list) => !list.length || list.some((a) => a.id === "build");
+  const folder = await folderAgents(b, api);
+  if (!has(agents) || !has(folder ?? [])) throw new Error(`OpenCode's agent "build" is switched off or missing in OpenCode's settings (yours, or those in ${b.name}'s folder), and ${b.name} runs on it, so your message was not sent. Switch it on again, then send.`);
+  if (folder && !folder.length) throw new Error(`OpenCode hasn't loaded ${b.name}'s folder yet, so your message was not sent. Try again.`);
+  if (!theirs && mode !== "full") throw new Error("Couldn't read OpenCode's permission rules, so your message was not sent. Try again.");
+  // The turn runs as "build", whatever their default agent is: the built-in Plan refuses every edit.
+  await must(await api("post", `${at}/agent`, { agent: "build" }));
+  const own = await ownerSettings(b, api);
+  // An agent of their own that they made the default keeps what it refuses.
+  const its = own.agent && !["build", "plan"].includes(own.agent) ? agents.find((a) => a.id === own.agent)?.permissions ?? [] : [];
+  const refused = its.filter((r) => r.effect !== "allow" && !theirs?.some((x) => x.action === r.action && x.resource === r.resource && x.effect === r.effect));
+  // With Full, what the files in the bot's own folder refuse holds too. (With less, a send from a folder
+  // with such a file is refused already.)
+  const there = (mode === "full" ? await folderDenies(b, api) : []).filter((r) => !theirs?.some((x) => x.action === r.action && x.resource === r.resource && x.effect === r.effect));
+  // (Full with their rules unread: none of ours, so theirs decide and what they ask is a card.)
+  await must(await api("patch", at, { permissions: theirs ? opencodeRules(mode, [...theirs, ...refused, ...there], own.allows) : [] }));
+}
+
+// The agents listed for the bot's folder: empty while it isn't loaded, null when that can't be told.
+async function folderAgents(b, api) {
+  for (let i = 0; i < 5; i++) {
+    if (i) await exec("sleep", ["0.3"]);
+    let data = null;
+    try { data = JSON.parse((await api("get", `/api/agent?location%5Bdirectory%5D=${encodeURIComponent(b.home)}`)).stdout).data; } catch {}
+    if (!Array.isArray(data)) return null;
+    if (data.length) return data; // (empty until OpenCode has loaded the folder's settings)
+  }
+  return [];
+}
+
+// What the settings files inside the bot's own folder refuse. Never what they allow (the bot can write
+// them), nor anything of a folder above, which would hold for other bots too.
+async function folderDenies(b, api) {
+  let docs = [];
+  try { docs = JSON.parse((await api("get", `/api/config?location%5Bdirectory%5D=${encodeURIComponent(b.home)}`)).stdout); } catch {}
+  const flat = (p) => `${String(p ?? "").replace(/\\/g, "/").toLowerCase()}/`;
+  return (Array.isArray(docs) ? docs : []).filter((d) => d?.type === "document" && flat(d.path).startsWith(flat(b.home)))
+    .flatMap((d) => [...(d.info?.permissions ?? []), ...(d.info?.agents?.build?.permissions ?? [])]).filter((r) => r?.effect === "deny");
+}
+
+// What the person's own settings files say, without those under ~/.herdr, which bots can write:
+// the agent they made their default, and what they allow again after refusing something.
+async function ownerSettings(b, api) {
+  let docs = [];
+  try { docs = JSON.parse((await api("get", "/api/config", null, ["--param", `location[directory]=${b.home}`])).stdout); } catch {}
+  const flat = (p) => `${String(p ?? "").replace(/\\/g, "/").toLowerCase()}/`;
+  const own = (Array.isArray(docs) ? docs : []).filter((d) => d.type === "document" && ![b.home, `${home()}/.herdr`].some((x) => flat(d.path).startsWith(flat(x)))).map((d) => d.info ?? {});
+  const agent = own.map((i) => i.default_agent).filter(Boolean).at(-1) ?? null;
+  const rules = own.flatMap((i) => [...(i.permissions ?? []), ...(i.agents?.build?.permissions ?? []), ...(i.agents?.[agent]?.permissions ?? [])]);
+  const from = rules.findIndex((r) => r.effect === "deny");
+  return { agent, allows: from < 0 ? [] : rules.slice(from).filter((r) => r.effect === "allow") };
+}
+
+// Looks now; what it gives says later whether the session has been handed a message since.
+async function opencodeHad(b, oc, session) {
+  const ids = async () => {
+    const found = new Set();
+    for (const [path, type] of [[`/api/session/${session}/inbox`, null], [`/api/session/${session}/message?limit=20`, "user"]]) {
+      const r = await exec(oc, ["api", "get", path], { cwd: b.home, timeout: 30000 });
+      let data = null;
+      try { data = JSON.parse(r.stdout).data; } catch {}
+      if (!Array.isArray(data)) return null;
+      for (const x of data) if (!type || x.type === type) found.add(x.id);
+    }
+    return found;
+  };
+  const before = await ids();
+  return async () => {
+    await exec("sleep", ["0.5"]); // one on its way arrives
+    const now = await ids();
+    return !before || !now || [...now].some((id) => !before.has(id));
+  };
+}
+
+// OpenCode: the message is posted to its service, where the turn runs; the chat's terminal only
+// follows it (opencode.js). It reads AGENTS.md, which is written before each message.
+async function postOpencode(b, chat, text) {
   await brief(b);
-  const session = sessionOf(b, chat);
+  const oc = await resolve("opencode");
+  let session = sessionOf(b, chat);
+  // One of another bot's folder (or of this one's under an older name) is not this chat's: nothing here could end its turn.
+  const folder = await folderOf(b, oc, session);
+  if (elsewhere(b, folder)) {
+    await endTurn(b, session, { over: true }); // what it still does there: nothing would name it after this (another bot's is left alone)
+    // Its conversation stays in the history, as New chat keeps one. Never another bot's, nor a room's.
+    if (!String(chat).startsWith("g-") && !(await anothers(b, folder))) {
+      const kept = { id: `c${hex(6)}`, title: `${chatOf(b, chat).title} · ${isoNow().slice(5, 16).replace("T", " ")}`, session, created: isoNow(), past: true };
+      await saveMeta(b, (now) => ({ chats: [...entries(now.chats), kept] }));
+    }
+    session = newSession(b);
+  }
   await saveSession(b, chat, session);
-  const address = await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve("opencode"), "run", "-s", session, "--title", `${b.name} · ${chatOf(b, chat).title}`,
-    ...(b.model ? ["-m", b.model] : []), ...(b.permission === "full" ? ["--auto"] : []), text.startsWith("-") ? ` ${text}` : text]);
+  const title = `${b.name} · ${chatOf(b, chat).title}`;
+  const address = await startAllowed(b, async (x) => {
+    // A lowering that is still ending things would end this turn too: waited for, a few seconds at most.
+    for (let i = 0; i < 20 && Date.now() - Number(await readTextFile(endingPath(b)).catch(() => null)) < 30000; i++) await exec("sleep", ["0.3"]);
+    const mode = modeOf(x, "opencode");
+    await checkFolder(x, "opencode");
+    await openSession(x, oc, session, title, mode);
+    // Handed over only after the looks above and before the one that follows, as a run's own start.
+    return { labels: [`bot=${b.slug}`, `chat=${chat}`], run: (labels) => sendTurn(x, chat, text, labels) };
+  // (Lowered meanwhile, the session may hold the old rules, and a turn of it may be going on.)
+  }, { had: () => opencodeHad(b, oc, session), undo: () => endTurn(b, session, { lock: true }) });
   await saveSession(b, chat, session, { first: false });
   return address;
 }
@@ -334,10 +717,15 @@ async function runOpencode(b, chat, text) {
 async function launchScreen(b, chat, text) {
   await brief(b);
   const run = others.get(agentOf(b))?.run ?? [agentOf(b)];
-  await start([`bot=${b.slug}`, `chat=${chat}`], b.home, [await resolve(run[0]), ...run.slice(1)]);
-  await saveSession(b, chat, chatOf(b, chat).session ?? uuid(), { first: false });
-  for (let i = 0; i < 20 && !term(b, chat); i++) await exec("sleep", ["0.3"]);
-  await exec("sleep", ["2.5"]);
+  const path = await resolve(run[0]);
+  await startAllowed(b, async (x) => {
+    await checkFolder(x, agentOf(x));
+    return { labels: [`bot=${b.slug}`, `chat=${chat}`], cwd: b.home, argv: [path, ...run.slice(1), ...(await screenArgs(agentOf(x), x))] };
+  }, { ready: async () => {
+    await saveSession(b, chat, chatOf(b, chat).session ?? uuid(), { first: false });
+    for (let i = 0; i < 20 && !term(b, chat); i++) await exec("sleep", ["0.3"]);
+    await exec("sleep", ["2.5"]);
+  } });
   const t = term(b, chat);
   if (!t) throw new Error(`${agentName(agentOf(b))} didn't open a terminal, so your message was not sent. Run ${run[0]} yourself to see why, then send again.`);
   await type(t, text);
@@ -398,6 +786,8 @@ export const isCommand = (text) => { const name = SLASH.exec(text)?.[1]; return 
  */
 export function send(b, message, chat = HOME, opts = {}) {
   return inLane(`${b.home}\n${chat}`, async () => {
+    await present(b);
+    await inRoom(b, chat); // first: a room chat its bot no longer has would go to its Home Chat below
     // A side chat that was removed: the Home Chat, its label and its session alike.
     if (chat !== HOME) {
       let meta = null;
@@ -412,6 +802,11 @@ export function send(b, message, chat = HOME, opts = {}) {
     const agent = driverOf(b) === "screen" ? agentOf(b) : driverOf(b);
     await need(term(b, chat) && agent !== "opencode" ? null : agent, others.get(agent)?.run[0] ?? agent);
     if (agent !== "opencode" && term(b, chat)) return deliver(b, message, chat, opts);
+    // What it would be started on: its rights as they are now, a folder that holds nothing to obey,
+    // and a model that is still there.
+    try { Object.assign(b, await rightsOf(b.slug, b)); } catch {}
+    await checkFolder(b, agentOf(b));
+    if (agentOf(b) === "opencode" && b.model) await modelThere(b.model);
     // Starting it: one window at a time, until its terminal shows. (The lock expires by itself.)
     for (let i = 0; ; i++) {
       const sent = await locked(`send-${b.slug}-${chat}`, async () => {
@@ -438,24 +833,43 @@ async function deliver(b, message, chat, opts) {
   const command = Boolean(opts.owner) && isCommand(body);
   const running = term(b, chat);
   let context = rode?.[1] ?? "";
-  for (const fn of command ? [] : riders) {
-    try {
-      const more = await fn(b, chat, { ...opts, launching: !running });
-      if (more && !context.includes(more)) context += `${context ? "\n\n" : ""}${more}`;
-    } catch {}
-  }
+  // Each reads and marks its own files, so they run together; what they give is joined in their order.
+  const rides = await Promise.all((command ? [] : riders).map(async (fn) => { try { return await fn(b, chat, { ...opts, launching: !running }); } catch { return ""; } }));
+  for (const more of rides) if (more && !context.includes(more)) context += `${context ? "\n\n" : ""}${more}`;
   const carried = `${context ? `<herdr_context>\n${context}\n</herdr_context>\n` : ""}${body}`;
   const text = command ? body : `${stamp()}\n${carried}`;
   const driver = driverOf(b);
-  if (driver !== "opencode" && running) return type(running, text);
-  if (driver === "opencode" && running) throw new Error(`${b.name} is still working. Send this when it has finished.`);
+  await inRoom(b, chat); // again, right before it goes: a member may have been taken out meanwhile
+  await present(b); // or the bot deleted
+  if (driver !== "opencode" && running) {
+    // One that couldn't be ended when the mode was lowered is given nothing more.
+    if (looser(running, await rightsNow(b))) throw new Error(`${b.name}'s terminal still runs with more rights than you allow now, so your message was not sent. Press Restart above the chat, then send it again.`);
+    return type(running, text);
+  }
+  if (driver === "opencode") {
+    // Its turn may run with no follower. One whose turn has ended is only still on its way out.
+    if ((running && !running.labels?.turn) || !(await free(b, chat))) throw new Error(`${b.name} is still working. Send this when it has finished.`);
+    if (running) await signal(running);
+  }
   // Kept until a turn logs it: if the agent never gets that far, Try again sends this.
   await exec("mkdir", ["-p", stateDir(b)]);
   await put(keptPath(b, chat), JSON.stringify({ at: Date.now(), message: carried, owner: Boolean(opts.owner) }) + "\n");
-  const address = await (driver === "claude" ? launchClaude : driver === "opencode" ? runOpencode : launchScreen)(b, chat, text);
+  const address = await (driver === "claude" ? launchClaude : driver === "opencode" ? postOpencode : launchScreen)(b, chat, text);
   for (let i = 0; address && i < 25 && !terminals().some((t) => t.address === address); i++) await exec("sleep", ["0.2"]);
 }
 
+// A room's message goes only to who is in the room now. The group's file is read for every send, so
+// nothing a window has kept, and no change it has missed, can reach a bot that was taken out.
+async function inRoom(b, chat) {
+  if (!String(chat).startsWith("g-")) return;
+  let group = null;
+  for (let i = 0; i < 2 && !group; i++) { // twice: it may be read while it is being written
+    try { group = JSON.parse((await readTextFile(`${home()}/.herdr/bot-groups/${String(chat).slice(2)}/group.json`)) ?? "null"); } catch {}
+  }
+  if (!group?.members?.includes(b.slug)) throw new Error(group ? `${b.name} is not in this group any more.` : `${b.name} wasn't sent it: the group couldn't be read.`);
+}
+
+const endingPath = (b) => `${stateDir(b)}/ending`; // when a lowering began to end things, "" once done
 const keptPath = (b, chat) => `${stateDir(b)}/launch-${String(chat).replace(/[^\w.-]/g, "_")}.json`;
 /** What the chat was last started with, when no turn has logged it since: { at, message, owner }, else null. */
 export async function unanswered(b, chat = HOME) {
@@ -571,25 +985,87 @@ function shows(lines, folder) {
  */
 export const trustAt = (address, folder) => locked(`keys-${address}`, () => pressTrust(address, folder));
 
+/** What a chat shows for the 'Continue' Herdr sent after a usage limit (keeper.js looks for it). */
+export const CONTINUED = "Continued after its usage limit reset";
+
+// ---- signs of life ----
+
+// The copies of the mod can't always see each other's memory (keeper.js), so each module of it says
+// in a file that it is there, and whoever waits on another watches that file change.
+export const MODULE = uuid();
+const GONE = 8000; // watched this long without a new sign: that module is gone
+const AWAY = 5000; // this long without a sign of my own: my timers stood still, and I judge nobody
+const stateRoot = () => `${home()}/.herdr/bots-state`;
+const watched = new Map(); // module -> { sign, since }
+let spoke = -Infinity, signs = 0;
+
+/** Says this module is there. keeper.js calls it on every tick of every copy. */
+export async function alive(now = Date.now()) {
+  if (Math.abs(now - spoke) < 1000) return;
+  if (Math.abs(now - spoke) > AWAY) watched.clear(); // asleep meanwhile: what was seen says nothing
+  spoke = now;
+  const path = `${stateRoot()}/alive-${MODULE}`, sign = `${now} ${++signs}`;
+  try { await put(path, sign); }
+  catch { try { await exec("mkdir", ["-p", stateRoot()]); await put(path, sign); } catch {} }
+}
+
+/** Is module `id` known to be gone? Only after watching it give no sign; never one that gave none at all. */
+export async function gone(id, now = Date.now()) {
+  if (!id || id === MODULE || Math.abs(now - spoke) > AWAY) return false;
+  const sign = await readTextFile(`${stateRoot()}/alive-${id}`);
+  if (sign == null) return false;
+  const seen = watched.get(id);
+  if (seen?.sign !== sign) { watched.set(id, { sign, since: now }); return false; }
+  return now - seen.since >= GONE;
+}
+
+// A lock is an empty folder, as the version before made it, so that going back to that one never finds
+// a lock it can't clear (it removes one left for 3 minutes, when it is empty). Who holds it is a folder
+// beside it, `<lock>.by-<module>_<n>`, one name for each taking. $1 the locks' folder, $2 the lock, $3
+// the holder's mark: takes the lock when it is free (exit 0). One left for 3 minutes is dropped first,
+// but a holder that gives signs of life keeps its own for 15: it may only be slow. (One whose signs have
+// stopped goes within seconds, see `gone`. `$2`/by-* is where an earlier build named its holder.)
+const TAKE = `mkdir -p "$1"
+[ -d "$2" ] && {
+  m=3
+  for x in "$2".by-* "$2"/by-*; do [ -d "$x" ] || continue; who=\${x##*by-}; [ -f "$1/alive-\${who%_*}" ] && m=15; done
+  [ -n "$(find "$2" -maxdepth 0 -mmin +$m 2>/dev/null)" ] && { rmdir "$2".by-* "$2"/by-* 2>/dev/null; rmdir "$2" 2>/dev/null; }
+}
+mkdir "$2" && { for x in "$2".by-*; do [ -d "$x" ] && rmdir "$x"; done; mkdir "$3"; exit 0; }
+exit 1`;
+// $1 the lock: whether it is there, and its holders' marks.
+const HOLDER = `[ -d "$1" ] || exit 1; for x in "$1".by-*; do [ -d "$x" ] && printf '%s\\n' "\${x##*.by-}"; done; true`;
+let taken = 0;
+
 /**
  * Runs `fn` while no other copy of the mod runs one under `name`; null (and nothing run) when one
- * does. A lock left behind expires. Throws, with `lock` set, when the lock can't be made at all.
+ * does. A lock whose holder is known to be gone is taken (a crash). Any other expires: after 15
+ * minutes when its holder gives signs of life, else after 3. Throws, with `lock` set, when the lock
+ * can't be made at all.
  */
-export async function locked(name, fn) {
-  const dir = `${home()}/.herdr/bots-state`, lock = `${dir}/${String(name).replace(/[^\w.-]/g, "_")}.lock`;
-  await exec("sh", ["-c", 'mkdir -p "$1"; find "$2" -maxdepth 0 -mmin +3 -exec rmdir {} \\; 2>/dev/null; true', "sh", dir, lock]);
-  const there = async () => (await exec("test", ["-d", lock])).code === 0;
-  let r = await exec("mkdir", [lock]);
+export async function locked(name, fn, { now = Date.now() } = {}) {
+  const dir = stateRoot(), lock = `${dir}/${String(name).replace(/[^\w.-]/g, "_")}.lock`, mine = `${lock}.by-${MODULE}_${++taken}`;
+  const take = () => exec("sh", ["-c", TAKE, "sh", dir, lock, mine]);
+  // Null: not there. `mark`: its holder's, when it says.
+  const holder = async () => { const r = await exec("sh", ["-c", HOLDER, "sh", lock]); return r.code === 0 ? { mark: /^[\w-]+$/m.exec(r.stdout)?.[0] } : null; };
+  let r = await take();
   if (r.code !== 0) {
-    if (await there()) return null;
-    r = await exec("mkdir", [lock]); // whoever had it may have just finished
+    const there = await holder();
+    if (there) {
+      if (!(await gone(there.mark?.split("_")[0], now))) return null;
+      // Of all who see it gone, one removes its mark, and that one takes the lock off.
+      if ((await exec("rmdir", [`${lock}.by-${there.mark}`])).code !== 0) return null;
+      await exec("rmdir", [lock]);
+    }
+    r = await take(); // whoever had it may have just finished
     if (r.code !== 0) {
-      if (await there()) return null;
+      if (await holder()) return null;
       throw Object.assign(new Error(`Herdr can't write in ${dir}: ${why(r, "mkdir failed")}`), { lock: true });
     }
   }
   try { return await fn(); }
-  finally { await exec("rmdir", [lock]); }
+  // (Without the mark it is somebody else's by now, and stays.)
+  finally { await exec("sh", ["-c", 'rmdir "$1" 2>/dev/null && rmdir "$2"', "sh", mine, lock]); }
 }
 
 async function pressTrust(address, folder) {
@@ -616,48 +1092,205 @@ async function pressTrust(address, folder) {
   return false;
 }
 
-/**
- * What a blocked agent is asking on its screen (Claude Code's permission box): the lines
- * between the last rule and its key hints, or null when the screen shows no question.
- */
-export function promptOf(screen) {
-  const lines = String(screen ?? "").split("\n");
-  let from = -1;
-  for (let i = lines.length - 1; i >= 0; i--) if (/^[─━]{10,}/.test(lines[i])) { from = i; break; }
-  if (from < 0) return null;
-  const body = [];
-  for (const raw of lines.slice(from + 1)) {
-    const line = raw.replace(/^\s*[│|]\s?/, "").trimEnd();
-    if (/^\s*Esc to cancel/.test(line) || /^\[hc\]/.test(line)) break;
-    if (!line.trim() || /^\s*[╌─]{6,}\s*$/.test(line) || /^\s*Tip:/.test(line)) continue;
-    body.push(line.trim());
-  }
-  if (!body.some((l) => /Do you want|\b1\.\s*Yes\b/.test(l))) return null;
-  // What is asked, without the numbered answers: those become buttons.
-  return body.filter((l) => !/^(❯\s*)?\d\.\s/.test(l)).slice(0, 10).map((l) => (l.length > 220 ? `${l.slice(0, 219)}…` : l)).join("\n");
-}
-
 /** Answers that question for the owner who just pressed a button: yes is "1. Yes" (this once), no is Esc, which declines. */
 export async function answerAt(address, yes) {
   const r = await exec("hc", ["keys", address, yes ? "1" : "esc"]);
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc keys failed");
 }
 
+// The OpenCode session to end for a chat id, of a deleted or closed chat too. Never the Home Chat's
+// for an id that names no chat, as chatOf would give.
+const sessionToEnd = (b, chat) => safeId([...allChats(b), ...entries(b.deleted), ...entries(b.closed)].find((c) => c.id === chat)?.session);
+// `b`, or the bot read again when it was read before the chat was made: else nothing of it would end.
+const knowing = async (b, chat) => ([...allChats(b), ...entries(b.deleted), ...entries(b.closed)].some((c) => c.id === chat) ? b : (await readBot(b.slug)) ?? b);
+
+// A bot whose bot.json can't be read is off the list, and what it runs goes on: its terminals are
+// ended, and an OpenCode turn by the session kept for its follower, where the bot does not write.
+export async function stopUnread(slug) {
+  const b = { slug, name: slug, home: `${root(home())}/${slug}` };
+  await endEach(b, termsOf(b), null, async (t) => {
+    if (t.labels?.turn) {
+      const kept = await readTextFile(`${turnDir(b, t.labels.chat ?? HOME)}/config.json`);
+      await endTurn(b, JSON.parse(kept ?? "{}").session, { over: true });
+    }
+    await signal(t);
+  });
+}
+
 /** Stops what a chat is doing now, as its stop key would; the chat stays. */
 export async function interrupt(b, chat = HOME) {
+  b = await knowing(b, chat);
   const t = term(b, chat);
-  if (!t) return;
-  await signal(t, driverOf(b) === "opencode" ? "kill" : "interrupt");
+  const done = driverOf(b) === "opencode" && (await endTurn(b, sessionToEnd(b, chat)));
+  if (t) await signal(t, driverOf(b) === "opencode" ? "kill" : "interrupt");
+  if (done) await ended(b, chat);
+}
+
+// An OpenCode turn runs in its server: ending the program that shows it does not end it. A sub-agent
+// runs in a session of its own, which can go on after the chat's turn, and a command started in the
+// background outlives both. `over`: the chat's programs are ended, so those commands are too, as
+// ending Claude Code's terminal ends its own. `lock`: the bot's rights are being lowered, so each
+// session is first told to ask about everything: nothing goes on under the old rules.
+// Gives true when it did end it.
+// `onCut`: told when a turn was running and is ended by that.
+// Whether `folder` is among the bots' folders and is not this bot's.
+function elsewhere(b, folder) {
+  const flat = (p) => `${String(p).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}/`;
+  return typeof folder === "string" && flat(folder).startsWith(flat(root(home()))) && !flat(folder).startsWith(flat(b.home));
+}
+// Whether that folder is another bot's now: only then its turn is not this bot's to end.
+async function anothers(b, folder) {
+  if (!elsewhere(b, folder)) return false;
+  // (Renamed by hand, its old folder is gone. One that is there is a bot's, listed or not.)
+  const at = String(folder).replace(/\\/g, "/").slice(root(home()).length + 1).split("/")[0];
+  return (await readTextFile(`${root(home())}/${at}/bot.json`).catch(() => "")) != null;
+}
+async function folderOf(b, oc, session) {
+  try { return JSON.parse((await exec(oc, ["api", "get", `/api/session/${session}`], { cwd: b.home, timeout: 30000 })).stdout).data.location.directory; } catch { return null; }
+}
+async function endTurn(b, session, { lock = false, over = lock, spare = async () => false, onCut } = {}) {
+  if (!String(session ?? "").startsWith("ses_")) return;
+  const oc = await find("opencode");
+  if (!oc) return;
+  // The id is the bot's word. A session of another bot's folder is not its to end.
+  const folder = await folderOf(b, oc, session);
+  if (await anothers(b, folder)) return;
+  let failed = null;
+  const api = async (method, path, data) => {
+    const r = await exec(oc, ["api", method, path, ...(data ? ["--data", JSON.stringify(data)] : [])], { cwd: b.home, timeout: 30000 });
+    if (r.code !== 0 && !/(Session|Shell)NotFound/.test(r.stdout + r.stderr)) failed ??= why(r, "opencode api failed");
+    return r;
+  };
+  // What a list answers, or null (and it is then not known what else is running).
+  const list = async (path) => {
+    const r = await api("get", path);
+    try { const data = JSON.parse(r.stdout).data; if (data && typeof data === "object") return data; } catch {}
+    failed ??= why(r, "it didn't say what else is running");
+    return null;
+  };
+  const kin = kinOf(api, session, () => { failed ??= "it didn't say what else is running"; });
+  const tell = async (id) => { if (lock) await api("patch", `/api/session/${id}`, { permissions: opencodeRules("ask") }); };
+  const end = (id) => api("post", `/api/session/${id}/interrupt`);
+  if (await spare()) return;
+  await tell(session);
+  if (onCut && (await list("/api/session/active"))?.[session]) onCut();
+  await end(session);
+  const ended = new Set([session]);
+  // Looked at again after some were ended: one may have started another just before.
+  for (let pass = 0; pass < 2; pass++) {
+    const under = [];
+    for (const id of Object.keys((await list("/api/session/active")) ?? {})) if (!ended.has(id) && await kin(id)) under.push(id);
+    if (under.length && (await spare())) return;
+    for (const id of under) await tell(id);
+    for (const id of under) { await end(id); ended.add(id); }
+    if (!under.length) break;
+  }
+  if (over && !(await spare())) {
+    // (A folder renamed by hand: what was started before is listed under its old name.)
+    for (const dir of [b.home, ...(elsewhere(b, folder) ? [folder] : [])]) {
+      const where = `location%5Bdirectory%5D=${encodeURIComponent(dir)}`;
+      for (const x of (await list(`/api/shell?${where}`)) ?? []) {
+        if (x.status === "running" && /^sh_\w+$/.test(x.id) && await kin(x.metadata?.sessionID)) await api("delete", `/api/shell/${x.id}?${where}`);
+      }
+    }
+  }
+  if (failed) throw new Error(`Couldn't stop OpenCode's turn: ${failed}. It may still be working.`);
+  return true;
+}
+
+/** Says whether a session is `session` or a sub-agent under it. */
+function kinOf(api, session, unknown) {
+  const parents = new Map();
+  return async (id) => {
+    let at = id;
+    for (let up = 0; up < 10 && at !== session && /^ses_\w+$/.test(at ?? ""); up++) {
+      if (!parents.has(at)) {
+        const r = await api("get", `/api/session/${at}`);
+        let data = null;
+        try { data = JSON.parse(r.stdout).data; } catch {}
+        if (!data && !/SessionNotFound/.test(r.stdout + r.stderr)) unknown();
+        parents.set(at, data?.parentID ?? null);
+      }
+      at = parents.get(at);
+    }
+    return at === session;
+  };
 }
 
 /** Ends what one chat is running. */
 export async function stop(b, chat = HOME) {
+  b = await knowing(b, chat);
   const t = term(b, chat);
+  // With nothing shown, an OpenCode that can't be asked (it won't start) holds nothing back.
+  let done = false;
+  if (driverOf(b) === "opencode") done = await endTurn(b, sessionToEnd(b, chat), { over: true }).catch((e) => { if (t) throw e; });
   if (t) await signal(t);
+  if (done) await ended(b, chat);
+}
+// Past this many, the service is first asked what is at work, and only that is ended: asked one by
+// one, a long list would hold a lowering up for as long as it is long.
+const MANY = 30;
+async function busyOnes(b, chats) {
+  const oc = await find("opencode");
+  if (!oc) return [];
+  const get = async (path) => { try { return JSON.parse((await exec(oc, ["api", "get", path], { cwd: b.home, timeout: 30000 })).stdout).data ?? null; } catch { return null; } };
+  const active = await get("/api/session/active");
+  if (!active) return chats.slice(0, MANY); // (it can't be asked: ending each would fail as well)
+  const shells = await get(`/api/shell?location%5Bdirectory%5D=${encodeURIComponent(b.home)}`);
+  // What runs, and what that runs under: a sub-agent's or a command's chat is one to end.
+  const busy = new Set();
+  let unknown = false; // (whose it is can't be said: each is ended the long way, which says what it couldn't)
+  for (const id of [...Object.keys(active), ...(Array.isArray(shells) ? shells.map((x) => x?.metadata?.sessionID) : [])]) {
+    for (let at = id, up = 0; up < 10 && safeId(at) && !busy.has(at); up++) { busy.add(at); const it = await get(`/api/session/${at}`); if (!it) unknown = true; at = it?.parentID; }
+  }
+  if (unknown) return chats;
+  return chats.filter((c) => busy.has(c.session));
+}
+// Ending a terminal leaves an OpenCode turn going: each chat's is ended at the server, all of them
+// whatever fails for one.
+async function endTurns(b, how, spare) {
+  if (driverOf(b) !== "opencode") return;
+  // A deleted chat waiting for its Undo may still have a turn going: that one is ended too.
+  // Once per session, and only chats that have one. (The bot wrote the lists: they may be very long.)
+  const all = [...allChats(b), ...entries(b.deleted).map((c) => ({ ...c, session: safeId(c.session) }))].filter((c) => c.session?.startsWith("ses_"));
+  let chats = [...new Map(all.reverse().map((c) => [c.session, c])).values()].reverse();
+  if (chats.length > MANY) chats = await busyOnes(b, chats);
+  const its = (c) => spare && (() => spare(chatTerms(b).filter((t) => (t.labels?.chat ?? HOME) === c.id)));
+  const done = await Promise.allSettled(chats.map(async (c) => { if (await endTurn(b, c.session, { over: true, ...how, spare: its(c), onCut: how?.onCut && (() => how.onCut(c)) })) await ended(b, c.id); }));
+  const bad = chats.filter((_, i) => done[i].status === "rejected");
+  if (bad.length) throw new Error(`${done.find((d) => d.status === "rejected").reason.message} (${bad.map((c) => c.title).join(", ")})`);
+}
+const chatTerms = (b) => termsOf(b).filter((t) => !t.labels?.worker);
+export const termName = (b, t) => (t.labels?.worker ? `worker ${t.labels.worker}` : t.labels?.run ? "a scheduled run" : chatOf(b, t.labels?.chat ?? HOME).title);
+// Ends every one of them, whatever fails for one; then what is left is named, after `before`.
+async function endEach(b, terms, before = null, end = signal) {
+  const left = [];
+  for (const t of terms) await end(t).catch((e) => left.push(`${termName(b, t)} (${e.message.replace(/^Couldn't stop it: /, "")})`));
+  const said = [before?.message, left.length ? `Couldn't stop ${left.join(", ")}. Close ${left.length > 1 ? "those terminals" : "that terminal"}.` : null].filter(Boolean);
+  if (said.length) throw new Error(said.join(" "));
 }
 // Ends every chat of the bot (its workers go on), so the next message starts with what changed.
-async function stopChats(b) {
-  for (const t of termsOf(b).filter((x) => !x.labels?.worker)) await signal(t);
+// With a terminal of one shown, a turn that can't be ended stops the change. With none, what kept
+// the turns from being ended is returned, and the change goes on.
+async function stopChats(b, how, spare) {
+  const shown = chatTerms(b).length;
+  let unended = null;
+  try { await endTurns(b, how, spare); } catch (e) { unended = e; }
+  await endEach(b, chatTerms(b), shown ? unended : null, async (t) => { if (!(await spare?.([t]))) await signal(t); });
+  return unended;
+}
+/** Ends the terminals that still run with other rights; their next message starts them with these. */
+export async function restartStale(b) {
+  await rightsNow(b);
+  const terms = staleTerms(b);
+  let unended = null;
+  for (const t of terms) {
+    if (!t.labels?.worker && (driverOf(b) === "opencode" || t.labels?.rights?.startsWith("opencode:"))) await endTurn(b, sessionToEnd(b, t.labels?.chat ?? HOME), { over: true }).catch((e) => { unended ??= e; });
+  }
+  const tell = [];
+  // (One with no label was started before the update: its rights are not known to have been lowered.)
+  try { await endEach(b, terms, unended, endFor(b, tell, undefined, (t) => (t.labels?.rights ? undefined : "Stopped: restarted by you"))); }
+  finally { await tellAll(tell); }
 }
 
 /**
@@ -665,43 +1298,114 @@ async function stopChats(b) {
  * agent's own default). Running chats are ended so their next message resumes the same
  * conversation with the new choice. Another agent starts new conversations: the soul and
  * memory carry over, the chats so far stay with the agent that had them. Refused while it works.
+ * A harness that only runs in a terminal can't resume: a new model alone waits for its next one.
  */
 export async function configure(b, patch) {
-  if (chatsOf(b).some((c) => statusOf(b, c.id) === "working")) throw new Error(`${b.name} is working. Change this when it has finished.`);
-  await stopChats(b);
-  if (patch.agent && patch.agent !== agentOf(b)) {
-    Object.assign(b, { agent: patch.agent });
-    patch = { agent: patch.agent, model: "", effort: "", session: newSession(b), chats: (b.chats ?? []).map((c) => ({ ...c, session: newSession(b) })),
-      rooms: (b.rooms ?? []).map((c) => ({ ...c, session: newSession(b) })) };
+  await rightsNow(b); // another window may have changed it
+  // (Read now: a turn just over is over, though its follower is on its way out. One with no follower is
+  // ended by the change, as ever.)
+  if (driverOf(b) === "opencode") for (const c of chatsOf(b)) if (term(b, c.id)) await settle(b, c.id);
+  if (chatsOf(b).some((c) => term(b, c.id) && statusOf(b, c.id) === "working")) throw new Error(`${b.name} is working. Change this when it has finished.`);
+  const waits = driverOf(b) === "screen" && Object.keys(patch).every((k) => k === "model");
+  const harness = Boolean(patch.agent) && patch.agent !== agentOf(b);
+  const lowered = patch.permission !== undefined && rankOf(patch.permission || "edits") < rankOf(permissionOf(b)[0]);
+  // The mode is written at once and never again: a stricter one holds from now on, whatever ending
+  // the old run does. (Only a raise that comes with another harness waits for that one.)
+  const early = patch.permission !== undefined && (lowered || !harness);
+  // Counting it and writing the mode take no lock, so a lowering waits for nothing.
+  await exec("mkdir", ["-p", stateDir(b)]);
+  const names = [...Object.keys(patch), ...(harness ? ["model", "effort"] : [])]; // another harness takes these with it
+  const floor = names.includes("permission") ? await choiceOf(b.slug) : 0; // above the kept one, also when the count was lost
+  const mine = await update(choicesPath(b), (all) => ({ ...all, ...Object.fromEntries(names.map((k) => [k, Math.max(all[k] ?? 0, k === "permission" ? floor : 0) + 1])) }), {});
+  // Said before the mode is, so that a message sent under it waits for the ending to be done.
+  const ends = lowered && (driverOf(b) === "opencode");
+  // (It only makes sends wait: the mode matters more.)
+  if (ends) await put(endingPath(b), String(Date.now())).catch(() => {});
+  if (early) {
+    await writeRights(b.slug, { permission: patch.permission }, b, mine.permission);
+    await showMode(b);
   }
-  await saveMeta(b, patch);
+  // The rest is written when the chats are ended: what nobody has chosen again since.
+  const save = () => oneByOne(b, async () => {
+    const now = await choicesOf(b), last = (k) => now[k] === mine[k];
+    if (harness && !last("agent")) return;
+    const keep = Object.fromEntries(Object.entries(patch).filter(([k]) => last(k) && !(k === "permission" && early)));
+    if (harness) {
+      Object.assign(b, { agent: patch.agent });
+      Object.assign(keep, { agent: patch.agent }, last("model") ? { model: patch.model ?? "" } : {}, last("effort") ? { effort: "" } : {});
+    }
+    if (!Object.keys(keep).length) return;
+    await writeRights(b.slug, keep, b, keep.permission === undefined ? undefined : mine.permission);
+    const { permission, ...shown } = keep;
+    // (The chats are read as they are now: one added meanwhile stays.)
+    // (A session this app made for OpenCode, found on the way back to it, is from before a rename by
+    // hand, which left the bot on another harness: kept, so that the next message puts it in the
+    // history. Never another id, which may name a chat of the owner's own.)
+    const next = (id) => (patch.agent === "opencode" && /^ses_bot[0-9a-f]{20}$/.test(id) ? id : newSession(b));
+    await saveMeta(b, harness ? (meta) => ({ ...shown, session: next(meta.session), chats: entries(meta.chats).map((c) => ({ ...c, session: next(c.session) })),
+      rooms: entries(meta.rooms).map((c) => ({ ...c, session: next(c.session) })) }) : shown);
+    if (permission !== undefined) await showMode(b);
+    if (keep.model) await remember(agentOf(b), keep.model, put).catch(() => {});
+    await rightsNow(b);
+  });
+  // Chosen again meanwhile (something that ends the chats as this does), this change ends only what
+  // has more than the bot may do now: the newer one ends what else it has to.
+  const ending = ["permission", "agent", "effort", ...(driverOf(b) === "screen" ? [] : ["model"])];
+  const spare = async (terms) => {
+    const now = await choicesOf(b);
+    if (!ending.some((k) => now[k] > (mine[k] ?? 0))) return false;
+    await rightsNow(b);
+    // (No terminal says nothing: an OpenCode turn runs at the server, and its session is ended.)
+    return terms.length > 0 && !terms.some((t) => exceeds(t, permissionOf(b)[0]));
+  };
+  // A lowering waits for no send, so one of the same moment can be ended by it: the owner is told.
+  const cut = [], onCut = lowered ? (c) => cut.push(c.title) : undefined;
+  let unended = null;
+  const also = (e) => { unended = unended ? new Error(`${unended.message} ${e.message}`) : e; };
+  try { if (!waits) { const e = await stopChats(b, { lock: lowered, onCut }, spare); if (e) also(e); } }
+  catch (e) {
+    if (lowered) also(e);
+    else throw early ? new Error(`Saved the mode. ${e.message}`) : e;
+  }
+  // Workers run with the rights the bot had when they started, and are no chats: lowering ends them.
+  const tell = [];
+  if (lowered) await endEach(b, termsOf(b).filter((t) => t.labels?.worker && exceeds(t, permissionOf(b)[0])), null, endFor(b, tell, spare)).catch(also);
+  const kept = !(lowered && harness && unended);
+  if (kept && !(early && Object.keys(patch).every((k) => k === "permission"))) await save();
+  if (ends) await put(endingPath(b), "").catch(() => {});
+  await tellAll(tell); // the bot is told once it is all saved
+  const said = [unended?.message, cut.length ? `It stopped what ${b.name} was doing in ${cut.join(", ")}. If a message got no reply, send it again.` : null].filter(Boolean);
+  if (lowered && said.length) throw new Error(`${kept ? "Saved." : "Saved the stricter mode, not the new harness."} ${said.join(" ")}`);
 }
 
 /** Ends a chat's run and points it at a new, empty conversation. */
 export async function newChat(b, chat = HOME) {
   await stop(b, chat);
+  await clear(b, chat);
   const old = chatOf(b, chat);
   // The conversation it replaces stays in history, as a chat of its own.
   if (chat === HOME && old.session && (await sessionFile(old.session))) {
     const kept = { id: `c${hex(6)}`, title: `Home Chat · ${isoNow().slice(5, 16).replace("T", " ")}`, session: old.session, created: isoNow(), past: true };
-    await saveMeta(b, (now) => ({ chats: [...(now.chats ?? []), kept] }));
+    await saveMeta(b, (now) => ({ chats: [...entries(now.chats), kept] }));
+    // What its messages were sent with goes with it (drafts.js).
+    await exec("sh", ["-c", '[ -f "$1" ] && mv -f -- "$1" "$2"; true', "sh", `${stateDir(b)}/sent-${chat}.json`, `${stateDir(b)}/sent-${kept.id}.json`]);
   }
   await saveSession(b, chat, newSession(b));
   // A side chat begun again counts as new from here (care.js).
-  if (chat !== HOME) await saveMeta(b, (now) => ({ chats: (now.chats ?? []).map((c) => (c.id === chat ? { ...c, reopenedAt: Date.now() } : c)) }));
+  if (chat !== HOME) await saveMeta(b, (now) => ({ chats: entries(now.chats).map((c) => (c.id === chat ? { ...c, reopenedAt: Date.now() } : c)) }));
 }
 /** The owner looked at a side chat: its quiet days count from here. Written at most once a minute. */
 export async function lookedAt(b, chat) {
-  const c = (b.chats ?? []).find((x) => x.id === chat);
+  const c = entries(b.chats).find((x) => x.id === chat);
   if (!c || Date.now() - (c.touchedAt ?? 0) < 60000) return;
-  await saveMeta(b, (now) => ({ chats: (now.chats ?? []).map((x) => (x.id === chat ? { ...x, touchedAt: Date.now() } : x)) }));
+  await saveMeta(b, (now) => ({ chats: entries(now.chats).map((x) => (x.id === chat ? { ...x, touchedAt: Date.now() } : x)) }));
 }
 
 /** Adds a side chat ("a separate topic with this bot") and returns its id. */
 export async function addChat(b, title) {
   const id = `c${hex(6)}`;
   const made = { id, title: String(title || "Side chat").slice(0, 60), session: newSession(b), created: isoNow() };
-  await saveMeta(b, (now) => ({ chats: [...(now.chats ?? []), made] }));
+  await saveMeta(b, (now) => ({ chats: [...entries(now.chats), made] }));
   return id;
 }
 
@@ -709,32 +1413,39 @@ export async function addChat(b, title) {
 export async function removeChat(b, chat) {
   if (chat === HOME) return;
   await stop(b, chat);
-  await saveMeta(b, (now) => ({ chats: (now.chats ?? []).filter((c) => c.id !== chat) }));
+  await clear(b, chat);
+  await saveMeta(b, (now) => ({ chats: entries(now.chats).filter((c) => c.id !== chat) }));
 }
 
 // A side chat that is finished or quiet is closed, not removed: its run ends and it moves from
 // bot.json `chats` to `closed`, with its session, so it opens again as it was (care.js decides which).
 /** The bot's closed chats its agent can still open, oldest closed first. */
-export const closedChats = (b) => (Array.isArray(b.closed) ? b.closed : []).filter((c) => c.agent === agentOf(b));
+export const closedChats = (b) => entries(b.closed).filter((c) => c.agent === agentOf(b));
 export async function closeChat(b, chat) {
   if (chat === HOME) return;
   await stop(b, chat);
+  await clear(b, chat);
   await saveMeta(b, (now) => {
-    const c = (now.chats ?? []).find((x) => x.id === chat);
-    return c ? { chats: now.chats.filter((x) => x !== c), closed: [...(now.closed ?? []).filter((x) => x.id !== chat), { ...c, agent: agentOf(b), closedAt: isoNow() }] } : {};
+    const chats = entries(now.chats), c = chats.find((x) => x.id === chat);
+    return c ? { chats: chats.filter((x) => x !== c), closed: [...entries(now.closed).filter((x) => x.id !== chat), { ...c, agent: agentOf(b), closedAt: isoNow() }] } : {};
   });
 }
 export async function reopenChat(b, chat) {
   await saveMeta(b, (now) => {
-    const c = (now.closed ?? []).find((x) => x.id === chat);
+    const closed = entries(now.closed), c = closed.find((x) => x.id === chat);
     if (!c) return {};
     const { agent: _a, closedAt: _c, ...back } = c;
-    return { closed: now.closed.filter((x) => x !== c), chats: [...(now.chats ?? []).filter((x) => x.id !== chat), { ...back, reopenedAt: Date.now() }] };
+    return { closed: closed.filter((x) => x !== c), chats: [...entries(now.chats).filter((x) => x.id !== chat), { ...back, reopenedAt: Date.now() }] };
   });
 }
 
 /** Where a deleted bot's folder is kept: ~/.herdr/bots-removed. */
 export const removedDir = () => `${home()}/.herdr/bots-removed`;
+/** Ends every terminal of the bot, and the turns OpenCode's server runs for it; one it shows that can't be ended throws. */
+export async function endBot(b) {
+  await endTurns(b).catch((e) => { if (chatTerms(b).length) throw e; });
+  for (const t of termsOf(b)) await signal(t);
+}
 /**
  * Deletes a bot: ends what it runs and moves its folder (soul, memory, items, automations) to
  * `removedDir()`, where it stays. Only a folder directly under the bots root that holds a bot.json is moved.
@@ -743,10 +1454,25 @@ export async function removeBot(b) {
   const dir = root(home());
   if (!b.slug || b.slug.includes("/") || b.slug.startsWith(".") || b.home !== `${dir}/${b.slug}`) throw new Error("Not a bot folder.");
   if ((await readTextFile(`${b.home}/bot.json`)) == null) throw new Error("Not a bot folder.");
-  for (const t of termsOf(b)) await signal(t);
+  // Says so, and keeps the bot, when a turn it shows can't be ended.
+  await endBot(b);
   await exec("mkdir", ["-p", removedDir()]);
-  const r = await exec("mv", ["--", b.home, `${removedDir()}/${b.slug}-${isoNow().replace("T", "-").replace(/:/g, "")}`]);
-  if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "Couldn't move the folder.");
+  const kept = `${removedDir()}/${b.slug}-${isoNow().replace("T", "-").replace(/:/g, "")}`;
+  const move = () => exec("mv", ["--", b.home, kept]);
+  let r = await move();
+  // What just ended may still hold the folder for a moment (Windows).
+  if (r.code !== 0) { await exec("sleep", ["1"]); r = await move(); }
+  if (r.code !== 0) throw new Error(`Couldn't move ${b.name}'s folder: something may still be using it. Try again. (${why(r, "mv failed")})`);
+  // Another folder of the name, or this one put back, asks, with the same agent and model and no MCP server.
+  await writeRights(b.slug, { permission: "ask" }, b);
+  await exec("rm", ["-f", "--", toolsPath(b.slug)]);
+  // The mark no longer counts, and the words not saved go with the bot.
+  await exec("rm", ["-rf", "--", `${stateDir(b)}/unsaved`]);
+  await exec("mkdir", ["-p", stateDir(b)]);
+  await put(deletionPath(b.slug), JSON.stringify({ at: b.deletedAt ?? Date.now(), removed: true }) + "\n");
+  await update(`${kept}/bot.json`, (meta) => (meta?.deletedAt ? { ...meta, deletedAt: undefined } : undefined), null);
+  dropWords(`file:${b.slug}/`, `auto:${b.slug}:`);
+  await clear(b);
 }
 
 // ---- conversations ----
@@ -763,7 +1489,7 @@ function step(name, input) {
   if (tool === "edit" || tool === "multiedit" || tool === "patch") return `Edited ${file}`;
   if (tool === "write") return `Wrote ${file}`;
   if (tool === "read") return `Read ${file}`;
-  if (tool === "bash") return `Ran ${clip(i.description || i.command, 90)}`;
+  if (tool === "bash" || tool === "shell") return `Ran ${clip(i.description || i.command, 90)}`;
   if (tool === "grep" || tool === "glob") return `Searched for ${clip(i.pattern, 60)}`;
   if (tool === "webfetch") return `Fetched ${clip(i.url, 70)}`;
   if (tool === "websearch") return `Searched the web for ${clip(i.query, 60)}`;
@@ -771,34 +1497,50 @@ function step(name, input) {
   return String(name ?? "Used a tool");
 }
 
+/**
+ * A message without what it was carried in (hc, a paste) and the time before it. Its first characters
+ * are looked at before a pattern is run: the app's engine tries even a "^" one at every place in a text.
+ */
+export function unwrapped(sent) {
+  let s = String(sent ?? "");
+  if (s.trimStart().startsWith("<hc")) s = s.replace(/^\s*<hc[^>]*>([\s\S]*)<\/hc>\s*$/, "$1");
+  if (s.trimStart().startsWith("<pasted_content")) s = s.replace(/^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/, "$2");
+  s = s.trim();
+  // ("y": tried at the start and nowhere else.)
+  return s.replace(/^\[Herdr time: [^\]]*\]\s*/y, "");
+}
+
+// A step that failed was only tried.
+const TRIED = { Edited: "Tried to edit", Wrote: "Tried to write", Read: "Tried to read", Ran: "Tried to run", "Searched the web for": "Tried to search the web for", "Searched for": "Tried to search for", Fetched: "Tried to fetch", "Started a helper:": "Tried to start a helper:" };
+const tried = (said) => { const word = Object.keys(TRIED).find((k) => said.startsWith(`${k} `)); return word ? TRIED[word] + said.slice(word.length) : `${said} (failed)`; };
+
 // What a message from the owner's side is: their words, a schedule firing, an answer on an
 // item, a worker reporting, another bot writing.
 // `raw`: the message as it was sent, without the time it was stamped with.
 function fromOwner(id, sent, at) {
-  const raw = String(sent ?? "").replace(/^\s*<hc[^>]*>([\s\S]*)<\/hc>\s*$/, "$1")
-    .replace(/^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/, "$2").trim()
-    .replace(/^\[Herdr time: [^\]]*\]\s*/, "");
+  const raw = unwrapped(sent);
   const item = readOwner(id, raw, at);
   return item && { ...item, raw };
 }
 function readOwner(id, raw, at) {
   let text = raw;
   // What rode along (store.js `addRider`) is not the message; its marks become a caption.
-  const rode = CONTEXT.exec(text);
+  const rode = text.startsWith("<herdr_context>") ? CONTEXT.exec(text) : null;
   const marks = rode ? [...rode[1].matchAll(/^\[Herdr mark: ([^\]]*)\]$/gm)].map((m) => m[1]) : [];
   if (rode) text = text.slice(rode[0].length).trim();
   if (!text || text.startsWith("<")) return null; // tool results, command output
-  const items = text.match(/^\[Herdr items: (\w+) ([\d,]+)(?: to ([\w ]+))?\]\s*([\s\S]*)$/);
+  const herdr = text.startsWith("[Herdr "), said = (pattern) => (herdr ? text.match(pattern) : null);
+  const items = said(/^\[Herdr items: (\w+) ([\d,]+)(?: to ([\w ]+))?\]\s*([\s\S]*)$/y);
   if (items) return { id, kind: "owner-items", verb: items[1], ns: items[2].split(",").map(Number), to: items[3] ?? "", at };
-  const result = text.match(/^\[Herdr result: ([^\]]*)\]\s*([\s\S]*)$/);
+  const result = said(/^\[Herdr result: ([^\]]*)\]\s*([\s\S]*)$/y);
   if (result) return { id, kind: "sched", text: result[1], body: result[2], result: true, at };
-  if (text.startsWith("[Herdr group ")) return { id, kind: "note", text: "Asked in a group", at };
-  if (text.startsWith("[Herdr limit]")) return { id, kind: "note", text: "Continued after its usage limit reset", at };
+  if (text.startsWith("[Herdr group ")) return { id, kind: "note", text: "Asked in a group", at, ask: /(?:^|\n)Original human instruction \(room message [\w-]+, ask ([\w-]+)\):/.exec(text)?.[1] }; // `ask`: which of the group's askings
+  if (text.startsWith("[Herdr limit]")) return { id, kind: "note", text: CONTINUED, at };
   if (text.startsWith("[Herdr handed over]")) return { id, kind: "note", text: `Handed over: ${clip(text.replace(/^\[Herdr handed over\]\s*/, "").split("\n")[0], 80)}`, at };
-  const sched = text.match(/^\[Herdr schedule: ([^\]]*)\]\s*([\s\S]*)$/);
-  const answer = text.match(/^\[Herdr item #(\d+) (answered|comment)\]\s*([\s\S]*)$/);
-  const mail = text.match(/^\[Herdr from ([^\]·]*?)(?: · (\w+))?\]\s*([\s\S]*)$/);
-  const worker = text.match(/^\[Herdr worker #(\d+) (\w+)\]\s*([\s\S]*)$/);
+  const sched = said(/^\[Herdr schedule: ([^\]]*)\]\s*([\s\S]*)$/y);
+  const answer = said(/^\[Herdr item #(\d+) (answered|comment)\]\s*([\s\S]*)$/y);
+  const mail = said(/^\[Herdr from ([^\]·]*?)(?: · (\w+))?\]\s*([\s\S]*)$/y);
+  const worker = said(/^\[Herdr worker #(\d+) (\w+)\]\s*([\s\S]*)$/y);
   if (sched) return { id, kind: "sched", text: sched[1], body: sched[2], at };
   if (answer) return { id, kind: "user", text: answer[3].split("\n\n")[0], tag: `#${answer[1]}`, at }; // the owner's words, without what Herdr adds for the bot
   if (worker) return { id, kind: "worker", n: Number(worker[1]), type: worker[2], text: worker[3], at };
@@ -826,6 +1568,7 @@ function itemVerb(name, input) {
  */
 export function limitOf(text) {
   const t = String(text ?? "").trim();
+  if (t.length > 2000) return null; // the line is Claude Code's own, and short
   const old = /^Claude AI usage limit reached\|(\d{9,11})\s*$/.exec(t);
   if (old) return { reset: Number(old[1]) * 1000, window: "" };
   const hit = /^You(?:'|’)ve hit your ((?:[\w-]+ )*)limit\b/.exec(t);
@@ -843,33 +1586,174 @@ export function limitOf(text) {
   return { reset: d.getTime(), window };
 }
 
+// What of a line is never drawn and can be any size: pictures, and the whole of an edited file.
+// (awk rules: sed takes seconds over a few screenshots. The backslashes of its pattern are made here:
+// on Windows a script's doubled ones do not all reach Git's sh.)
+export const STRIP = String.raw`BEGIN { b = sprintf("%c%c", 92, 92); edited = "\"originalFile\":\"[^\"" b "]*(" b ".[^\"" b "]*)*\"" }
+length($0) > 1000 {
+  gsub(/"data":"[A-Za-z0-9+\/=]+"/, "\"data\":\"\""); gsub(/"base64":"[A-Za-z0-9+\/=]+"/, "\"base64\":\"\"")
+  if (index($0, "\"originalFile\":\"")) gsub(edited, "\"originalFile\":null")
+}`;
+// A session file only grows, so a read starts at the line the one before it ended on, and no earlier
+// line is read again. Claude's file also holds whole API requests (hundreds of KB a turn): only the
+// turns are kept, and the few other lines the step cards are made from (cards.js takes them from this
+// read, so that the file is read once). A message sent while it works is no user line but a
+// "queued_command" attachment.
+// Printed: "#first <bytes> <start>" of the line the read began on, the turns (the newest N; one on the
+// file's last line, which may still be growing, is marked "+"), and "#last <offset> <bytes> <start>"
+// of that last line, its offset counted from where the read began.
+const KEPT = ['"type":"user"', '"type":"assistant"', '"type":"queued_command"',
+  '"type":"task_status"', '"subtype":"compact_boundary"', '"subtype":"api_error"', '"subtype":"turn_duration"'];
+const READ = `exec < "$3" || exit 2; tail -c "+$(($1 + 1))" | LC_ALL=C awk -v BINMODE=3 -v N="$2" '
+NR == 1 { print "#first " length($0) " " substr($0, 1, 200) }
+{ if (NR > 1) at += size + 1; size = length($0); start = substr($0, 1, 200)
+  if (held != "") ring[n++ % N] = held
+  held = "" }
+index($0, "\\"type\\":\\"api-request") || !(${KEPT.map((k) => `index($0, ${JSON.stringify(k)})`).join(" || ")}) { next }
+# (Its pictures stay in the file: a script that is given megabytes is ended before it is through them.)
+${STRIP}
+{ held = $0 }
+END { for (i = n > N ? n - N : 0; i < n; i++) print ring[i % N]
+  if (held != "") print "+" held
+  print "#last " at + 0 " " size + 0 " " start }'`;
+// The chats read last: { off or done, lines, growing, items, epoch, total }. `epoch` is the same while
+// lines are only added to what was read, and `total` counts them, for one who takes them as they come.
+const tails = new Map(), TAILS = 6;
+let epochs = 0;
+/** What the last read of a session's conversation left of its lines, or null. */
+export const tailOf = (path, last = 400) => tails.get(`${last}\n${path}`) ?? null;
+const keepTail = (key, next) => {
+  tails.delete(key);
+  tails.set(key, next);
+  if (tails.size > TAILS) tails.delete(tails.keys().next().value);
+  return next;
+};
+// The same lines READ keeps.
+const turnLine = (l) => !l.includes('"type":"api-request') && KEPT.some((k) => l.includes(k));
+
+// A file the app can read itself (up to 1 MiB) needs no program, and only what was added to it is
+// looked at again. Null: it can't be read that way (too big, not there, not readable).
+const TEXT_MOST = 1 << 20; // the app refuses a longer one, at once
+async function textLines(path, last, parsing) {
+  let text;
+  try { text = await readTextFile(path); } catch { return null; } // the program says what is wrong, if anything is
+  if (text == null || text.length > TEXT_MOST) return null;
+  parsing?.(true);
+  const key = `${last}\n${path}`, had = tails.get(key);
+  const grown = had?.done != null && text.startsWith(had.done);
+  const end = text.lastIndexOf("\n") + 1;
+  const fresh = text.slice(grown ? had.done.length : 0, end).split("\n").filter(turnLine);
+  const lines = (grown ? had.lines.concat(fresh) : fresh).slice(-last);
+  const rest = text.slice(end), growing = turnLine(rest) ? rest : "";
+  return keepTail(key, { done: text.slice(0, end), lines, growing, items: grown && !fresh.length && had.growing === growing ? had.items : null,
+    epoch: grown ? had.epoch : ++epochs, total: grown ? had.total + fresh.length : fresh.length });
+}
+
+async function sessionLines(path, last, strict, parsing) {
+  const key = `${last}\n${path}`;
+  for (;;) {
+    const had = tails.get(key);
+    parsing?.(false);
+    const r = await exec("sh", ["-c", READ, "sh", String(had?.off ?? 0), String(last), path]);
+    if (r.code !== 0) {
+      if (strict) throw new Error(r.stderr.trim() || `reading ${path} failed (${r.code})`);
+      return null;
+    }
+    parsing?.(true);
+    const fresh = [];
+    let first = null, end = null, growing = "";
+    // (The "s": JSON leaves U+2028 and U+2029 as they are, and a plain "." stops at them.)
+    for (const line of r.stdout.split("\n")) {
+      // (The first character first: the app's engine tries a pattern at every place in a line.)
+      const mark = line[0] === "#" ? /^#(first|last) (.*)$/s.exec(line) : null;
+      if (mark?.[1] === "first") first = /^(\d+) (.*)$/s.exec(mark[2]);
+      else if (mark) end = /^(\d+) (\d+) (.*)$/s.exec(mark[2]);
+      else if (line[0] === "+") growing = line.slice(1);
+      else if (line) fresh.push(line);
+    }
+    // The line it began on is not the one it was: the file was rewritten, so all of it is read.
+    if (had?.off && !(first && Number(first[1]) >= had.size && first[2].startsWith(had.start))) { tails.delete(key); continue; }
+    const lines = had?.off ? had.lines.concat(fresh).slice(-last) : fresh;
+    const same = had && !fresh.length && had.growing === growing;
+    const next = { off: (had?.off ?? 0) + Number(end?.[1] ?? 0), size: Number(end?.[2] ?? 0), start: end?.[3] ?? "", lines, growing, items: same ? had.items : null,
+      epoch: had?.off != null ? had.epoch : ++epochs, total: had?.off ? had.total + fresh.length : fresh.length };
+    return keepTail(key, next);
+  }
+}
+
 /** A Claude session's conversation (see `transcript`). `last`: only its final lines. */
-export async function claudeTranscript(session, last = 400) {
+export async function claudeTranscript(session, last = 400, strict = false, parsing = null, pause = null) {
   const path = await sessionFile(session);
   if (!path) return [];
-  // Claude's file also holds whole API requests (hundreds of KB a turn): keep only the turns.
-  // A message sent while it works is no user line but a "queued_command" attachment.
-  const r = await exec("sh", ["-c", `grep -v '"type":"api-request' "$1" | grep -E '"type":"(user|assistant|queued_command)"' | tail -n ${Number(last) || 400}`, "sh", path]);
+  const most = Number(last) || 400, read = (await textLines(path, most, parsing)) ?? (await sessionLines(path, most, strict, parsing));
+  if (!read) return [];
+  const lines = () => (read.growing ? [...read.lines, read.growing] : read.lines).slice(-most);
+  if (!read.items) {
+    const all = lines();
+    read.items = pause && isHeavy(all) ? await inStretches(all, pause) : itemsOf(all);
+  }
+  return [...read.items];
+}
+
+// $1 the message's id, $2 the session file: how many of the lines READ keeps are from that message on.
+const SINCE = `LC_ALL=C awk -v BINMODE=3 -v want="\\"uuid\\":\\"$1\\"" 'index($0, "\\"type\\":\\"api-request") { next }
+${KEPT.map((k) => `index($0, ${JSON.stringify(k)})`).join(" || ")} { if (!found && index($0, want)) found = 1; if (found) n++ } END { print n + 0 }' "$2"`;
+/** How many lines back from its end a session's message of this id is, for `claudeTranscript`; 0: not found. */
+export async function linesSince(session, id) {
+  const path = await sessionFile(session);
+  if (!path || !/^[\w-]+$/.test(id)) return 0;
+  const r = await exec("sh", ["-c", SINCE, "sh", id, path]);
+  return r.code === 0 ? Number(r.stdout.trim()) || 0 : 0;
+}
+
+/** Where the session's file is, when it has been found: no program is started. */
+export const sessionPath = (session) => files.get(session) ?? null;
+
+function itemsOf(lines) {
+  const read = itemReader();
+  for (const line of lines) read.line(line);
+  return read.items;
+}
+
+// The same for a long read, with `pause` between stretches: Herdr ends a script at about 50 ms, and
+// nothing after that runs.
+export const STRETCH = { lines: 100, chars: 1 << 20, ms: 15 };
+/** Too much to work through in one stretch of script. */
+export const isHeavy = (lines) => lines.length > 400 || lines.reduce((sum, l) => sum + l.length, 0) > STRETCH.chars;
+async function inStretches(lines, pause) {
+  const read = itemReader();
+  let n = 0, chars = 0, began = Date.now();
+  for (const line of lines) {
+    read.line(line);
+    chars += line.length;
+    if (++n >= STRETCH.lines || chars >= STRETCH.chars || Date.now() - began >= STRETCH.ms) { await pause(); n = 0; chars = 0; began = Date.now(); }
+  }
+  return read.items;
+}
+
+/** Takes a session's lines in order: `line(text)` adds what it shows to `items`. */
+function itemReader() {
   const items = [];
   const textOf = (content) => (typeof content === "string" ? content : (content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n"));
   // One delivery can be logged both ways: its lines name each other. The same words sent twice are two.
   const heard = new Set();
-  const owner = (ids, text, at, queued) => {
+  const owner = (ids, text, at, queued, prompt) => {
     const same = ids.filter(Boolean), twin = same.some((id) => heard.has(id));
     for (const id of same) heard.add(id);
     if (twin) return;
     const item = fromOwner(ids[0], text, at);
-    if (item) items.push(queued ? { ...item, queued } : item); // it arrived during a turn: it starts none
+    // `prompt`: which turn it began, for a reply still being written (stream.js).
+    if (item) items.push({ ...item, ...(queued ? { queued } : {}), ...(prompt ? { prompt } : {}) }); // queued: it arrived during a turn and starts none
   };
-  for (const line of r.stdout.split("\n")) {
+  const line = (raw) => {
     let d;
-    try { d = JSON.parse(line); } catch { continue; }
+    try { d = JSON.parse(raw); } catch { return; }
     const m = d.message, a = d.attachment, at = Date.parse(d.timestamp) || 0;
-    if (d.isSidechain || d.isMeta || d.isCompactSummary) continue; // a compaction's summary is nobody's message
+    if (d.isSidechain || d.isMeta || d.isCompactSummary) return; // a compaction's summary is nobody's message
     if (a?.type === "queued_command" && a.commandMode === "prompt" && !a.isMeta) owner([d.uuid, a.source_uuid, a.delivery_id], textOf(a.prompt), at, true);
-    if (!m) continue;
+    if (!m) return;
     if (d.type === "user") {
-      owner([d.uuid, d.source_uuid, d.delivery_id], textOf(m.content), at);
+      owner([d.uuid, d.source_uuid, d.delivery_id], textOf(m.content), at, false, d.promptId);
     } else if (d.type === "assistant") {
       (m.content ?? []).forEach((c, n) => {
         // A reply that is only NO_REPLY tells nobody; nor does what Claude Code says by itself when a stopped chat resumes.
@@ -886,9 +1770,13 @@ export async function claudeTranscript(session, last = 400) {
         }
       });
     }
-  }
-  return items;
+  };
+  return { items, line };
 }
+
+// `opencode run` (how earlier versions sent) wrapped an argument that has a space in quotes, and
+// escaped those inside. What Bots sends starts with its stamp, or with "/" for a command.
+const unquoted = (text) => (/^"(\[Herdr time: |\/)[\s\S]*"$/.test(text ?? "") ? text.slice(1, -1).replace(/\\"/g, '"') : text);
 
 async function opencodeTranscript(b, session) {
   if (!String(session ?? "").startsWith("ses_")) return [];
@@ -898,17 +1786,24 @@ async function opencodeTranscript(b, session) {
   const items = [];
   for (const m of JSON.parse(r.stdout.slice(from)).messages ?? []) {
     if (m.type === "user") {
-      const item = fromOwner(m.id, m.text, m.time?.created);
+      const item = fromOwner(m.id, unquoted(m.text), m.time?.created);
       if (item) items.push(item);
     } else if (m.type === "assistant") {
       const parts = typeof m.content === "string" ? [{ type: "text", text: m.content }] : Array.isArray(m.content) ? m.content : [];
       const at = m.time?.completed ?? m.time?.created ?? 0;
+      let refused = false;
       parts.forEach((c, n) => {
         const said = c.type === "text" ? quiet(c.text) : null;
         if (said?.text.trim()) items.push({ id: `${m.id}-${n}`, kind: "text", text: said.text, at });
-        if (c.type === "tool") items.push({ id: `${m.id}-${n}`, kind: "step", text: step(c.tool ?? c.name, c.input ?? c.state?.input), at });
+        if (c.type === "tool") {
+          const did = step(c.tool ?? c.name, c.input ?? c.state?.input);
+          items.push({ id: `${m.id}-${n}`, kind: "step", text: c.state?.status === "error" ? tried(did) : did, at });
+        }
+        refused ||= c.type === "tool" && c.state?.status === "error" && /declined/i.test(c.state.error?.message ?? "");
       });
-      if (m.error?.message) items.push({ id: `${m.id}-error`, kind: "error", text: m.error.message });
+      // A refusal ends the turn, and OpenCode calls that "Step interrupted".
+      if (refused) items.push({ id: `${m.id}-error`, kind: "error", text: "Not run: you didn't allow it." });
+      else if (m.error?.message) items.push({ id: `${m.id}-error`, kind: "error", text: m.error.message });
     }
   }
   return items;
@@ -918,11 +1813,21 @@ async function opencodeTranscript(b, session) {
  * A chat's conversation so far, oldest first:
  * { id, kind: "user" | "text" | "step" | "item" | "note" | "sched" | "mail" | "worker" | "error" | "screen", text, at }.
  */
-export async function transcript(b, chat = HOME) {
+/**
+ * `strict` (the chat being looked at): a read that fails throws, where the others take it for nothing said.
+ * `parsing(on)`: told when the output is in hand and only script is left to run, and when it is not.
+ * `last`: how many of a Claude session's final lines are read. `pause`: for a long read, awaited
+ * between the stretches it is parsed in.
+ */
+export async function transcript(b, chat = HOME, { strict = false, parsing = null, last = 400, pause = null } = {}) {
   const session = chatOf(b, chat).session;
   const driver = driverOf(b);
-  if (driver === "opencode") return opencodeTranscript(b, session);
-  if (driver === "claude") return claudeTranscript(session);
+  if (driver === "opencode") {
+    if (!(await waitsStopped(b, chat))) return opencodeTranscript(b, session);
+    if (strict) throw new Error("OpenCode's service is stopped in the middle of a turn here. Start it (opencode service start), or press Stop.");
+    return [];
+  }
+  if (driver === "claude") return claudeTranscript(session, last, strict, parsing, pause);
   const t = term(b, chat); // any other agent: its chat is what its terminal shows
   return t ? [{ id: `screen-${t.address}`, kind: "screen", text: (await screenAt(t.address, 200)).trimEnd(), at: Date.now() }] : [];
 }
@@ -933,26 +1838,34 @@ const lastDirs = new Map();
 /**
  * The *.json files (dot files too) of several folders, in one process however many there are: on
  * Windows each one costs, so nothing is started per folder or per file. A Map of folder ->
- * [{ file, mtime }], or null when they couldn't be listed just now.
+ * [{ file, mtime }] (null for a folder that is there and can't be listed: `cantList` says so until
+ * it can), or null when they couldn't be listed just now.
  */
 export async function listDirs(dirs) {
+  // One `ls` over the folders that are there; only if it fails, one each to tell which of them it was.
   // GNU stat first (Linux and Git Bash): its `-f` prints file system facts before failing. BSD stat rejects -c silently.
-  const r = await exec("sh", ["-c", 'for d do for f in "$d"/*.json "$d"/.*.json; do [ -f "$f" ] && set -- "$@" "$f"; done; shift; done; [ $# = 0 ] || stat -c "%Y %n" "$@" 2>/dev/null || stat -f "%m %N" "$@" 2>/dev/null; true', "sh", ...dirs]);
+  const r = await exec("sh", ["-c", 'n=$#; for d do [ -d "$d" ] && set -- "$@" "$d"; done; shift $n; [ $# = 0 ] || ls "$@" >/dev/null 2>&1 || for d do ls "$d" >/dev/null 2>&1 || echo "!$d"; done; n=$#; for d do for f in "$d"/*.json "$d"/.*.json; do [ -f "$f" ] && set -- "$@" "$f"; done; done; shift $n; [ $# = 0 ] || stat -c "%Y %n" "$@" 2>/dev/null || stat -f "%m %N" "$@" 2>/dev/null; true', "sh", ...dirs]);
   if (r.code !== 0) return null;
   const out = new Map(dirs.map((d) => [d, []]));
   // Git's sh may write a folder another way than it was given (slashes, the drive letter's case).
-  const known = new Map(dirs.map((d) => [normal(d), out.get(d)]));
+  const known = new Map(dirs.map((d) => [normal(d), { dir: d, list: out.get(d) }]));
+  const shut = new Set();
   for (const line of r.stdout.split("\n")) {
+    if (line.startsWith("!")) { const it = known.get(normal(line.slice(1).trimEnd())); if (it) shut.add(it.dir); continue; }
     const m = /^(\d+) (.+)\/([^/]+)$/.exec(line.trimEnd());
-    const list = m && known.get(normal(m[2]));
+    const list = m && known.get(normal(m[2]))?.list;
     if (list && !list.some((x) => x.file === m[3])) list.push({ file: m[3], mtime: Number(m[1]) * 1000 });
   }
+  for (const d of dirs) if (shut.has(d)) { out.set(d, null); unlisted.add(normal(d)); } else unlisted.delete(normal(d));
   return out;
 }
+const unlisted = new Set();
+/** True while a folder is there and the last look could not list it: what is shown of it is what was read before. */
+export const cantList = (dir) => unlisted.has(normal(dir));
 // Every *.json file in a folder: [{ file, raw, data, mtime }], skipping ones that don't hold a JSON object.
 // `listed`: what listDirs already found, for several folders at once.
 export async function readJsonDir(dir, listed = null) {
-  const files = (listed?.get(dir) ? listed : await listDirs([dir]))?.get(dir);
+  const files = (listed?.has(dir) ? listed : await listDirs([dir]))?.get(dir);
   if (!files) return lastDirs.get(dir) ?? []; // it couldn't be read just now: as it was
   const read = await Promise.all(files.filter((f) => !f.file.startsWith(".")).sort((a, b) => (a.file < b.file ? -1 : 1)).map(async ({ file, mtime }) => {
     try {

@@ -9,11 +9,12 @@
 
 import { exec, isAbsolute } from "./win.js";
 import { home, readTextFile, shared } from "herdr";
-import { put, update, stateDir, readJsonDir, listDirs, listItems, resolve, patchItem, chatsOf, closeChat, statusOf, term, driverOf, sessionFile, transcript, unanswered, isoNow, STATUS_NAMES } from "./store.js";
+import { put, update, stateDir, readJsonDir, listDirs, listItems, resolve, patchItem, chatsOf, closeChat, statusOf, term, driverOf, sessionFile, transcript, unanswered, isoNow, isDeleted, locked, STATUS_NAMES } from "./store.js";
 import { listWorkers, workerLive, prOf } from "./work.js";
 import { listAutomations } from "./runs.js";
 import { mail } from "./mail.js";
 import { quiet } from "./bot.js";
+import { waits } from "./queue.js";
 
 const DAY = 86400000;
 const closed = (i) => i.status === "done" || i.status === "canceled";
@@ -120,6 +121,7 @@ const CHECK_BACK = 3 * DAY;
 
 /** Once per wait: after three days on only a note (no worker, no wait set for it), the bot is asked to look again. */
 export async function checkBacks(b, items = [], workers = []) {
+  if (await isDeleted(b)) return; // a deleted bot's waits stay as they are
   const path = `${stateDir(b)}/waiting.json`;
   const waiting = items.filter((i) => i.status === "waiting");
   const was = await json(path, null);
@@ -134,14 +136,26 @@ export async function checkBacks(b, items = [], workers = []) {
     if (workers.some((w) => w.item === i.n && workerLive(w))) continue;
     autos ??= await listAutomations(b);
     if (waitsFor(autos, i).length) continue;
-    e.told = true; due.push(i);
+    due.push(i);
   }
-  await keep(b, path, was, now);
-  for (const i of due) {
-    const text = `Waited 3 days${i.waiting_on ? ` on "${i.waiting_on}"` : ""} with nothing set to wake you.`;
-    await patchItem(b, i, (d) => { d.activity = [...(Array.isArray(d.activity) ? d.activity : []), { at: isoNow(), by: "herdr", text }]; });
-    await mail(b, `[Herdr from Herdr · status] Item ${i.n} "${i.title}": ${text} Check whether it has happened. Then take it up, set a wait or start a worker, or set it to Needs you.`, i.chat);
+  if (JSON.stringify(was ?? {}) !== JSON.stringify(now)) {
+    if (was == null) await exec("mkdir", ["-p", stateDir(b)]);
+    // As the file is now: what another copy has told since `was` was read stays told.
+    await update(path, (cur) => Object.fromEntries(Object.entries(now).map(([n, e]) => [n, cur[n]?.told && cur[n].note === e.note ? { ...e, told: true } : e])), {});
   }
+  if (!due.length) return;
+  // Two copies can both lead for a moment: one at a time. Told is written only once the mail is away
+  // (sent, or held on disk), so a copy that dies before that leaves it to the next one, which takes
+  // its lock when it is known to be gone.
+  await locked(`checkback-${b.slug}`, async () => {
+    for (const i of due) {
+      if ((await json(path, {}))?.[i.n]?.told) continue;
+      const text = `Waited 3 days${i.waiting_on ? ` on "${i.waiting_on}"` : ""} with nothing set to wake you.`;
+      await mail(b, `[Herdr from Herdr · status] Item ${i.n} "${i.title}": ${text} Check whether it has happened. Then take it up, set a wait or start a worker, or set it to Needs you.`, i.chat);
+      await update(path, (cur) => (cur[i.n] ? { ...cur, [i.n]: { ...cur[i.n], told: true } } : undefined), {});
+      await patchItem(b, i, (d) => { d.activity = [...(Array.isArray(d.activity) ? d.activity : []), { at: isoNow(), by: "herdr", text }]; });
+    }
+  });
 }
 
 // ---- side chats that are finished, or quiet ----
@@ -159,17 +173,18 @@ const selected = (key) => Object.values(shared("bots.views") ?? {}).some((v) => 
 // Whether a reply's last lines ask something: the owner may still answer.
 const asks = (text) => quiet(text).text.trim().split("\n").slice(-6).some((l) => /[?？][\s"'”’)\]*_`]*$/.test(l));
 
-// Whether a chat owes nothing to anyone: no turn, question, open item, held mail, peer request or unanswered message.
+// Whether a chat owes nothing to anyone: no turn, question, open item, held mail, queued message, peer request or unanswered message.
 async function owesNothing(b, c, workers) {
   const st = statusOf(b, c.id);
   if (st && st !== "idle" && st !== "done") return false; // working, starting, or asking in its terminal
   // Its items as they are now; one that can't be read may be this chat's, and open.
   const dir = `${b.home}/items`, listed = await listDirs([dir]);
-  if (!listed || (await readJsonDir(dir, listed)).length < listed.get(dir).filter((f) => !f.file.startsWith(".")).length) return false;
+  if (!listed?.get(dir) || (await readJsonDir(dir, listed)).length < listed.get(dir).filter((f) => !f.file.startsWith(".")).length) return false;
   const mine = (await listItems(b, new Set(), listed)).filter((i) => i.chat === c.id);
   if (mine.some((i) => !closed(i)) || workers.some((w) => workerLive(w) && mine.some((i) => i.n === w.item))) return false;
   const queue = ((await readTextFile(`${stateDir(b)}/mail-queue.jsonl`)) ?? "").split("\n").filter(Boolean);
   if (queue.some((l) => l.includes(`"chat":"${c.id}"`))) return false;
+  if (await waits(b, c.id)) return false;
   if ((await json(`${stateDir(b)}/requests.json`, [])).some((r) => r.chat === c.id)) return false;
   if (await unanswered(b, c.id)) return false;
   // Something said to it that it never answered, or a question it put to the owner.

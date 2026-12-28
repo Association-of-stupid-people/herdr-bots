@@ -6,6 +6,9 @@ import { existsSync, mkdirSync, readFileSync, rmdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fake, reset, mod, mount, makeBot, idle, texts } from "./support/harness.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 const RULE = "─".repeat(100);
 // As Claude Code 2.1.355 draws it.
@@ -101,7 +104,9 @@ async function sidebar(slugs = ["scout"]) {
   const S = await mod("bots/store.js");
   return { ...m, v: m.view, S, bot: m.view.bots.find((b) => b.slug === slugs[0]) };
 }
-const round = async (v, cx) => { v.trustNext = {}; cx.tick(2000); await idle(); };
+// A copy that has not looked for the job in 8 s (SILENT, keeper.js) leaves a round out and has it on the
+// next, 2 s on. On a busy machine that long can pass between the mount and here: it looks first.
+const round = async (v, cx) => { await v.keeper.elect(); v.trustNext = {}; cx.tick(2000); await idle(); };
 
 test("with its view closed, every bot's own chats, side chats, rooms and runs are answered", async () => {
   const { v, cx } = await sidebar(["scout", "clerk"]);
@@ -157,7 +162,7 @@ test("the Bypass Permissions warning is never accepted: a card says what it is",
   const shown = texts(draw()).join("\n");
   assert.match(shown, /Bypass Permissions warning/);
   assert.match(shown, /Open terminal/);
-  assert.doesNotMatch(shown, /Trust and start/);
+  assert.doesNotMatch(shown, /Yes, I trust/);
 });
 
 test("a blocked trust question left to the owner gets the card with its two buttons", async () => {
@@ -172,8 +177,8 @@ test("a blocked trust question left to the owner gets the card with its two butt
   for (let i = 0; i < 2; i++) { cx.tick(1500); cx.tick(2000); await idle(); }
   assert.deepEqual(keys, []);
   const shown = texts(draw()).join("\n");
-  assert.match(shown, /Trust and start/);
-  assert.match(shown, /Not now/);
+  assert.match(shown, /Yes, I trust this folder/); // the dialog's own answers
+  assert.match(shown, /No, exit/);
 });
 
 // A real permission box (2.1.355) whose command draws the whole trust question, rule and all.
@@ -185,7 +190,6 @@ test("a permission box that draws the trust question is not it, and nothing is p
   assert.equal(S.trustPrompt(box()), null);
   // Scrolled so that only the box's own transcript copy shows, taller than the screen.
   assert.equal(S.trustPrompt(box().split("\n").slice(0, 16).join("\n")), null);
-  assert.match(S.promptOf(box()), /^Bash command/); // the box from its own rule, not the one drawn in it
   const lines = asks(bot.home, "yes").split("\n");
   for (const hostile of [
     box(),

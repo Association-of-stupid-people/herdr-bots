@@ -49,7 +49,8 @@ export function within(promise, ms) {
 
 const failure = (command, e) => {
   const message = String(e?.message ?? e);
-  return { code: /timed? ?out/i.test(message) ? 124 : 127, stdout: "", stderr: message.includes(command) ? message : `${command}: ${message}` };
+  // (The app words it "took longer than 30 s and was stopped".)
+  return { code: /timed? ?out|took longer than .* was stopped/i.test(message) ? 124 : 127, stdout: "", stderr: message.includes(command) ? message : `${command}: ${message}` };
 };
 
 function settle(command, args, options) {
@@ -57,6 +58,10 @@ function settle(command, args, options) {
   // A script an npm shim runs (claude's cli.js) is started by node, never through cmd.exe.
   if (runAs.has(command)) { args = [...runAs.get(command).slice(1), ...args]; command = runAs.get(command)[0]; }
   if (IS_WINDOWS && throughCmd(command, args)) return Promise.resolve({ code: 126, stdout: "", stderr: CMD_REFUSED });
+  if (IS_WINDOWS && !options?.on && onLine(command) + lineLength(args) > 32700) {
+    const name = command.split(/[\\/]/).pop();
+    return Promise.resolve({ code: 126, stdout: "", stderr: `${name}: this text is too long to send (Windows takes about 32,000 characters). Nothing was sent.` });
+  }
   const timeout = options?.timeout ?? TIMEOUT;
   return new Promise((done) => {
     const w = { due: Date.now() + timeout + 5000, end: done };
@@ -109,7 +114,7 @@ const lastLine = (text) => String(text ?? "").trim().split("\n").pop().trim();
 // (tools a profile adds to PATH, like ~/.opencode/bin). A profile may block, so it has a limit.
 async function findUnix(name) {
   const h = home();
-  const places = [`${h}/.local/bin`, `${h}/.claude/local`, `${h}/.opencode/bin`, `${h}/.npm-global/bin`, "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"];
+  const places = [`${h}/.local/bin`, `${h}/.claude/local`, `${h}/.opencode/bin`, `${h}/.npm-global/bin`, `${h}/.bun/bin`, `${h}/.local/share/pnpm`, `${h}/Library/pnpm`, "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"];
   const here = await settle("sh", ["-c", 'p=$(command -v "$1") && { printf "%s\\n" "$p"; exit 0; }; shift; for f in "$@"; do [ -f "$f" ] && [ -x "$f" ] && { printf "%s\\n" "$f"; exit 0; }; done; exit 1', "sh", name, ...places.map((d) => `${d}/${name}`)]);
   if (here.code === 0 && isAbsolute(lastLine(here.stdout))) return lastLine(here.stdout);
   if (!/^[\w.+-]+$/.test(name)) return null;
@@ -131,7 +136,7 @@ function windowsPlaces(name) {
   if (name === "node") return ["C:/Program Files/nodejs/node.exe", `${local}/Programs/nodejs/node.exe`];
   // the native installers' places first, npm's shim last
   return [`${h}/.local/bin/${name}.exe`, `${h}/.claude/local/${name}.exe`, `${h}/.opencode/bin/${name}.exe`,
-    `${local}/Microsoft/WinGet/Links/${name}.exe`, `${h}/scoop/shims/${name}.exe`, npm];
+    `${local}/Microsoft/WinGet/Links/${name}.exe`, `${h}/scoop/shims/${name}.exe`, `${h}/.bun/bin/${name}.exe`, `${local}/pnpm/${name}.cmd`, npm];
 }
 
 // Where npm's packages keep the program their `.cmd` runs, under the shim's folder. The platform
@@ -226,12 +231,106 @@ export async function platform() {
   return system;
 }
 
+// ---- arguments for Git's tools ----
+
+// Git's tools read their command line over again. Herdr puts quotes around an argument only when it
+// has a space or a tab (or is empty): without them, quotes, braces, stars, `~`, `@` and new lines
+// change what arrives, so that a name like shot[1].png can name shot1.png. Within quotes, two
+// backslashes become one. So a backslash is doubled where one would be lost, and when an argument
+// would be read over, every one is given a space in front (which quotes it) that sh takes off again.
+// They also cut a quoted argument at 8,186 characters and report success: long ones go by a file.
+const SPACED = /[ \t]/;
+// (Letters and digits of any script too: a folder named Nguyễn needs nothing.)
+const PLAIN = /^[\p{L}\p{M}\p{N}_\\\/.:=,+%-]*$/u; // arrives as it is without quotes (backslashes too: a Windows path)
+// Tools that do not wait for anything: not worth a program that watches the time.
+const QUICK = new Set(["basename", "chmod", "date", "dirname", "ln", "mkdir", "mv", "rm", "rmdir", "stat", "test", "touch", "uname"]);
+const asIs = (a) => SPACED.test(a) || PLAIN.test(a); // needs nothing done to it
+const kept = (a) => (SPACED.test(a) ? a.replace(/\\{2,}(?!["\\]|$)/g, (run) => run + run) : a); // (one alone arrives as it is)
+// The longest quoted argument handed over, and the longest command line: Windows takes 32,767.
+const LONG = 8000, LINE = 32000, LONG_LINE = 30000; // (the last: room for the program and its options)
+// How long `a` is on the command line Herdr makes: it escapes quotes and the backslashes before them.
+const onLine = (a) => {
+  const quoted = a === "" || SPACED.test(a);
+  let n = a.length + (quoted ? 3 : 1);
+  for (const [run, quote] of a.matchAll(/\\*("|$)/g)) n += quote ? run.length : quoted ? run.length : 0;
+  return n;
+};
+const lineLength = (list) => list.reduce((n, a) => n + onLine(String(a)), 0);
+// (No backslash in these, and only what sh itself does: no program is started to take the spaces off.)
+const UNSPACE = '_n=$#; while [ "$_n" -gt 0 ]; do _a=$1; shift; set -- "$@" "${_a# }"; _n=$((_n-1)); done; unset _n _a; ';
+// $0 can only be put right by bash 5. An older one says so instead of running with a space in it.
+const OLD_BASH = '{ echo "Git for Windows is too old for this name. Update it, then try again." >&2; exit 126; }';
+const UNSPACE_0 = `[ "\${BASH_VERSINFO:-0}" -ge 5 ] || ${OLD_BASH}; BASH_ARGV0=\${0# }; `;
+// Reads the script, $0 and the arguments from the file named by $1, each ended by a NUL; $2 is how many.
+const READ = '_f=${1# }; _c=$2; set --; while IFS= read -r -d "" _a; do set -- "$@" "$_a"; done < "$_f"; ' +
+  '/usr/bin/rm -f -- "$_f"; /usr/bin/find "${_f%/*}" -name "*.args" -mmin +60 -delete 2>/dev/null; ' +
+  '[ $# = "$_c" ] || { echo "The text to send could not be read. Nothing was done." >&2; exit 126; }; ' +
+  '_s=$1; _z=$2; shift 2; if [ "$_z" != sh ]; then [ "${BASH_VERSINFO:-0}" -ge 5 ] || ' + OLD_BASH + '; BASH_ARGV0=$_z; fi; eval "$_s"';
+let sent = 0;
+const longFile = (kind) => `${home()}/.herdr/bots-state/long-args/${Date.now()}-${++sent}-${Math.floor(Math.random() * 1e9)}.${kind}`;
+// sh writes a long line in pieces, so two appended at once can end up in each other: they take turns.
+// (Two windows of the app could still meet; that takes the same instant.)
+let appending = Promise.resolve();
+
+// What to start in Git's folder `bin` for a tool and its arguments: { path, args }, or, when that is too
+// long to hand over, { path, long: what goes into the file }. `seconds`: the tool's time limit.
+function gitTool(bin, command, args, seconds) {
+  const all = args.map(String);
+  // A script gets the PATH of Git's tools (cat, tail, stat, ...); `| pbcopy` becomes Windows' clip.exe.
+  const script = command === "sh" && all[0] === "-c" && all.length > 1 ? `PATH="/usr/bin:$PATH"; ${all[1].replace(/\bpbcopy\b/g, "clip.exe")}` : null;
+  const rest = script == null ? all : all.slice(2);
+  // Another tool is started by sh when its arguments need it. Herdr's time limit then ends only sh,
+  // so `timeout` ends the tool itself, a second later.
+  const timed = QUICK.has(command) ? "" : `command -v timeout >/dev/null 2>&1 && exec timeout -k 5 ${seconds + 1} "$@"; `;
+  const run = script ?? `PATH="/usr/bin:$PATH"; ${timed}exec "$@"`;
+  const given = script == null ? ["sh", command, ...all] : rest.length ? rest : ["sh"];
+  let path = `${bin}/sh.exe`, list;
+  if (rest.every(asIs)) {
+    path = `${bin}/${command}.exe`;
+    list = script == null ? all.map(kept) : ["-c", kept(script), ...rest.map(kept)];
+  } else {
+    const [zero, ...others] = given, pad = !asIs(zero);
+    list = ["-c", kept((pad ? UNSPACE_0 : "") + UNSPACE + run), pad ? kept(` ${zero}`) : kept(zero), ...others.map((a) => kept(` ${a}`))];
+  }
+  // A quoted argument past LONG would be cut; a longer line than LINE would not start.
+  const cut = list.some((a) => a.length > LONG && (SPACED.test(a) || !PLAIN.test(a)));
+  if (!cut && onLine(path) + lineLength(list) <= LINE) return { path, args: list };
+  return { path: `${bin}/sh.exe`, long: [run, ...given] };
+}
+
+// Runs one of Git's tools. Long arguments go to it by a file, which sh reads and removes.
+async function runGitTool(bin, command, args, options) {
+  const made = gitTool(bin, command, args, Math.ceil((options?.timeout ?? TIMEOUT) / 1000));
+  if (!made.long) return settle(made.path, made.args, options);
+  const file = longFile("args");
+  try {
+    await exec("mkdir", ["-p", file.replace(/\/[^/]*$/, "")]);
+    await writeTextFile(file, made.long.map((a) => `${a}\0`).join(""), null);
+  } catch (e) {
+    return { code: 126, stdout: "", stderr: `${command}: the text is too long to send and could not be put in a file (${e?.message ?? e}). Nothing was done.` };
+  }
+  const start = () => settle(made.path, ["-c", READ, "sh", ` ${file}`, String(made.long.length)], options);
+  const appends = made.long[0].includes(">> \"$");
+  const ran = appends ? appending.then(start) : start();
+  if (appends) appending = ran;
+  const r = await ran;
+  if (r.code >= 124) await exec("rm", ["-f", "--", file]); // it may not have been read
+  return r;
+}
+
 // /c/Users/x -> C:/Users/x, at the start of each line
 const winPaths = (s) => String(s ?? "").replace(/^\/([a-zA-Z])\//gm, (_, d) => `${d.toUpperCase()}:/`);
 
 // `pbcopy` where there is none (Linux). Its output is dropped: these keep running to serve the clipboard.
 // macOS's own reads bytes as Mac Roman without a locale, which an app started from the Dock lacks.
 const PBCOPY = 'if command -v pbcopy >/dev/null 2>&1; then export LC_CTYPE=UTF-8; else pbcopy() { if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy >/dev/null 2>&1; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard >/dev/null 2>&1; elif command -v xsel >/dev/null 2>&1; then xsel -ib >/dev/null 2>&1; else echo "Install wl-clipboard or xclip to copy." >&2; return 127; fi; }; fi\n';
+
+// sh writes a long line in pieces here too, and each window of the app appends by programs of its
+// own. So an append first locks the folder it adds to (not the file: trimming replaces that), and the
+// system lets go when the holder ends, however it ends. Linux has flock, macOS perl's. With neither,
+// it is added without a turn rather than not at all.
+const APPENDS = />> "\$(\d)"/;
+const inTurn = (script, n) => `if [ -d "\${${n}%/*}" ]; then exec 9<"\${${n}%/*}"; { flock 9 || perl -e 'open(L, "<&=", 9) and flock(L, 2) or die'; } 2>/dev/null; fi\n${script}`;
 
 export async function exec(command, args = [], options) {
   // on another machine (options.on) the tools are that machine's own
@@ -243,6 +342,8 @@ export async function exec(command, args = [], options) {
       return settle("sh", ["-c", 'command -v xdg-open >/dev/null 2>&1 || { echo "Install xdg-utils to open files and links." >&2; exit 127; }; xdg-open "$1" >/dev/null 2>&1 &', "sh", String(args[0] ?? "")], options);
     }
     if (script && /\bpbcopy\b/.test(script)) return settle(command, rewritten(PBCOPY + script), options);
+    const added = script && APPENDS.exec(script);
+    if (added) return settle(command, rewritten(inTurn(script, added[1])), options);
     return BY_NAME.has(command) ? named(command, args, options) : settle(command, args, options);
   }
   if (command === "open") {
@@ -254,10 +355,7 @@ export async function exec(command, args = [], options) {
   }
   if (MAC_ONLY.has(command)) return { code: 127, stdout: "", stderr: `${command}: not available on Windows` };
   if (UNIX.has(command)) {
-    const bin = await unixBin();
-    // the script's own tools (cat, tail, stat, ...) come from Git's usr/bin too; `| pbcopy` becomes Windows' clip.exe
-    const a = script ? rewritten(`PATH="/usr/bin:$PATH"; ${script.replace(/\bpbcopy\b/g, "clip.exe")}`) : args;
-    const r = await settle(`${bin}/${command}.exe`, a, options);
+    const r = await runGitTool(await unixBin(), command, args, options);
     if (r.code === 127 && !(await find("sh"))) return { ...r, stderr: "Git for Windows is missing. Install it from Setup." };
     return command === "sh" ? { ...r, stdout: winPaths(r.stdout) } : r;
   }
@@ -279,8 +377,17 @@ export async function powershell(name, script, args = [], options) {
 
 /** Puts text on the clipboard. Throws, saying what to install, when it can't. */
 export async function copyText(text) {
-  const r = IS_WINDOWS
-    ? await powershell("copy", "Set-Clipboard -Value $args[0]", [String(text)])
-    : await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", String(text)]);
+  const s = String(text);
+  let r;
+  if (!IS_WINDOWS) r = await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", s]);
+  else if (onLine(s) <= LONG_LINE) r = await powershell("copy", "Set-Clipboard -Value $args[0]", [s]);
+  else {
+    // Too long for a command line: PowerShell reads it from a file.
+    const file = longFile("copy");
+    await exec("mkdir", ["-p", file.replace(/\/[^/]*$/, "")]);
+    await writeTextFile(file, s, null);
+    r = await powershell("copy-long", "Set-Clipboard -Value ([IO.File]::ReadAllText($args[0]))", [file]);
+    await exec("rm", ["-f", "--", file]);
+  }
   if (r.code !== 0) throw new Error(r.stderr.trim() || "Couldn't copy to the clipboard.");
 }

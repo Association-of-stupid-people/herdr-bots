@@ -2,23 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { own } from "./support/temps.mjs";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const script = join(repo, "install.sh");
 const unix = process.platform !== "win32";
 const MODS = ["bots", "bots-agents", "bots-spaces"];
 
-const temps = [];
-process.on("exit", () => { for (const t of temps) rmSync(t, { recursive: true, force: true }); });
 const stub = (path, body) => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); };
 
 // A machine with nothing but the basic file tools: no git, node, npm, claude, hc or herdr-app.
 function machine({ appHome = true } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "herdr-bots-install-"));
-  temps.push(root);
+  const root = mkdtempSync(join(own(), "install-"));
   const home = join(root, "home"), app = join(home, ".config", "herdr-app"), bin = join(root, "bin");
   mkdirSync(bin, { recursive: true });
   mkdirSync(join(home, ".herdr", "bots", "scout"), { recursive: true });
@@ -264,4 +261,35 @@ test("install.ps1: a PATH keeps its %VAR% entries and gets a folder once", { ski
     "1=" + (Add-PathEntry '%HBHOME%/tools;/x' '/y'); "2=" + ($null -eq (Add-PathEntry '%HBHOME%/tools;/x' '/h/tools')); "3=" + (Add-PathEntry '' '/y')`;
   const r = spawnSync("pwsh", ["-NoProfile", "-Command", script], { encoding: "utf8", env: { ...process.env, SCRIPT: join(repo, "install.ps1") } });
   assert.deepEqual(r.stdout.trim().split(/\r?\n/), ["1=%HBHOME%/tools;/x;/y", "2=True", "3=/y"], r.stderr);
+});
+
+// herdr-app.exe is a window program: PowerShell does not wait for one that is run bare, and keeps the
+// exit code of the program before it. A console or .cmd stand-in would hide that, so one is compiled.
+const csc = join(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+test("install.ps1: a window-program herdr-app is waited for, and its check is reported", { skip: unix || !existsSync(csc) }, () => {
+  const root = mkdtempSync(join(own(), "install-"));
+  const bin = join(root, "bin"), app = join(root, "app"), home = join(root, "home");
+  for (const dir of [bin, app, home]) mkdirSync(dir);
+  writeFileSync(join(root, "stub.cs"), `class P { static int Main(string[] a) {
+  if (a.Length == 0 || a[0] != "check") return 0;
+  System.Threading.Thread.Sleep(500);
+  System.Console.WriteLine("bots/main.js: a problem");
+  System.Console.Error.WriteLine("on stderr too");
+  return int.Parse(System.Environment.GetEnvironmentVariable("STUB_CHECK"));
+} }`);
+  const built = spawnSync(csc, ["/nologo", "/target:winexe", `/out:${join(bin, "herdr-app.exe")}`, join(root, "stub.cs")], { encoding: "utf8" });
+  assert.equal(built.status, 0, built.stdout);
+  // Nothing of this PC's own: the stand-in is the only herdr-app there is to find.
+  const system = join(process.env.SystemRoot || "C:\\Windows", "System32");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(path|psmodulepath)$/i.test(k)));
+  Object.assign(env, { Path: [bin, system, join(system, "WindowsPowerShell", "v1.0")].join(";"), HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "local"), HERDR_APP_HOME: app });
+  for (const code of [1, 0]) {
+    const r = spawnSync(join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(repo, "install.ps1"), "-NoDeps"], { encoding: "utf8", input: "", env: { ...env, STUB_CHECK: String(code) } });
+    const out = r.stdout + r.stderr;
+    assert.equal(r.status, 0, out);
+    assert.match(out, /a problem[\s\S]*Switched Herdr/, out);
+    assert.match(out, /on stderr too/, out);
+    assert.equal(out.includes("herdr-app check reported a problem"), code === 1, `check exits ${code}: ${out}`);
+  }
+  assert.ok(existsSync(join(app, "mods", "bots", "main.js")));
 });

@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fake, texts, walk, byId, fire } from "./support/harness.mjs";
-import { view, bot, term, env, idle } from "./ui-helpers.mjs";
+import { view, bot, term, env, idle, type } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 async function shown(role = "view") {
   const m = await view(role);
@@ -23,21 +26,24 @@ test("a message is not handed back before the conversation was read again", asyn
   assert.equal(v.pending.length, 1);
   await idle();
   v.settleSent(v.bot, "idle", cx);
+  await idle();
   assert.equal(v.msg.value(), "answered long ago", "the read didn't show it either");
 });
 
 test("Try again never sends while the first send is unresolved", async () => {
   const { v, cx, draw } = await shown();
-  fake.terminals = [term("scout", undefined)];
+  fake.terminals = []; // not running: the message starts it (to a starting one it would be queued)
   let runs = 0;
   const held = [], wait = (ms) => new Promise((r) => setTimeout(r, ms)); // idle() would wait for the held command
   fake.commands.hc = () => { runs++; return new Promise((r) => held.push(r)); };
-  v.msg.set_value("hello");
+  type(v, cx, "hello");
+  await idle();
   v.sendMsg(cx);
-  for (let i = 0; i < 200 && !runs; i++) await wait(50); // a slow machine takes its time to get there
+  for (let i = 0; i < 1200 && !runs; i++) await wait(50); // a slow machine takes its time to get there
   await wait(200);
   const first = runs;
   assert.ok(first > 0);
+  fake.terminals = [term("scout", undefined)];
   v.startingAt = { "t-scout-home": Date.now() - 60000 };
   const button = byId(draw(), "retry-t-scout-home");
   v.retryStart(v.bot, cx, "t-scout-home");
@@ -71,7 +77,7 @@ test("signed out of Claude Code matters only when something needs it", async () 
 
 test("back over the list with no button held ends the drag", async () => {
   const { v, cx } = await shown("sidebar");
-  const press = () => { const key = v.entries()[0].key; v.dragDown(key, { position: { y: 0 } }); v.dragMove({ position: { y: 100 } }, cx); };
+  const press = () => { const key = v.entries()[0].key; v.dragDown(key, { position: { y: 0 } }); v.dragMove({ position: { y: 100 }, pressed_button: "left" }, cx); };
   press();
   v.dragHover(false, cx); v.dragHover(true, cx);
   v.dragMove({ position: { y: 120 } }, cx);

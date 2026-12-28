@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fake, mod, texts, walk, byId, fire } from "./support/harness.mjs";
-import { view, bot, term, never, idle } from "./ui-helpers.mjs";
+import { view, bot, term, never, idle, type } from "./ui-helpers.mjs";
+import { quick } from "./support/inprocess.mjs";
+
+quick();
 
 /** The bot view with two bots, "scout" shown. */
 async function shown() {
@@ -65,10 +68,10 @@ test("picking a bot leaves Home's row counts an object", async () => {
 
 test("what was typed stays with its bot and chat", async () => {
   const { v, cx } = await shown();
-  v.msg.set_value("for scout");
+  type(v, cx, "for scout");
   v.pick("clerk", cx);
   assert.equal(v.msg.value(), "");
-  v.msg.set_value("for clerk");
+  type(v, cx, "for clerk");
   v.pick("scout", cx);
   assert.equal(v.msg.value(), "for scout");
   v.selectChat("side", cx);
@@ -80,7 +83,8 @@ test("a send that fails after switching bots goes back to the bot it was for", a
   const { v, cx } = await shown();
   fake.commands.hc = () => ({ code: 1, stdout: "", stderr: "nope" });
   fake.terminals = [term("scout", "idle")];
-  v.msg.set_value("hello scout");
+  type(v, cx, "hello scout");
+  await idle();
   v.sendMsg(cx);
   v.pick("clerk", cx);
   await idle();
@@ -112,6 +116,7 @@ test("a sent message is matched despite spacing, and never stays for ever", asyn
   v.pending = [sent("lost words", 61000)];
   v.settleSent(v.bot, "idle", cx);
   assert.equal(v.pending.length, 0);
+  await idle();
   assert.equal(v.msg.value(), "lost words");
   assert.match(v.note, /back in the box/);
 
