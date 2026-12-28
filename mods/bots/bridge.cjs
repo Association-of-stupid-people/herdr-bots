@@ -2,7 +2,8 @@
 //   node bridge.cjs <dir>
 // <dir>/config.json says what to start: { argv, cwd, session, model, env, idleMs, stopMs }.
 // The app writes requests into <dir>/inbox: { id, type: "prompt" | "answer" | "cancel" | "close" }.
-// A cancel or close says which `run` it is for: one left over from an earlier run does nothing.
+// A cancel or close says which `run` it is for: one left over from an earlier run does nothing. Only a
+// cancel for the run just before this one counts: Stop was pressed while this one was starting.
 // What happens is appended to <dir>/events-<n>.jsonl and summed up in <dir>/state.json.
 //
 // Nothing is ever allowed here. An agent's question is answered "selected" only by a request that
@@ -38,24 +39,41 @@ function lockDown() {
 const running = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
 
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** The lock as it is: whose, and when that one last said it runs. Null: none, or not readable now. */
+const lockAt = (file) => { try { return { pid: Number(fs.readFileSync(file, "utf8")), beat: fs.statSync(file).mtimeMs }; } catch { return null; } };
+
+// A running pid in the lock proves nothing: a killed bridge's is soon another program's (Windows
+// gives them out again within seconds). Only a bridge touches the lock, so one that runs is known by
+// its next beat, and one that is gone by none for STALE.
 function take() {
-  for (let i = 0; i < 2; i++) {
-    try { return fs.writeFileSync(lockPath, String(process.pid), { flag: "wx" }) ?? true; } catch (e) { if (e.code !== "EEXIST") throw e; }
-    let pid = 0, age = 0;
-    try { pid = Number(fs.readFileSync(lockPath, "utf8")); age = Date.now() - fs.statSync(lockPath).mtimeMs; } catch { continue; }
-    if (pid && running(pid) && age < STALE) return false;
-    // Stale: only one of those who see it gets to move it away.
+  const giveUp = Date.now() + 2 * STALE;
+  for (let last = null; ; pause(100)) {
+    // Windows also refuses for a moment while someone reads or removes it.
+    try { fs.writeFileSync(lockPath, String(process.pid), { flag: "wx" }); return true; }
+    catch (e) { if (!["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(e.code) || (e.code !== "EEXIST" && Date.now() > giveUp)) throw e; }
+    const lock = lockAt(lockPath);
+    if (lock && last?.pid === lock.pid && last.beat !== lock.beat) return false;
+    last = lock ?? last;
+    if (Date.now() > giveUp) return false;
+    // No pid yet: it is just being written.
+    const gone = lock && ((lock.pid && (lock.pid === process.pid || !running(lock.pid))) || Date.now() - lock.beat >= STALE);
+    if (!gone) continue;
     const aside = `${lockPath}.${process.pid}`;
-    try { fs.renameSync(lockPath, aside); fs.unlinkSync(aside); } catch {}
+    try { fs.renameSync(lockPath, aside); } catch { continue; }
+    // Another that saw the same may have been first, and this the lock it made: that goes back.
+    const moved = lockAt(aside);
+    if (moved?.pid !== lock.pid || moved.beat !== lock.beat) try { fs.copyFileSync(aside, lockPath, fs.constants.COPYFILE_EXCL); } catch {}
+    try { fs.unlinkSync(aside); } catch {}
   }
-  return false;
 }
 
 // ---- state and events ----
 
 const run = `${Date.now().toString(36)}-${process.pid}`;
 const state = { v: 1, run, pid: process.pid, agentPid: null, status: "starting", session: null, file: 1, beat: 0, asks: [], usage: null, error: null };
-let size = 0, count = 0;
+let size = 0, count = 0, before = null; // before: the run this one follows
 
 function save() {
   state.beat = Date.now();
@@ -63,7 +81,7 @@ function save() {
   fs.writeFileSync(tmp, JSON.stringify(state));
   // Someone may be reading it: Windows then refuses for a moment.
   for (let i = 0; i < 20; i++) {
-    try { fs.renameSync(tmp, statePath); return; } catch { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); }
+    try { fs.renameSync(tmp, statePath); return; } catch { pause(10); }
   }
 }
 
@@ -267,7 +285,8 @@ function look() {
   const queued = []; // prompts that wait for their turn
   for (const { name, request } of requests()) {
     const file = path.join(inbox, name);
-    if ((request.type === "cancel" || request.type === "close") && request.run !== run) {
+    const ours = request.run === run || (request.type === "cancel" && before && request.run === before);
+    if ((request.type === "cancel" || request.type === "close") && !ours) {
       drop(file);
     } else if (request.type === "answer") {
       drop(file);
@@ -302,11 +321,14 @@ function look() {
 }
 
 function main() {
+  const parent = process.ppid;
+  const orphaned = () => process.platform !== "win32" && process.ppid !== parent;
   lockDown();
   if (!take()) return console.log("This chat already has a bridge running.");
   fs.mkdirSync(inbox, { recursive: true });
   fs.mkdirSync(sent, { recursive: true });
   openEvents();
+  if (orphaned()) return finish(1); // its terminal was closed while it waited for the lock
   // What an earlier run had taken when it ended may or may not have reached the agent.
   for (const name of fs.readdirSync(sent)) {
     const request = readJson(path.join(sent, name));
@@ -317,12 +339,12 @@ function main() {
   if (!config?.argv?.length) return finish(1, "The bridge has no program to start.");
   idleMs = config.idleMs ?? IDLE;
   stopMs = config.stopMs ?? STOP;
+  before = readJson(statePath)?.run ?? null;
   save();
   console.log("Herdr's bridge to this chat's agent. Closing this terminal stops the agent.");
-  const parent = process.ppid;
   setInterval(() => {
     // Whoever holds this is gone: so is the agent.
-    if (process.platform !== "win32" && process.ppid !== parent) finish(1);
+    if (orphaned()) finish(1);
     save();
     try { const now = new Date(); fs.utimesSync(lockPath, now, now); } catch {}
   }, BEAT);

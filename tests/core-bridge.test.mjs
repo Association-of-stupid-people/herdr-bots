@@ -10,6 +10,7 @@ import { fake, reset, mod, makeBot } from "./support/harness.mjs";
 import { ok } from "./support/programs.mjs";
 
 const AGENT = fileURLToPath(new URL("./support/fake-acp.cjs", import.meta.url));
+const BRIDGE = fileURLToPath(new URL("../mods/bots/bridge.cjs", import.meta.url));
 const WINDOWS = process.platform === "win32";
 
 const live = new Map(); // terminal address -> its process
@@ -153,6 +154,61 @@ for (const how of ["the bridge", "its terminal"]) {
     assert.deepEqual(t.seen.filter((e) => e.type === "unsure").map((e) => [e.id, e.text]), [[first, "tree"]]);
   });
 }
+
+/** The bridge killed with a message waiting, and its pid given to a program that runs (this one), as Windows soon does. */
+async function killedAndPidReused(t) {
+  await t.send("tree");
+  await t.until(() => existsSync(join(t.home, "child.pid")));
+  const { agentPid, pid } = t.state();
+  await t.send("meanwhile");
+  process.kill(pid, "SIGKILL"); // a terminal's end lets it say goodbye, but on Windows
+  assert.ok(await gone(agentPid) && await gone(pid));
+  await t.until(() => !fake.terminals.length);
+  // As young as after a beat: also on a slow machine the next bridge finds it before it is stale.
+  writeFileSync(`${t.dir}/lock`, String(process.pid));
+}
+
+test("a killed bridge whose pid another program got keeps no message waiting", async () => {
+  const t = await scout();
+  await killedAndPidReused(t);
+  const then = await t.send("and now");
+  await t.until(t.ended(then));
+  assert.deepEqual(t.prompts(), ["tree", "meanwhile", "and now"]);
+});
+
+test("Stop, while the next bridge waits to see whether the killed one still runs, takes back what waits", async () => {
+  const t = await scout();
+  await killedAndPidReused(t);
+  const then = await t.send("and now");
+  assert.deepEqual(await t.D.stop(t.b, t.chat), []);
+  await t.until(() => t.seen.some((e) => e.type === "unsent" && e.id === then));
+  const last = await t.send("after Stop");
+  await t.until(t.ended(last));
+  assert.deepEqual(t.prompts(), ["tree", "after Stop"]);
+});
+
+test("of the bridges started for a chat one runs, also when all find the lock of one that is gone", async () => {
+  const t = await scout();
+  const first = await t.send("one");
+  await t.until(t.ended(first));
+  const start = () => new Promise((done) => {
+    const child = spawn(process.execPath, [BRIDGE, t.dir], { stdio: "ignore", windowsHide: true, detached: !WINDOWS });
+    live.set(`x${child.pid}`, child);
+    child.on("exit", () => { live.delete(`x${child.pid}`); done(child.pid); });
+  });
+  const { pid } = t.state();
+  await start(); // sees the first one's beat, and ends
+  assert.equal(t.state().pid, pid);
+  process.kill(pid, "SIGKILL");
+  assert.ok(await gone(pid));
+  const others = Array.from({ length: 4 }, start);
+  let ends = 0;
+  for (const other of others) other.then(() => ends++);
+  await t.until(() => ends === 3);
+  await new Promise((done) => setTimeout(done, 1500));
+  assert.equal(ends, 3, "one is left");
+  assert.equal(t.received().filter((m) => m.method === "initialize").length, 2, "one agent for the first bridge, one for the others");
+});
 
 test("an agent that dies is said, without what looks like a key, and nothing of it is allowed", async () => {
   const t = await scout();
