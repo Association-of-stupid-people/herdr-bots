@@ -11,9 +11,21 @@ A mod for the [Herdr](https://herdr.dev) desktop app that brings [Orca](https://
   <img src="docs/screenshots/home.png" alt="A bot's view: the chat in the middle, its Home on the right with items and automations" width="900">
 </p>
 
-> Status: built against Herdr **0.1.18** and Claude Code. See [docs/GAPS.md](docs/GAPS.md) for what still differs from Orca.
+> Status: built against Herdr **0.1.18**; 0.4.0, before its last small fixes, was run in the Herdr app **0.1.21** on Windows with stand-in agents, not yet with a real Claude Code or OpenCode inside the window. See [docs/GAPS.md](docs/GAPS.md) for what still differs from Orca.
 
-## New in 0.3.0
+## New in 0.4.0
+
+- **A new chat.** Tool calls are cards you can open, with diffs. Permission requests, questions and plans are answered above the message box (Claude Code 2.1.152 or newer, and OpenCode); a long command or plan can be allowed only after its end has been on screen.
+- **Replies are shown while they are written** (the same two).
+- **The message box:** attach files and pictures, `@` for bots, items, chats and files, `/` for commands, a queue for what you send while a bot works (reorder, edit, send now, remove) and a context meter (Claude bots).
+- **Find** (Ctrl+K in a bot's view): bots, chats, items and actions, with or without Vietnamese accents. **All chats…** searches them and renames them; a Claude chat can also be forked from a message or exported.
+- **Automations** are edited in plain words, with their next runs and a history of past ones.
+- **Agent and model** are picked from what is found on your machine: Claude Code, Codex, OpenCode, omp or Command Code, each said to be ready, not signed in, broken or missing.
+- **OpenCode bots** chat like Claude ones. They need OpenCode 2 or newer.
+- **What a bot may do is kept by the app**, not by a file the bot can write. Lowering a bot's mode asks first when it has workers, and ends what runs with more than that.
+- Settings, Memory, Soul, the sidebar, Home and the dialogs were rebuilt: everything is reachable by keyboard, unsaved words are kept, and a memory or soul file changed on disk offers both texts.
+
+## Folders, items and upkeep
 
 - **Bot folders** in the sidebar. **+ → New folder**, or **Move to folder…** in a bot's or group's menu; drag rows in and out, and folders among bots (in the *Manual* sort). Right-click a folder to add to it, rename, move or delete it; deleting one keeps its bots. A folded folder shows its bots' faces and what needs you. Search looks inside.
 - **Items:** search in Home (arrow keys and Enter), *Cancel* on a row under the pointer, hand an item to another bot or take it over, several questions answered or skipped with one **Send**, and *Delivered* on an answer the agent was handed.
@@ -23,7 +35,7 @@ A mod for the [Herdr](https://herdr.dev) desktop app that brings [Orca](https://
 
 ## Screenshots
 
-The bot in these pictures ("Scout") is a made-up demo bot.
+The bot in these pictures ("Scout") is a made-up demo bot. They were taken with 0.3.0; the screens have been rebuilt since.
 
 | | |
 | --- | --- |
@@ -48,7 +60,7 @@ The bot in these pictures ("Scout") is a made-up demo bot.
 - The Herdr desktop app (`herdr-app`) with herdr-core (`hc`), on macOS or Windows. Start Herdr once so `~/.config/herdr-app` exists. The installer cannot install Herdr.
 - [Claude Code](https://claude.com/claude-code) (`claude`), signed in. Bots run on it by default. The installer can install it for you.
 - On Windows: Git for Windows, for its Unix tools (`sh`, `cp`, `tail`, ...). The installer can fetch a private copy, without admin rights.
-- Optional: `git` for your projects; OpenCode or oh-my-pi (`omp`) for bots on those agents; `gh` for pull-request state on workers.
+- Optional: `git` for your projects; OpenCode 2 or newer, Codex, oh-my-pi (`omp`) or Command Code for bots on those agents (Command Code needs Node.js 22); Node.js so that an OpenCode reply is shown while it is written; `gh` for pull-request state on workers.
 
 ## Install
 
@@ -97,6 +109,12 @@ The installers are tested in Linux containers (`install.sh` on Debian and Alpine
 
 ### Update and uninstall
 
+Coming from 0.3.0:
+
+- A terminal started before the update is named above its bot's chat, with a **Restart** button; it asks first when work would be lost.
+- OpenCode bots need OpenCode 2 or newer. Below *Full access* they run no commands, no code sandbox and no sub-agents.
+- What each bot may do is taken over once, at the first start. A bot folder renamed or copied in **after** that is a new one to the app: it comes up on Claude Code, asking before everything, without its MCP servers, until you set them again in its Settings.
+
 Download the new release (or `git pull`) and run the installer again. `./install.sh --uninstall` (Windows: `.\install.cmd -Uninstall`) removes the mods and the layout; your bots stay.
 
 Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~/.herdr/bot-groups`.
@@ -114,7 +132,8 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 | --- | --- |
 | A bot | `~/.herdr/bots/<slug>/` (`SOUL.md`, `MEMORY.md`, `items/`, `automations/`, `workers/`, ...) |
 | Your bot folders | `~/.herdr/bots-state/folders.json` (names and who is in them; no bot is moved on disk) |
-| The mod's own state for a bot | `~/.herdr/bots-state/<slug>/` |
+| The mod's own state for a bot, among it what the bot may do and its MCP servers | `~/.herdr/bots-state/<slug>/` |
+| A Claude bot's question to you, while it waits (see Safety notes) | `~/.herdr/bots-asks/<slug>/<chat>/` |
 | A reply a Claude bot is writing, for a short while (see Safety notes) | `~/.herdr/bots-stream/<slug>/<chat>/` |
 | Group rooms | `~/.herdr/bot-groups/` |
 | Deleted bots | `~/.herdr/bots-removed/` (deleting moves the folder, it does not erase it) |
@@ -122,7 +141,7 @@ Uninstall never touches `~/.herdr/bots` (your bots), `~/.herdr/bots-state` or `~
 ## Safety notes
 
 - A bot with **Full access** edits files and runs commands without asking. Give it only to bots you trust, with folders you are happy for them to change. The permission levels are in each bot's Settings.
-- A Claude bot's chat (Claude Code 2.1.152 or newer) is started with two hooks, `MessageDisplay` and `Stop`, in a settings file of the mod's own, so its reply can be read while it is written. Your Claude settings are not changed. The hooks put the finished lines of the reply in `~/.herdr/bots-stream/<slug>/<chat>/`. The text is removed about a second after a turn ends. A turn that ends without that (Esc, an error, its terminal ended) leaves its text there until the chat's next reply begins to be written, its next turn ends, or the chat is started again. In a chat left alone it goes at the first cleanup after 10 quiet minutes; a cleanup runs at most every 10 minutes, and only while a Bots sidebar or panel is open or when a bot chat starts, so **with the app closed it stays on disk**. Closing, removing or beginning the chat again removes it at once. If hooks are switched off, replies arrive whole.
+- A Claude bot's chat (Claude Code 2.1.152 or newer) is started with three hooks, `MessageDisplay`, `Stop` and `PermissionRequest`, in a settings file of the mod's own, so its reply can be read while it is written and what it asks can be answered in the chat. Your Claude settings are not changed. The hooks put the finished lines of the reply in `~/.herdr/bots-stream/<slug>/<chat>/`. The text is removed about a second after a turn ends. A turn that ends without that (Esc, an error, its terminal ended) leaves its text there until the chat's next reply begins to be written, its next turn ends, or the chat is started again. In a chat left alone it goes at the first cleanup after 10 quiet minutes; a cleanup runs at most every 10 minutes, and only while a Bots sidebar or panel is open or when a bot chat starts, so **with the app closed it stays on disk**. Closing, removing or beginning the chat again removes it at once. If hooks are switched off, replies arrive whole and Claude asks in its own terminal. A request waits for your answer from the chat only while an app window that shows cards is open, and for 5 minutes at most; then Claude's own dialog is what there is. These files are no protection from a bot that may already run commands: it can write an answer itself.
 - Bots never get your secrets from this mod. Do not put API keys in `SOUL.md`, `MEMORY.md` or `tools.json`: those are plain files. The memory guard refuses lines that look like secrets, but it is a guard, not a vault.
 - *Look around* is switched off (since 0.2.0), until its read-only guard has had another security check.
 
@@ -158,9 +177,13 @@ Thư mục không do installer đặt vào, và layout khác với bản đi kè
 
 **Tạo bot đầu tiên:** bấm **+** ở mục Bots, chọn template (hoặc để trống), đặt tên và agent. Lần đầu chạy trong một thư mục, Claude Code hỏi "trust this folder?": mod tự trả lời cho thư mục riêng của bot, và cho worker trong project bạn đang mở thành space. Với thư mục khác, mod hiện thẻ **Trust and start** và bạn tự bấm.
 
-**Thư mục bot (từ 0.3.0):** bấm **+ → New folder**, hoặc **Move to folder…** trong menu của bot hay group; kéo thả bot vào/ra và sắp xếp chung với thư mục (khi sắp xếp *Manual*). Chuột phải vào thư mục để thêm, đổi tên, chuyển chỗ hoặc xoá; xoá thư mục không xoá bot. Thư mục đang gập hiện mặt các bot và việc đang chờ bạn; ô tìm kiếm tìm cả bên trong.
+**Mới trong 0.4.0:** khung chat mới (thẻ cho từng lệnh và diff; hỏi quyền, câu hỏi và plan trả lời ngay trong chat); câu trả lời hiện dần khi đang viết; đính kèm file và ảnh, menu `@` và `/`, hàng đợi tin nhắn; tìm kiếm **Ctrl+K**; soạn lịch chạy bằng lời thường; chọn agent và model từ những gì có trên máy; bot OpenCode chat như bot Claude.
 
-**Mới khác trong 0.3.0:** tìm kiếm item trong Home, nút *Cancel* trên dòng item, giao item cho bot khác, trả lời hoặc bỏ qua nhiều câu hỏi rồi bấm **Send** một lần, chat phụ lâu không dùng tự đóng (mở lại được), chọn giờ dọn memory, và dòng báo hết hạn mức nổi bật kèm giờ chạy tiếp.
+**Cập nhật từ 0.3.0:** terminal mở từ trước khi cập nhật được báo ngay trên khung chat, có nút **Restart**. Bot OpenCode cần OpenCode 2 trở lên; dưới *Full access* chúng không chạy lệnh, code sandbox hay sub-agent. Quyền của mỗi bot được app tự giữ (ghi lại một lần ở lần mở đầu tiên): thư mục bot bị đổi tên hoặc chép thêm **sau đó** sẽ quay về Claude Code, hỏi trước mọi việc, không có MCP server, cho đến khi bạn đặt lại trong Settings.
+
+**Thư mục bot:** bấm **+ → New folder**, hoặc **Move to folder…** trong menu của bot hay group; kéo thả bot vào/ra và sắp xếp chung với thư mục (khi sắp xếp *Manual*). Chuột phải vào thư mục để thêm, đổi tên, chuyển chỗ hoặc xoá; xoá thư mục không xoá bot. Thư mục đang gập hiện mặt các bot và việc đang chờ bạn; ô tìm kiếm tìm cả bên trong.
+
+**Item và việc dọn dẹp:** tìm kiếm item trong Home, nút *Cancel* trên dòng item, giao item cho bot khác, trả lời hoặc bỏ qua nhiều câu hỏi rồi bấm **Send** một lần, chat phụ lâu không dùng tự đóng (mở lại được), chọn giờ dọn memory, và dòng báo hết hạn mức nổi bật kèm giờ chạy tiếp.
 
 **Gỡ:** `./install.sh --uninstall` (Windows: `.\install.cmd -Uninstall`) (bot của bạn trong `~/.herdr/bots` được giữ nguyên).
 

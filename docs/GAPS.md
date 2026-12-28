@@ -24,7 +24,7 @@ memory upkeep time, closing quiet chats, rechecking a bare wait, and the guard o
   computers.
 - **Generated pictures.** They need an image-making agent (codex, grok or agy).
 - **Composer:** a room's box has no queue and no `/` commands, and `@` there names members only.
-  A dropped or pasted file is named in the message by its path.
+  A dropped or pasted file reaches the agent as its path (the chat shows a picture or a chip).
 - **Item comments:** image grid and viewer, file and skill pickers, Retry / Discard on a failed send
   (the text comes back to the box with a note).
 - **Live pull-request state** on link chips and worker rows needs `gh`; coded, never run.
@@ -43,10 +43,11 @@ memory upkeep time, closing quiet chats, rechecking a bare wait, and the guard o
 
 ## A reply while it is written
 
-A chat, and a group room, show it as it grows (`mods/bots/stream.js`; Claude Code only, other agents'
-replies arrive whole). It grows by finished lines, looked for every 200 ms and drawn at most once a
-second. A reply that repeats words already said in the same turn gets no preview, and neither does one
-whose hook runs late. A preview stands where the message it answers is, above anything sent after it.
+A chat, and a group room, show it as it grows for Claude Code (`mods/bots/stream.js`) and OpenCode
+(`mods/bots/opencode.js`, and only with Node.js); other agents' replies arrive whole. What follows is
+Claude Code's. It grows by finished lines, looked for every 200 ms and drawn at most once a second. A
+reply that repeats words already said in the same turn gets no preview, and neither does one whose hook
+runs late. A preview stands where the message it answers is, above anything sent after it.
 In a chat a finished reply stays previewed until the saved one is drawn, and the session file is read
 for it for up to 90 s after the chat turns idle (then every 60 s, as anything else). One cut off before
 Claude saved it goes five seconds after the conversation says it was cut off (Interrupted, an error, a
@@ -82,9 +83,23 @@ gets shorter as it is posted.
 - A bot acts by writing files in its home (`items/`, `automations/`, `outbox/`, `workers/`,
   `requests/`) instead of calling a CLI; the mod keeps `items.md`, `bots.md` and `projects.md` for it.
 
+## A bridge for ACP agents, not used yet
+
+`mods/bots/drivers.js` and `mods/bots/bridge.cjs` drive an agent that speaks ACP for one chat. No screen
+uses them yet; only the tests do. They must not be wired in before these are mended:
+
+- A bridge suspended for over 15 s wakes after another has taken over, and both run. On Windows a
+  message can then go twice, since two simultaneous renames of one file can both succeed.
+- A lock file whose content is not a number blocks the chat.
+- Close pressed while a new bridge waits for the lock does not end the agent.
+- Stop pressed in that wait is lost if the agent can't start.
+
 ## Never seen for real on this computer
 
-- A press, hover or drag of the pointer (the tests called the same handlers).
+- 0.4.0, before its last small fixes, was run twice in the real Herdr app (0.1.21), on Windows, with
+  stand-in agents. Not seen in those runs or since: real key presses,
+  how smooth it is on a visible screen, and a real Claude Code or OpenCode inside the window. Nothing of 0.4.0 was run in the app on macOS or Linux.
+- Hover and drag of the pointer (the tests called the same handlers); clicks were real in those runs.
 - A usage limit (read with Orca's patterns for Claude Code's line), `gh`, OpenCode past its free
   limit, oh-my-pi (no model set), and a worker in a git project past Claude Code's "trust this
   folder?" question. The mod answers it for the bot's own folder and for workers in projects open
