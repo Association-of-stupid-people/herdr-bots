@@ -72,6 +72,27 @@ test("long lines appended at once stay whole lines", async () => {
   assert.deepEqual(readFileSync(join(dir, "q.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).t).sort(), texts);
 });
 
+// (Windows: they take turns inside the app, see win.js.) Each append here is a program of its own, as
+// those of two windows are.
+test("an append waits for its turn, and one killed in its turn holds up nobody", { skip: W.IS_WINDOWS }, async () => {
+  const dir = folder(), file = `${dir}/q.jsonl`, held = `${dir}/pid`;
+  const append = (first, line) => W.exec("sh", ["-c", `${first}printf "%s\\n" "$1" >> "$2"`, "sh", line, file, held]);
+  const holder = append('echo $$ > "$3"; while :; do sleep 0.1; done; ', "never");
+  const pid = () => (existsSync(held) ? readFileSync(held, "utf8") : "");
+  for (let n = 0; !pid().endsWith("\n"); n++) {
+    assert.ok(n < 1000, "the holder did not start");
+    await new Promise((later) => setTimeout(later, 10));
+  }
+  let done = false;
+  const next = append("", "next").then((r) => { done = true; return r; });
+  await new Promise((later) => setTimeout(later, 500));
+  assert.equal(done, false, "it did not wait for its turn");
+  process.kill(Number(pid()), "SIGKILL");
+  assert.equal((await next).code, 0);
+  assert.notEqual((await holder).code, 0);
+  assert.equal(readFileSync(file, "utf8"), "next\n");
+});
+
 test("what can't be sent says so", async () => {
   folder();
   const r = await W.exec("git", ["log", `--grep=${"x y ".repeat(9000)}`]);
